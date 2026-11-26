@@ -280,6 +280,81 @@ public sealed class ReadOnlyConsoleQueryServiceTests
         Assert.DoesNotContain(overview.RecentChanges, change => change.Detail.Contains("secret", StringComparison.OrdinalIgnoreCase));
     }
 
+    [Fact]
+    public async Task Activity_projection_exposes_discord_actor_and_action_outcome()
+    {
+        await using var db = CreateDatabase();
+        var now = DateTimeOffset.UtcNow;
+        var player = new Player
+        {
+            Username = "Stonehall",
+            CurrentRank = "Captain",
+            EligibleRank = "General",
+            Status = PlayerStatus.ACTIVE,
+            LastSeen = now
+        };
+        db.Players.Add(player);
+        await db.SaveChangesAsync();
+
+        var candidate = new PromotionCandidate
+        {
+            PlayerId = player.Id,
+            Player = player,
+            OldRank = "Captain",
+            NewRank = "General",
+            Reason = "test",
+            Status = PromotionStatus.PENDING,
+            CreatedAt = now
+        };
+        db.PromotionCandidates.Add(candidate);
+        await db.SaveChangesAsync();
+        db.LifecycleEvents.AddRange(
+            new LifecycleEvent
+            {
+                PlayerId = player.Id,
+                EventType = "MERGE_ACTION_APPLIED",
+                MetadataJson = JsonUtil.Serialize(new
+                {
+                    PreviousPlayer = "Ironhold",
+                    NewPlayer = "Stonehall",
+                    CanonicalPlayer = "Stonehall",
+                    Action = "merge",
+                    HandledBy = "OfficerOne",
+                    Source = "discord"
+                }),
+                Status = "DONE",
+                CreatedAt = now
+            },
+            new LifecycleEvent
+            {
+                PlayerId = player.Id,
+                EventType = "PROMOTION_DISCORD_ACTION_APPLIED",
+                MetadataJson = JsonUtil.Serialize(new
+                {
+                    CandidateId = candidate.Id,
+                    Action = "approve",
+                    HandledBy = "OfficerTwo",
+                    Source = "discord"
+                }),
+                Status = "OPEN",
+                CreatedAt = now.AddMinutes(1)
+            });
+        await db.SaveChangesAsync();
+
+        var activity = await CreateService(db).GetActivityAsync(null, null, null, null, null, null, null, 20, CancellationToken.None);
+        var rename = Assert.Single(activity.Items, x => x.EventType == "MERGE_ACTION_APPLIED");
+        var promotion = Assert.Single(activity.Items, x => x.EventType == "PROMOTION_DISCORD_ACTION_APPLIED");
+
+        Assert.Equal("OfficerOne", rename.Actor);
+        Assert.Contains(rename.Evidence, x => x.Label == "Previous name" && x.Value == "Ironhold");
+        Assert.Contains(rename.Evidence, x => x.Label == "New name" && x.Value == "Stonehall");
+        Assert.Contains(rename.Evidence, x => x.Label == "Handled by" && x.Value == "OfficerOne");
+        Assert.Equal("OfficerTwo", promotion.Actor);
+        Assert.Contains(promotion.Evidence, x => x.Label == "Accepted rank" && x.Value == "General");
+        Assert.Contains(promotion.Evidence, x => x.Label == "Handled by" && x.Value == "OfficerTwo");
+        Assert.Contains(activity.Items, x => x.EventType == "MERGE_ACTION_APPLIED" && x.Evidence.Any(e => e.Label == "Observation" && e.Value!.Contains("Ironhold -> Stonehall", StringComparison.Ordinal)));
+    }
+
     private static PlayerSnapshot Snapshot(int playerId, DateTimeOffset timestamp, int totalLevel) => new()
     {
         PlayerId = playerId,

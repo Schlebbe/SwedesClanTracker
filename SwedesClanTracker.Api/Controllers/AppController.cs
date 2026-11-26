@@ -712,7 +712,7 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
         var action = Pick(metadata, "Action");
         var status = Pick(metadata, "Status");
         var oldRank = Pick(metadata, "OldRank");
-        var newRank = Pick(metadata, "NewRank");
+        var newRank = Pick(metadata, "AcceptedRank", "NewRank", "RequestedRank", "UpdatedRole");
         var suggestedPrevious = Pick(metadata, "SuggestedPrevious", "PreviousPlayer");
         var reason = Pick(metadata, "Reason");
         if (eventType.Contains("DELETE_SCHEDULED", StringComparison.OrdinalIgnoreCase))
@@ -744,7 +744,17 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
             return new ClanLogProjection(
                 "Promotion",
                 "Promotion decision applied",
-                $"{handledBy} {actionText} {playerName}'s promotion review. This changes whether the rank action proceeds.",
+                $"{handledBy} selected {actionText} for {playerName}'s promotion review{(string.IsNullOrWhiteSpace(newRank) ? "" : $"; accepted rank {newRank}")}.",
+                false);
+        }
+
+        if (evt == "PROMOTION_DISCORD_RANK_ACTION_APPLIED")
+        {
+            var handledBy = string.IsNullOrWhiteSpace(actor) ? "an officer" : actor;
+            return new ClanLogProjection(
+                "Promotion",
+                "Discord rank action applied",
+                $"{handledBy} applied the Discord rank for {playerName}{(string.IsNullOrWhiteSpace(newRank) ? "" : $"; accepted rank {newRank}")}.",
                 false);
         }
 
@@ -771,10 +781,24 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
         if (evt == "MERGE_ACTION_APPLIED")
         {
             var handledBy = string.IsNullOrWhiteSpace(actor) ? "an officer" : actor;
+            var previous = Pick(metadata, "PreviousPlayer", "SuggestedPrevious", "PreviousUsername") ?? "previous name unavailable";
+            var current = Pick(metadata, "CanonicalPlayer", "NewPlayer", "Username") ?? playerName;
             return new ClanLogProjection(
                 "Review",
                 "Rename review handled",
-                $"{handledBy} resolved the rename/merge decision for {playerName}. This preserves correct player history continuity.",
+                $"{handledBy} resolved the rename: {previous} -> {current} ({action ?? "unknown"}). This preserves correct player history continuity.",
+                false);
+        }
+
+        if (evt == "TEMPLE_NAME_CHANGE_ACTION_APPLIED")
+        {
+            var handledBy = string.IsNullOrWhiteSpace(actor) ? "an officer" : actor;
+            var previous = Pick(metadata, "PreviousUsername", "PreviousPlayer", "SuggestedPrevious") ?? "previous name unavailable";
+            var current = Pick(metadata, "NewUsername", "NewPlayer", "CanonicalPlayer") ?? playerName;
+            return new ClanLogProjection(
+                "Review",
+                "Temple name change handled",
+                $"{handledBy} resolved the Temple name change: {previous} -> {current} ({action ?? "unknown"}).",
                 false);
         }
 
@@ -808,6 +832,22 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
 
         if (evt.Contains("RANK_MISMATCH", StringComparison.Ordinal))
         {
+            if (evt == "WOM_RANK_MISMATCH_ACTION_APPLIED")
+            {
+                var handledBy = string.IsNullOrWhiteSpace(actor) ? "an officer" : actor;
+                var accepted = action switch
+                {
+                    "sync_wom_to_db" => Pick(metadata, "DbRankAfter", "ActualWomRole"),
+                    "sync_db_to_wom" => Pick(metadata, "WomRankAfter", "UpdatedRole", "RequestedRole"),
+                    _ => null
+                };
+                return new ClanLogProjection(
+                    "Review",
+                    "Rank mismatch resolved",
+                    $"{handledBy} resolved {playerName}'s rank mismatch{(string.IsNullOrWhiteSpace(accepted) ? "" : $"; accepted rank {accepted}")} ({action ?? "unknown"}).",
+                    false);
+            }
+
             return new ClanLogProjection(
                 "Review",
                 "Rank mismatch flagged",

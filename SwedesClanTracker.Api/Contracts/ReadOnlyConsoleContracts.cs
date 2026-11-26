@@ -62,7 +62,8 @@ public sealed record ConsoleRecentChangeResponse(
     string? PlayerName,
     string? Source,
     string? CorrelationId,
-    string? CaseId);
+    string? CaseId,
+    string? Actor);
 
 public sealed record ConsoleRosterResponse(
     DateTimeOffset ServerTime,
@@ -227,7 +228,8 @@ public sealed record ConsoleActivityEventResponse(
     string? Source,
     string? CorrelationId,
     string? CaseId,
-    IReadOnlyList<ConsoleEvidenceResponse> Evidence);
+    IReadOnlyList<ConsoleEvidenceResponse> Evidence,
+    string? Actor);
 
 public sealed record ConsoleSystemResponse(
     DateTimeOffset ServerTime,

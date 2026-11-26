@@ -165,7 +165,13 @@ public class ActivityController(TrackerDbContext db) : ControllerBase
                 break;
             case "MERGE_ACTION_APPLIED":
                 title = "Rename review handled";
-                description = $"{Pick(metadata, "NewPlayer") ?? playerName} rename review was handled{ByActor(actor)}.";
+                var previousName = Pick(metadata, "PreviousPlayer", "SuggestedPrevious", "PreviousUsername") ?? "previous name unavailable";
+                var newName = Pick(metadata, "CanonicalPlayer", "NewPlayer", "NewUsername", "Username") ?? playerName;
+                description = $"Rename resolved: {previousName} -> {newName} ({action ?? "unknown"}){ByActor(actor)}.";
+                break;
+            case "TEMPLE_NAME_CHANGE_ACTION_APPLIED":
+                title = "Temple name change handled";
+                description = $"Temple name-change action {action ?? "updated"} for {playerName}{ByActor(actor)}.";
                 break;
             case "MERGE_SUPERSEDED_TEMPLE_MISSING":
                 title = "Temple missing review superseded";
@@ -250,8 +256,8 @@ public class ActivityController(TrackerDbContext db) : ControllerBase
                 description = action switch
                 {
                     "ignore" => $"{playerName} was explicitly allowed to keep the mismatched Wise Old Man rank{ByActor(actor)}.",
-                    "sync_wom_to_db" => $"{playerName}'s database rank was updated from Wise Old Man to keep tracker data aligned with in-game/WOM rank{ByActor(actor)}.",
-                    "sync_db_to_wom" => $"{playerName}'s Wise Old Man rank was updated from database rank to restore parity across both systems{ByActor(actor)}.",
+                    "sync_wom_to_db" => $"{playerName}'s database rank was accepted as {Pick(metadata, "DbRankAfter", "ActualWomRole") ?? "unavailable"} from Wise Old Man to keep tracker data aligned{ByActor(actor)}.",
+                    "sync_db_to_wom" => $"{playerName}'s Wise Old Man rank was accepted as {Pick(metadata, "WomRankAfter", "UpdatedRole", "RequestedRole") ?? "unavailable"} from the database rank to restore parity{ByActor(actor)}.",
                     _ => $"{mismatchDescription} The alert was dismissed after officer acknowledgement{ByActor(actor)}."
                 };
                 break;
@@ -301,7 +307,14 @@ public class ActivityController(TrackerDbContext db) : ControllerBase
                     "rename" => "Promotion marked as rename suspect",
                     _ => "Promotion action applied"
                 };
-                description = $"{candidateReference} was updated from {Pick(metadata, "Source") ?? "the app"}{ByActor(actor)}.";
+                var acceptedPromotionRank = candidate?.NewRank ?? Pick(metadata, "AcceptedRank", "NewRank", "RequestedRank");
+                description = $"{candidateReference} action {action ?? "updated"}{(string.IsNullOrWhiteSpace(acceptedPromotionRank) ? "" : $"; accepted rank {acceptedPromotionRank}")} from {Pick(metadata, "Source") ?? "the app"}{ByActor(actor)}.";
+                break;
+            case "PROMOTION_DISCORD_RANK_ACTION_APPLIED":
+                title = "Discord rank action applied";
+                var acceptedDiscordRank = candidate?.NewRank ?? Pick(metadata, "AcceptedRank", "RequestedRank", "NewRank");
+                var rankActionResult = string.Equals(Pick(metadata, "Success"), "True", StringComparison.OrdinalIgnoreCase) ? "accepted" : "did not complete";
+                description = $"Discord rank action {rankActionResult} for {playerName}{(string.IsNullOrWhiteSpace(acceptedDiscordRank) ? "" : $"; accepted rank {acceptedDiscordRank}")}{ByActor(actor)}.";
                 break;
             case "PROMOTION_DISCORD_DELETE_SCHEDULED":
                 title = "Promotion Discord cleanup scheduled";
@@ -362,7 +375,7 @@ public class ActivityController(TrackerDbContext db) : ControllerBase
             status,
             createdAt,
             actor,
-            BuildDetails(metadata, candidate));
+            BuildDetails(metadata, candidate, eventType));
     }
 
     private static string ByActor(string? actor) => string.IsNullOrWhiteSpace(actor) ? "" : $" by {actor}";
@@ -442,7 +455,7 @@ public class ActivityController(TrackerDbContext db) : ControllerBase
              eventType.Contains("DELETE", StringComparison.OrdinalIgnoreCase));
     }
 
-    private static IReadOnlyList<ActivityDetailDto> BuildDetails(Dictionary<string, string> metadata, PromotionActivityInfo? candidate)
+    private static IReadOnlyList<ActivityDetailDto> BuildDetails(Dictionary<string, string> metadata, PromotionActivityInfo? candidate, string eventType)
     {
         var details = metadata
             .Where(x => !IsSensitiveKey(x.Key) && !string.IsNullOrWhiteSpace(x.Value))
@@ -456,6 +469,19 @@ public class ActivityController(TrackerDbContext db) : ControllerBase
             AddDetailIfMissing(details, "New Rank", candidate.NewRank);
             AddDetailIfMissing(details, "Promotion Status", candidate.Status);
             AddDetailIfMissing(details, "Reason", candidate.Reason);
+        }
+
+        var actor = Pick(metadata, "HandledBy", "RequestedBy", "User", "IgnoredBy");
+        AddDetailIfMissing(details, "Handled By", actor);
+        if (eventType is "MERGE_ACTION_APPLIED" or "TEMPLE_NAME_CHANGE_ACTION_APPLIED")
+        {
+            AddDetailIfMissing(details, "Previous Name", Pick(metadata, "PreviousPlayer", "SuggestedPrevious", "PreviousUsername"));
+            AddDetailIfMissing(details, "New Name", Pick(metadata, "CanonicalPlayer", "NewPlayer", "NewUsername", "Username"));
+        }
+        if (eventType.Contains("PROMOTION_DISCORD", StringComparison.OrdinalIgnoreCase) ||
+            eventType == "WOM_RANK_MISMATCH_ACTION_APPLIED")
+        {
+            AddDetailIfMissing(details, "Accepted Rank", candidate?.NewRank ?? Pick(metadata, "AcceptedRank", "NewRank", "RequestedRank", "UpdatedRole"));
         }
 
         return details.ToArray();
@@ -533,7 +559,7 @@ public class ActivityController(TrackerDbContext db) : ControllerBase
         return int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var id) ? id : null;
     }
 
-    private static void AddDetailIfMissing(List<ActivityDetailDto> details, string label, string value)
+    private static void AddDetailIfMissing(List<ActivityDetailDto> details, string label, string? value)
     {
         if (string.IsNullOrWhiteSpace(value)) return;
         if (details.Any(x => string.Equals(x.Label, label, StringComparison.OrdinalIgnoreCase))) return;

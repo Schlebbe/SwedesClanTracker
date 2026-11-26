@@ -491,8 +491,8 @@ public sealed class DiscordMissingActionBehaviorTests
 
     private static string[] ExpectedMissingButtonIds(string cardType, int playerId) =>
         cardType == "wom"
-            ? [$"wommissing:reinstate:{playerId}", $"wommissing:remove:{playerId}"]
-            : [$"missing:add:{playerId}", $"missing:remove:{playerId}"];
+            ? [$"wommissing:reinstate:{playerId}", $"missingrename:choose:{playerId}", $"wommissing:remove:{playerId}"]
+            : [$"missing:add:{playerId}", $"missingrename:choose:{playerId}", $"missing:remove:{playerId}"];
 
     private static void AssertActualButtons(FakeMessageState state, IReadOnlyCollection<string> expectedIds)
     {

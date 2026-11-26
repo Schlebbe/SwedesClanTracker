@@ -368,9 +368,13 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             .AsNoTracking()
             .Where(x => playerIds.Contains(x.Id))
             .ToDictionaryAsync(x => x.Id, ct);
+        var candidates = await GetPromotionCandidatesAsync(events, ct);
 
         var projected = events
-            .Select(x => ToActivityEvent(x, players.TryGetValue(x.PlayerId, out var player) ? player.Username : null, awaitCaseList: null))
+            .Select(x => ToActivityEvent(
+                x,
+                players.TryGetValue(x.PlayerId, out var player) ? player.Username : null,
+                candidates.TryGetValue(GetCandidateId(ReadMetadata(x.MetadataJson)) ?? 0, out var candidate) ? candidate : null))
             .Where(x => string.IsNullOrWhiteSpace(source) || string.Equals(x.Source, source.Trim(), StringComparison.OrdinalIgnoreCase))
             .Where(x => string.IsNullOrWhiteSpace(correlationId) || string.Equals(x.CorrelationId, correlationId.Trim(), StringComparison.OrdinalIgnoreCase))
             .Where(x => string.IsNullOrWhiteSpace(player) ||
@@ -559,8 +563,12 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             .ToListAsync(ct);
         var playerIds = events.Select(x => x.PlayerId).Distinct().ToArray();
         var players = await db.Players.AsNoTracking().Where(x => playerIds.Contains(x.Id)).ToDictionaryAsync(x => x.Id, ct);
+        var candidates = await GetPromotionCandidatesAsync(events, ct);
         return events
-            .Select(x => ToActivityEvent(x, players.TryGetValue(x.PlayerId, out var player) ? player.Username : null, null))
+            .Select(x => ToActivityEvent(
+                x,
+                players.TryGetValue(x.PlayerId, out var player) ? player.Username : null,
+                candidates.TryGetValue(GetCandidateId(ReadMetadata(x.MetadataJson)) ?? 0, out var candidate) ? candidate : null))
             .OrderByDescending(x => x.OccurredAt)
             .Take(take)
             .Select(x => new ConsoleRecentChangeResponse(
@@ -574,7 +582,8 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
                 x.PlayerName,
                 x.Source,
                 x.CorrelationId,
-                x.CaseId))
+                x.CaseId,
+                x.Actor))
             .ToArray();
     }
 
@@ -943,17 +952,45 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             evidence);
     }
 
-    private static ConsoleActivityEventResponse ToActivityEvent(LifecycleEvent lifecycle, string? username, IReadOnlyList<ReviewCaseData>? awaitCaseList)
+    private async Task<Dictionary<int, PromotionCandidateActivityInfo>> GetPromotionCandidatesAsync(
+        IReadOnlyCollection<LifecycleEvent> events,
+        CancellationToken ct)
+    {
+        var candidateIds = events
+            .Select(x => GetCandidateId(ReadMetadata(x.MetadataJson)))
+            .Where(x => x.HasValue)
+            .Select(x => x!.Value)
+            .Distinct()
+            .ToArray();
+        if (candidateIds.Length == 0) return new Dictionary<int, PromotionCandidateActivityInfo>();
+
+        return await db.PromotionCandidates
+            .AsNoTracking()
+            .Where(x => candidateIds.Contains(x.Id))
+            .Select(x => new PromotionCandidateActivityInfo(
+                x.Id,
+                x.PlayerId,
+                x.Player.Username,
+                x.OldRank,
+                x.NewRank,
+                x.Reason,
+                x.Status.ToString()))
+            .ToDictionaryAsync(x => x.Id, ct);
+    }
+
+    private static ConsoleActivityEventResponse ToActivityEvent(LifecycleEvent lifecycle, string? username, PromotionCandidateActivityInfo? candidate)
     {
         var metadata = ReadMetadata(lifecycle.MetadataJson);
         var family = FamilyForEvent(lifecycle.EventType);
         var caseId = family is "unknown" ? null : CaseIdForEvent(lifecycle, family);
-        var observation = ObservationForEvent(lifecycle.EventType, username, metadata);
+        var actor = Pick(metadata, "HandledBy", "RequestedBy", "User", "IgnoredBy");
+        var observation = ObservationForEvent(lifecycle.EventType, username, metadata, candidate);
         var evidence = new List<ConsoleEvidenceResponse>
         {
             new("Observation", observation, "observed", lifecycle.CreatedAt),
             new("Source", Pick(metadata, "Source", "Channel"), Pick(metadata, "Source", "Channel") is null ? "unknown" : "observed", lifecycle.CreatedAt)
         };
+        AddActionEvidence(evidence, lifecycle.EventType, metadata, candidate, actor, lifecycle.CreatedAt);
         return new ConsoleActivityEventResponse(
             lifecycle.Id.ToString(CultureInfo.InvariantCulture),
             lifecycle.EventType,
@@ -965,7 +1002,8 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             Pick(metadata, "Source", "Channel"),
             Pick(metadata, "CorrelationId", "CorrelationID", "TraceId"),
             caseId,
-            evidence);
+            evidence,
+            actor);
     }
 
     private static string? ResolveSubjectKey(LifecycleEvent lifecycle, IReadOnlyDictionary<int, Player> byId)
@@ -1005,9 +1043,20 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         _ => $"Lifecycle review signal is open for {subject}."
     };
 
-    private static string ObservationForEvent(string eventType, string? username, IReadOnlyDictionary<string, string> metadata)
+    private static string ObservationForEvent(
+        string eventType,
+        string? username,
+        IReadOnlyDictionary<string, string> metadata,
+        PromotionCandidateActivityInfo? candidate = null)
     {
         var subject = username ?? Pick(metadata, "Username", "Player", "NewPlayer") ?? "the subject";
+        var actor = Pick(metadata, "HandledBy", "RequestedBy", "User", "IgnoredBy");
+        var actorText = string.IsNullOrWhiteSpace(actor) ? "An operator" : actor;
+        var action = Pick(metadata, "Action") ?? "updated";
+        var previousName = Pick(metadata, "PreviousPlayer", "SuggestedPrevious", "PreviousUsername");
+        var newName = Pick(metadata, "CanonicalPlayer", "NewPlayer", "NewUsername", "Username") ?? subject;
+        var oldRank = candidate?.OldRank ?? Pick(metadata, "OldRank", "PreviousRank", "DbRankBefore");
+        var newRank = candidate?.NewRank ?? Pick(metadata, "AcceptedRank", "NewRank", "RequestedRank", "UpdatedRole", "DbRankAfter", "WomRankAfter");
         return eventType switch
         {
             "NEW_PLAYER" => $"{subject} was recorded as a new player.",
@@ -1018,8 +1067,86 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             "MERGE_ACTION_REQUIRED" => $"Rename/merge review signal is open for {subject}.",
             "TEMPLE_NAME_CHANGE_REQUIRED" => $"Temple name-change follow-up is open for {subject}.",
             "WOM_RANK_MISMATCH_REQUIRED" => $"Rank mismatch observation is open for {subject}.",
+            "MERGE_ACTION_APPLIED" => $"{actorText} resolved the rename: {previousName ?? "previous name unavailable"} -> {newName} ({action}).",
+            "TEMPLE_NAME_CHANGE_ACTION_APPLIED" => $"{actorText} handled the Temple name change for {subject}: {previousName ?? "previous name unavailable"} -> {newName} ({action}).",
+            "PROMOTION_DISCORD_ACTION_APPLIED" => $"{actorText} selected promotion action {action} for {subject}{FormatRankTransition(oldRank, newRank)}.",
+            "PROMOTION_DISCORD_RANK_ACTION_APPLIED" => $"{actorText} applied the Discord rank{FormatRankTransition(oldRank, newRank)} for {subject}.",
+            "WOM_RANK_MISMATCH_ACTION_APPLIED" => $"{actorText} resolved the rank mismatch for {subject}: {FormatRankResolution(action, metadata)}.",
+            "WOM_ROLE_UPDATE_APPLIED" => $"{actorText} handled the Wise Old Man role update for {subject}: {FormatRoleResolution(metadata)}.",
+            "TEMPLE_MISSING_ACTION_APPLIED" => $"{actorText} handled the Temple review for {subject}: {action}.",
+            "WOM_MISSING_ACTION_APPLIED" => $"{actorText} handled the Wise Old Man review for {subject}: {action}.",
+            "WOM_ONLY_ACTION_APPLIED" => $"{actorText} handled the Wise Old Man-only review for {subject}: {action}.",
             _ => HumanizeEventType(eventType)
         };
+    }
+
+    private static void AddActionEvidence(
+        List<ConsoleEvidenceResponse> evidence,
+        string eventType,
+        IReadOnlyDictionary<string, string> metadata,
+        PromotionCandidateActivityInfo? candidate,
+        string? actor,
+        DateTimeOffset observedAt)
+    {
+        var isAction = eventType.EndsWith("_ACTION_APPLIED", StringComparison.OrdinalIgnoreCase) ||
+            eventType is "WOM_ROLE_UPDATE_APPLIED" or "DISCORD_MARK_RENAME_SUSPECT";
+        if (!isAction) return;
+
+        AddEvidence(evidence, "Handled by", actor, observedAt);
+        AddEvidence(evidence, "Action", Pick(metadata, "Action"), observedAt);
+
+        if (eventType is "MERGE_ACTION_APPLIED" or "TEMPLE_NAME_CHANGE_ACTION_APPLIED")
+        {
+            AddEvidence(evidence, "Previous name", Pick(metadata, "PreviousPlayer", "SuggestedPrevious", "PreviousUsername"), observedAt);
+            AddEvidence(evidence, "New name", Pick(metadata, "CanonicalPlayer", "NewPlayer", "NewUsername", "Username"), observedAt);
+        }
+
+        if (eventType is "PROMOTION_DISCORD_ACTION_APPLIED" or "PROMOTION_DISCORD_RANK_ACTION_APPLIED")
+        {
+            AddEvidence(evidence, "Previous rank", candidate?.OldRank ?? Pick(metadata, "OldRank", "PreviousRank"), observedAt);
+            AddEvidence(evidence, "Accepted rank", candidate?.NewRank ?? Pick(metadata, "AcceptedRank", "NewRank", "RequestedRank"), observedAt);
+        }
+
+        if (eventType == "WOM_RANK_MISMATCH_ACTION_APPLIED")
+        {
+            AddEvidence(evidence, "Database rank after", Pick(metadata, "DbRankAfter"), observedAt);
+            AddEvidence(evidence, "Wise Old Man rank after", Pick(metadata, "WomRankAfter", "UpdatedRole"), observedAt);
+        }
+
+        if (eventType == "WOM_ROLE_UPDATE_APPLIED")
+        {
+            AddEvidence(evidence, "Requested role", Pick(metadata, "RequestedRole"), observedAt);
+            AddEvidence(evidence, "Accepted role", Pick(metadata, "UpdatedRole"), observedAt);
+        }
+    }
+
+    private static string FormatRankTransition(string? oldRank, string? newRank)
+    {
+        if (string.IsNullOrWhiteSpace(newRank)) return ": accepted rank unavailable";
+        return string.IsNullOrWhiteSpace(oldRank)
+            ? $": accepted rank {newRank}"
+            : $": accepted rank {oldRank} -> {newRank}";
+    }
+
+    private static string FormatRankResolution(string action, IReadOnlyDictionary<string, string> metadata)
+    {
+        var dbAfter = Pick(metadata, "DbRankAfter", "DbRankBefore");
+        var womAfter = Pick(metadata, "WomRankAfter", "UpdatedRole", "ActualWomRole");
+        return action switch
+        {
+            "sync_wom_to_db" => $"accepted database rank {dbAfter ?? "unavailable"}",
+            "sync_db_to_wom" => $"accepted Wise Old Man rank {womAfter ?? "unavailable"}",
+            "ignore" => $"mismatch allowed (database {dbAfter ?? "unavailable"}, WOM {womAfter ?? "unavailable"})",
+            _ => action
+        };
+    }
+
+    private static string FormatRoleResolution(IReadOnlyDictionary<string, string> metadata)
+    {
+        var requested = Pick(metadata, "RequestedRole") ?? "unavailable";
+        var updated = Pick(metadata, "UpdatedRole") ?? "unavailable";
+        var success = string.Equals(Pick(metadata, "Success"), "true", StringComparison.OrdinalIgnoreCase);
+        return success ? $"accepted role {requested} -> {updated}" : $"failed for requested role {requested}";
     }
 
     private static string HumanizeEventType(string eventType)
@@ -1068,6 +1195,9 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         }
         return null;
     }
+
+    private static int? GetCandidateId(IReadOnlyDictionary<string, string> metadata) =>
+        TryParseInt(Pick(metadata, "CandidateId"));
 
     private static Dictionary<string, string> ReadMetadata(string? json)
     {
@@ -1122,6 +1252,15 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
     private static string FormatTimestamp(DateTimeOffset timestamp) => timestamp.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture);
 
     private static string TrimValue(string value) => value.Length <= 512 ? value : value[..512] + "…";
+
+    private sealed record PromotionCandidateActivityInfo(
+        int Id,
+        int PlayerId,
+        string Player,
+        string OldRank,
+        string NewRank,
+        string Reason,
+        string Status);
 
     private sealed class ReviewCaseData(
         string caseId,
