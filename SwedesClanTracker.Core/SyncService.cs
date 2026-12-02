@@ -544,17 +544,24 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
                 .Select(x => new
                 {
                     x.Id,
-                    x.Username,
-                    Last = x.Snapshots.OrderByDescending(s => s.Timestamp).FirstOrDefault()
+                    x.Username
                 })
                 .ToListAsync(ct);
+            var missingCandidateIds = missingCandidates.Select(x => x.Id).ToArray();
+            IReadOnlyList<PlayerSnapshot> candidateSnapshots = missingCandidateIds.Length == 0
+                ? Array.Empty<PlayerSnapshot>()
+                : await db.PlayerSnapshots
+                    .Where(x => missingCandidateIds.Contains(x.PlayerId))
+                    .OrderByDescending(x => x.Timestamp)
+                    .ToListAsync(ct);
             var rankedCandidates = missingCandidates
-                .Where(x => x.Last is not null)
                 .Select(x => new
                 {
                     x.Id,
                     x.Username,
-                    Match = RenameMatchRules.Evaluate(x.Last!, snapshot)
+                    Match = RenameMatchRules.EvaluateWithTrustedHistory(
+                        candidateSnapshots.Where(s => s.PlayerId == x.Id).ToArray(),
+                        snapshot)
                 })
                 .Where(x => x.Match.IsMatch)
                 .OrderBy(x => x.Match.Score)

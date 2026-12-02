@@ -65,11 +65,15 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
                     : "Handled";
             }
 
-            var mergeMeta = lifecycle
-                .Where(x => x.PlayerId == player.Id && x.EventType == "MERGE_SUGGESTED")
-                .OrderByDescending(x => x.CreatedAt)
-                .Select(x => x.MetadataJson)
-                .FirstOrDefault();
+            var mergeMeta = player.Status == PlayerStatus.MERGE_SUGGESTED
+                ? lifecycle
+                    .Where(x => x.PlayerId == player.Id &&
+                                x.EventType == "MERGE_SUGGESTED" &&
+                                x.Status == "OPEN")
+                    .OrderByDescending(x => x.CreatedAt)
+                    .Select(x => x.MetadataJson)
+                    .FirstOrDefault()
+                : null;
             return new ReviewQueueRowDto(
                 player.Id,
                 player.Username,
@@ -275,7 +279,7 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
     public async Task<IActionResult> ManualMerge(int id, [FromBody] MergeReassignRequest req, CancellationToken ct)
     {
         var handledBy = User.FindFirstValue(ClaimTypes.Name) ?? "web-admin";
-        var result = await mergeReviewService.ReassignAsync(id, req.PreviousUsername ?? "", handledBy, "web", ct);
+        var result = await mergeReviewService.ManualReassignAsync(id, req.PreviousUsername ?? "", handledBy, "web-manual", ct);
         if (!result.Success) return BadRequest(result.Message);
         return Ok(new { message = result.Message });
     }

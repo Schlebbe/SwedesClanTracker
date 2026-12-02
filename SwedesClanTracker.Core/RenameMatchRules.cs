@@ -17,6 +17,7 @@ public static class RenameReviewEventTypes
 
 public static class RenameMatchRules
 {
+    public const int MaxSnapshotsToEvaluate = 5;
     public const int MaxTotalLevelDelta = 5;
     public const double MaxEhbDelta = 10;
     public const double MaxEhpDelta = 10;
@@ -25,6 +26,44 @@ public static class RenameMatchRules
     public const int MaxPetCountDeltaWithStrongIdentity = 1;
     public const int MaxCollectionsDeltaWhenIgnoringZeroEhb = 2;
     public const int MaxPetCountDeltaWhenIgnoringZeroEhb = 1;
+
+    public static RenameMatchEvaluation EvaluateWithTrustedHistory(
+        IReadOnlyList<PlayerSnapshot> previousSnapshots,
+        PlayerSnapshot newSnapshot)
+    {
+        if (previousSnapshots.Count == 0)
+        {
+            return new RenameMatchEvaluation(false, 0, 0, 0, 0, 0, double.MaxValue, null);
+        }
+
+        var orderedSnapshots = previousSnapshots
+            .OrderByDescending(x => x.Timestamp)
+            .Take(MaxSnapshotsToEvaluate)
+            .ToArray();
+        var latestEvaluation = Evaluate(orderedSnapshots[0], newSnapshot);
+        if (latestEvaluation.IsMatch || !HasStableIdentitySignals(latestEvaluation))
+        {
+            return latestEvaluation;
+        }
+
+        var historicalMatch = orderedSnapshots
+            .Skip(1)
+            .Select(snapshot => Evaluate(snapshot, newSnapshot))
+            .Where(x => x.IsMatch)
+            .OrderBy(x => x.Score)
+            .FirstOrDefault();
+        if (historicalMatch is null)
+        {
+            return latestEvaluation;
+        }
+
+        return historicalMatch with
+        {
+            EhbIgnoredReason = string.IsNullOrWhiteSpace(historicalMatch.EhbIgnoredReason)
+                ? "historical-snapshot-after-latest-ehb-outlier"
+                : $"{historicalMatch.EhbIgnoredReason};historical-snapshot-after-latest-ehb-outlier"
+        };
+    }
 
     public static RenameMatchEvaluation Evaluate(PlayerSnapshot previousSnapshot, PlayerSnapshot newSnapshot)
     {
@@ -110,4 +149,13 @@ public static class RenameMatchRules
     }
 
     private static bool IsZero(double value) => Math.Abs(value) < 0.000001;
+
+    private static bool HasStableIdentitySignals(RenameMatchEvaluation evaluation)
+    {
+        return evaluation.TotalLevelDelta <= MaxTotalLevelDelta &&
+            evaluation.EhpDelta <= MaxEhpDelta &&
+            evaluation.CollectionsDelta <= MaxCollectionsDeltaWithStrongIdentity &&
+            evaluation.PetCountDelta <= MaxPetCountDeltaWithStrongIdentity &&
+            evaluation.EhbDelta > MaxEhbDeltaWithStrongIdentity;
+    }
 }

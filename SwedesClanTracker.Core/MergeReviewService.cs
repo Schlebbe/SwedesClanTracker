@@ -7,6 +7,7 @@ public interface IMergeReviewService
 {
     Task<MergeActionResult> ConfirmSuggestedAsync(int newPlayerId, string handledBy, string source, CancellationToken ct);
     Task<MergeActionResult> ReassignAsync(int newPlayerId, string previousUsername, string handledBy, string source, CancellationToken ct);
+    Task<MergeActionResult> ManualReassignAsync(int newPlayerId, string previousUsername, string handledBy, string source, CancellationToken ct);
     Task<MergeActionResult> AbortAsync(int newPlayerId, string handledBy, string source, CancellationToken ct);
 }
 
@@ -33,6 +34,26 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
         if (string.IsNullOrWhiteSpace(previousUsername)) return new(false, "Previous username is required.");
 
         return await MergeIntoPreviousAsync(newPlayer, previousUsername, "reassign", handledBy, source, ct);
+    }
+
+    public async Task<MergeActionResult> ManualReassignAsync(int newPlayerId, string previousUsername, string handledBy, string source, CancellationToken ct)
+    {
+        var newPlayer = await db.Players.FirstOrDefaultAsync(x => x.Id == newPlayerId, ct);
+        if (newPlayer is null) return new(false, "New player not found.");
+        if (newPlayer.Status == PlayerStatus.REMOVED_CONFIRMED)
+        {
+            return new(false, "Removed players cannot be manually merged.");
+        }
+        if (string.IsNullOrWhiteSpace(previousUsername)) return new(false, "Previous username is required.");
+
+        return await MergeIntoPreviousAsync(
+            newPlayer,
+            previousUsername,
+            "manual-reassign",
+            handledBy,
+            source,
+            ct,
+            useExistingMergeMetadata: newPlayer.Status == PlayerStatus.MERGE_SUGGESTED);
     }
 
     public async Task<MergeActionResult> AbortAsync(int newPlayerId, string handledBy, string source, CancellationToken ct)
@@ -73,7 +94,14 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
         return new(true, "Rename review aborted. New player kept as new identity.");
     }
 
-    private async Task<MergeActionResult> MergeIntoPreviousAsync(Player newPlayer, string previousUsername, string action, string handledBy, string source, CancellationToken ct)
+    private async Task<MergeActionResult> MergeIntoPreviousAsync(
+        Player newPlayer,
+        string previousUsername,
+        string action,
+        string handledBy,
+        string source,
+        CancellationToken ct,
+        bool useExistingMergeMetadata = true)
     {
         var normalizedPrevious = UsernameRules.NormalizeUsername(previousUsername);
         var oldPlayer = await db.Players.FirstOrDefaultAsync(x =>
@@ -81,7 +109,19 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
             x.Username.ToLower() == normalizedPrevious.ToLower(), ct);
         if (oldPlayer is null) return new(false, $"Previous player '{previousUsername}' was not found.");
 
-        var originalMergeMetadata = await GetLatestMergeMetadataAsync(newPlayer.Id, ct);
+        var openMergeReviews = await MergeReviewPolicy.GetOpenReferencesAsync(db, ct);
+        if (MergeReviewPolicy.ControlsPreviousIdentity(
+                openMergeReviews,
+                oldPlayer.Id,
+                oldPlayer.Username,
+                newPlayer.Id))
+        {
+            return new(false, $"Previous player '{previousUsername}' is controlled by another open rename review.");
+        }
+
+        var originalMergeMetadata = useExistingMergeMetadata
+            ? await GetLatestMergeMetadataAsync(newPlayer.Id, ct)
+            : [];
         var originalPreviousId = ParseInt(Pick(originalMergeMetadata, "SuggestedPreviousPlayerId", "PreviousPlayerId"));
         var originalPreviousUsername = Pick(originalMergeMetadata, "SuggestedPrevious", "PreviousPlayer");
         var originalPrevious = await FindPreviousPlayerAsync(
@@ -206,7 +246,9 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
     private async Task<Dictionary<string, string>> GetLatestMergeMetadataAsync(int newPlayerId, CancellationToken ct)
     {
         var ev = await db.LifecycleEvents
-            .Where(x => x.PlayerId == newPlayerId && x.EventType == "MERGE_SUGGESTED")
+            .Where(x => x.PlayerId == newPlayerId &&
+                        x.EventType == "MERGE_SUGGESTED" &&
+                        x.Status == "OPEN")
             .OrderByDescending(x => x.CreatedAt)
             .ThenByDescending(x => x.Id)
             .FirstOrDefaultAsync(ct);

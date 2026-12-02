@@ -664,6 +664,76 @@ public class TrackerSyncServiceTests
         Assert.Equal("DONE", recheckEvent.Status);
     }
 
+    [Fact]
+    public async Task ProcessPlayerAsync_rechecks_active_player_against_recent_trusted_snapshot_after_ehb_outlier()
+    {
+        await using var db = CreateDbContext();
+        var previousPlayer = new Player
+        {
+            Username = "Ticsmongo",
+            CurrentRank = "Lieutenant",
+            EligibleRank = "Lieutenant",
+            Status = PlayerStatus.MISSING_PENDING_REVIEW,
+            LastSeen = DateTimeOffset.UtcNow.AddDays(-5)
+        };
+        var currentPlayer = new Player
+        {
+            Username = "Eljest",
+            CurrentRank = "Brassican",
+            EligibleRank = "Lieutenant",
+            Status = PlayerStatus.ACTIVE,
+            LastSeen = DateTimeOffset.UtcNow
+        };
+        db.Players.AddRange(previousPlayer, currentPlayer);
+        await db.SaveChangesAsync();
+        var now = DateTimeOffset.UtcNow;
+        db.PlayerSnapshots.AddRange(
+            new PlayerSnapshot
+            {
+                PlayerId = previousPlayer.Id,
+                Timestamp = now,
+                TotalLevel = 2202,
+                Ehb = 52.1144,
+                Ehp = 1147.9719,
+                Collections = 564,
+                PetCount = 5
+            },
+            new PlayerSnapshot
+            {
+                PlayerId = previousPlayer.Id,
+                Timestamp = now.AddMinutes(-1),
+                TotalLevel = 2202,
+                Ehb = 118.9472,
+                Ehp = 1147.9719,
+                Collections = 564,
+                PetCount = 5
+            });
+        db.LifecycleEvents.Add(new LifecycleEvent
+        {
+            PlayerId = currentPlayer.Id,
+            EventType = RenameReviewEventTypes.RecheckRequested,
+            MetadataJson = JsonUtil.Serialize(new { currentPlayer.Username, Source = "test" }),
+            Status = "OPEN",
+            CreatedAt = now
+        });
+        await db.SaveChangesAsync();
+
+        var service = new TrackerSyncService(
+            db,
+            new FakeTempleClient([], new PlayerStatsDto(2202, 118.9472, 1150.6965, 567), 5),
+            new FakeWiseOldManClient(new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)));
+
+        await service.ProcessPlayerAsync(currentPlayer.Id, CancellationToken.None);
+
+        var updatedPlayer = await db.Players.SingleAsync(x => x.Id == currentPlayer.Id);
+        var mergeEvent = await db.LifecycleEvents.SingleAsync(x =>
+            x.PlayerId == currentPlayer.Id && x.EventType == "MERGE_ACTION_REQUIRED");
+
+        Assert.Equal(PlayerStatus.MERGE_SUGGESTED, updatedPlayer.Status);
+        Assert.Contains("Ticsmongo", mergeEvent.MetadataJson, StringComparison.Ordinal);
+        Assert.Contains("historical-snapshot-after-latest-ehb-outlier", mergeEvent.MetadataJson, StringComparison.Ordinal);
+    }
+
     private static Exception CreateWomFetchFailure(string failureKind) =>
         failureKind switch
         {

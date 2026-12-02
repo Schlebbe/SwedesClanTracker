@@ -137,6 +137,87 @@ public class MergeReviewServiceTests
     }
 
     [Fact]
+    public async Task ManualReassignAsync_merges_non_suggested_new_player_using_explicit_previous_username()
+    {
+        await using var db = CreateDbContext();
+        var previousPlayer = new Player
+        {
+            Username = "Ticsmongo",
+            Status = PlayerStatus.MISSING_PENDING_REVIEW,
+            LastSeen = DateTimeOffset.UtcNow.AddDays(-5)
+        };
+        var currentPlayer = new Player
+        {
+            Username = "Eljest",
+            Status = PlayerStatus.ACTIVE,
+            LastSeen = DateTimeOffset.UtcNow
+        };
+        db.Players.AddRange(previousPlayer, currentPlayer);
+        await db.SaveChangesAsync();
+        db.PlayerSnapshots.AddRange(
+            new PlayerSnapshot
+            {
+                PlayerId = previousPlayer.Id,
+                Timestamp = DateTimeOffset.UtcNow.AddDays(-5),
+                TotalLevel = 2202,
+                Ehb = 118.9472,
+                Ehp = 1147.9719,
+                Collections = 564,
+                PetCount = 5
+            },
+            new PlayerSnapshot
+            {
+                PlayerId = currentPlayer.Id,
+                Timestamp = DateTimeOffset.UtcNow,
+                TotalLevel = 2202,
+                Ehb = 118.9472,
+                Ehp = 1150.6965,
+                Collections = 567,
+                PetCount = 5
+            });
+        await db.SaveChangesAsync();
+
+        var result = await new MergeReviewService(db, new FakeWiseOldManClient())
+            .ManualReassignAsync(currentPlayer.Id, "Ticsmongo", "tester", "test-manual", CancellationToken.None);
+
+        Assert.True(result.Success);
+        db.ChangeTracker.Clear();
+        Assert.DoesNotContain(await db.Players.ToListAsync(), x => x.Id == currentPlayer.Id);
+        var canonicalPlayer = await db.Players.SingleAsync(x => x.Id == previousPlayer.Id);
+        Assert.Equal("Eljest", canonicalPlayer.Username);
+        Assert.Equal(PlayerStatus.ACTIVE, canonicalPlayer.Status);
+        Assert.Equal(2, await db.PlayerSnapshots.CountAsync(x => x.PlayerId == canonicalPlayer.Id));
+        var applied = await db.LifecycleEvents.SingleAsync(x =>
+            x.PlayerId == canonicalPlayer.Id && x.EventType == "MERGE_ACTION_APPLIED");
+        Assert.Contains("\"Action\":\"manual-reassign\"", applied.MetadataJson, StringComparison.Ordinal);
+        Assert.Contains("\"PreviousPlayer\":\"Ticsmongo\"", applied.MetadataJson, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ManualReassignAsync_rejects_unknown_previous_without_mutating_new_player()
+    {
+        await using var db = CreateDbContext();
+        var currentPlayer = new Player
+        {
+            Username = "Eljest",
+            Status = PlayerStatus.ACTIVE,
+            LastSeen = DateTimeOffset.UtcNow
+        };
+        db.Players.Add(currentPlayer);
+        await db.SaveChangesAsync();
+
+        var result = await new MergeReviewService(db, new FakeWiseOldManClient())
+            .ManualReassignAsync(currentPlayer.Id, "UnknownOldName", "tester", "test-manual", CancellationToken.None);
+
+        Assert.False(result.Success);
+        Assert.Contains("was not found", result.Message, StringComparison.Ordinal);
+        db.ChangeTracker.Clear();
+        var persisted = await db.Players.SingleAsync();
+        Assert.Equal("Eljest", persisted.Username);
+        Assert.Equal(PlayerStatus.ACTIVE, persisted.Status);
+    }
+
+    [Fact]
     public async Task ConfirmSuggestedAsync_closes_transferred_requirements_and_preserves_existing_missing_event_ids()
     {
         await using var db = CreateDbContext();

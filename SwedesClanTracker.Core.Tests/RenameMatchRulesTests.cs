@@ -78,6 +78,38 @@ public class RenameMatchRulesTests
         Assert.False(result.IsMatch);
     }
 
+    [Fact]
+    public void EvaluateWithTrustedHistory_uses_recent_snapshot_when_latest_has_ehb_only_outlier()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var latest = Snapshot(totalLevel: 2202, ehb: 52.1144, ehp: 1147.9719, collections: 564, pets: 5);
+        latest.Timestamp = now;
+        var trusted = Snapshot(totalLevel: 2202, ehb: 118.9472, ehp: 1147.9719, collections: 564, pets: 5);
+        trusted.Timestamp = now.AddMinutes(-1);
+        var current = Snapshot(totalLevel: 2202, ehb: 118.9472, ehp: 1150.6965, collections: 567, pets: 5);
+
+        var result = RenameMatchRules.EvaluateWithTrustedHistory([latest, trusted], current);
+
+        Assert.True(result.IsMatch);
+        Assert.Equal(0, result.EhbDelta, 6);
+        Assert.Equal("historical-snapshot-after-latest-ehb-outlier", result.EhbIgnoredReason);
+    }
+
+    [Fact]
+    public void EvaluateWithTrustedHistory_does_not_fall_back_when_latest_identity_signals_diverge()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var latest = Snapshot(totalLevel: 2000, ehb: 52.1144, ehp: 800, collections: 400, pets: 2);
+        latest.Timestamp = now;
+        var trusted = Snapshot(totalLevel: 2202, ehb: 118.9472, ehp: 1147.9719, collections: 564, pets: 5);
+        trusted.Timestamp = now.AddMinutes(-1);
+        var current = Snapshot(totalLevel: 2202, ehb: 118.9472, ehp: 1150.6965, collections: 567, pets: 5);
+
+        var result = RenameMatchRules.EvaluateWithTrustedHistory([latest, trusted], current);
+
+        Assert.False(result.IsMatch);
+    }
+
     private static PlayerSnapshot Snapshot(int totalLevel, double ehb, double ehp, int collections, int pets)
     {
         return new PlayerSnapshot
