@@ -125,6 +125,44 @@ public sealed class ReadOnlyConsoleQueryServiceTests
     }
 
     [Fact]
+    public async Task Review_projection_supersedes_wom_only_case_for_suggested_previous_identity()
+    {
+        await using var db = CreateDatabase();
+        var now = DateTimeOffset.UtcNow;
+        var current = new Player { Username = "Stonehall", LastSeen = now, LastSynced = now, Status = PlayerStatus.MERGE_SUGGESTED };
+        db.Players.Add(current);
+        await db.SaveChangesAsync();
+        db.LifecycleEvents.AddRange(
+            new LifecycleEvent
+            {
+                PlayerId = current.Id,
+                EventType = "MERGE_ACTION_REQUIRED",
+                MetadataJson = JsonUtil.Serialize(new { current.Username, SuggestedPrevious = "Ironhold" }),
+                Status = "OPEN",
+                CreatedAt = now
+            },
+            new LifecycleEvent
+            {
+                PlayerId = current.Id,
+                EventType = "WOM_ONLY_ACTION_REQUIRED",
+                MetadataJson = JsonUtil.Serialize(new { Username = "Ironhold", ActualWomRole = "Member" }),
+                Status = "OPEN",
+                CreatedAt = now.AddMinutes(-1)
+            });
+        await db.SaveChangesAsync();
+
+        var queue = await CreateService(db).GetReviewQueueAsync(null, null, null, 1, 50, CancellationToken.None);
+
+        var merge = Assert.Single(queue.Items, x => x.Family == "rename-merge");
+        var womOnly = Assert.Single(queue.Items, x => x.Family == "wom-only");
+        Assert.Equal("open", merge.State);
+        Assert.Equal("superseded", womOnly.State);
+        Assert.Empty(womOnly.Actions);
+        Assert.Contains(womOnly.Warnings, warning => warning.Contains("WOM-only", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(merge.SupersededCases, related => related.CaseId == womOnly.CaseId);
+    }
+
+    [Fact]
     public async Task Review_projection_suppresses_previous_identity_actions_but_retains_evidence()
     {
         await using var db = CreateDatabase();

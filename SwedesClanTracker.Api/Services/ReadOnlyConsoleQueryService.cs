@@ -644,13 +644,13 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             var related = cases.Where(x =>
                 x != merge &&
                 ((x.PlayerId.HasValue && x.PlayerId == merge.PlayerId) ||
-                 IsMissingCaseControlledByMerge(x, merge))).ToArray();
+                 IsCaseControlledByMerge(x, merge))).ToArray();
             foreach (var item in related)
             {
                 item.State = "superseded";
                 item.Precedence = "Rename/merge is the controlling identity signal for this player.";
                 item.Actions = [];
-                item.Warnings.Add("Independent missing-roster actions are suppressed while the rename review is open; the underlying evidence is retained.");
+                item.Warnings.Add("Independent missing-roster or WOM-only actions are suppressed while the rename review is open; the underlying evidence is retained.");
                 merge.SupersededCases.Add(new ConsoleRelatedCaseResponse(item.CaseId, item.Family, "superseded", item.Subject));
                 item.RelatedCases.Add(new ConsoleRelatedCaseResponse(merge.CaseId, merge.Family, "superseded", merge.Subject));
             }
@@ -680,9 +680,9 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         }
     }
 
-    private static bool IsMissingCaseControlledByMerge(ReviewCaseData item, ReviewCaseData merge)
+    private static bool IsCaseControlledByMerge(ReviewCaseData item, ReviewCaseData merge)
     {
-        if (item.Family is not ("temple-missing" or "wom-missing") ||
+        if (item.Family is not ("temple-missing" or "wom-missing" or "wom-only") ||
             string.IsNullOrWhiteSpace(merge.SuggestedPreviousUsername) && !merge.SuggestedPreviousPlayerId.HasValue)
         {
             return false;
