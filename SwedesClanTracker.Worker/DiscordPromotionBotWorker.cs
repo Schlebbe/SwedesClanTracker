@@ -7863,7 +7863,8 @@ public class DiscordPromotionBotWorker(
                 (x.EventType == "WOM_MISSING_ACTION_REQUIRED" ||
                  x.EventType == "TEMPLE_MISSING_ACTION_REQUIRED" ||
                  x.EventType == "MISSING_IN_ROSTER" ||
-                 x.EventType == "WOM_ONLY_ACTION_REQUIRED" ||
+                 // Removal recovery needs historical missing events, but a resolved WOM-only name is no longer a candidate.
+                 (x.EventType == "WOM_ONLY_ACTION_REQUIRED" && x.Status == "OPEN") ||
                  x.EventType == "WOM_ONLY_IGNORED" ||
                  x.EventType == "MERGE_ACTION_REQUIRED" ||
                  x.EventType == "WOM_MISSING_ACTION_APPLIED" ||

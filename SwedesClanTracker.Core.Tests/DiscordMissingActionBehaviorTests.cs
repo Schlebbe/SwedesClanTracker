@@ -88,6 +88,88 @@ public sealed class DiscordMissingActionBehaviorTests
         Assert.Contains("controlled by an open rename review", responses[0], StringComparison.OrdinalIgnoreCase);
     }
 
+    [Theory]
+    [InlineData(PlayerStatus.MISSING_PENDING_REVIEW, false)]
+    [InlineData(PlayerStatus.MISSING_PENDING_REVIEW, true)]
+    [InlineData(PlayerStatus.REMOVED_CONFIRMED, true)]
+    public async Task Rename_card_uses_only_open_wom_only_evidence(
+        PlayerStatus previousStatus,
+        bool hasFreshCandidate)
+    {
+        await using var db = CreateDbContext();
+        var now = DateTimeOffset.UtcNow;
+        var previous = new Player { Username = "Old Name", CurrentRank = "Lieutenant", Status = previousStatus };
+        db.Players.Add(previous);
+        await db.SaveChangesAsync();
+
+        LifecycleEvent WomOnly(string username, string status, DateTimeOffset createdAt) => new()
+        {
+            PlayerId = previous.Id,
+            EventType = "WOM_ONLY_ACTION_REQUIRED",
+            MetadataJson = JsonUtil.Serialize(new { Username = username, ActualWomRole = "Lieutenant" }),
+            Status = status,
+            CreatedAt = createdAt
+        };
+
+        // A different rename already consumed this same-rank requirement inside the six-hour window.
+        db.LifecycleEvents.Add(WomOnly("Prior Name", "DONE", now.AddHours(-3)));
+        var removed = previousStatus == PlayerStatus.REMOVED_CONFIRMED;
+        db.LifecycleEvents.Add(new LifecycleEvent
+        {
+            PlayerId = previous.Id,
+            EventType = "TEMPLE_MISSING_ACTION_REQUIRED",
+            MetadataJson = JsonUtil.Serialize(new { previous.Username }),
+            Status = removed ? "DONE" : "OPEN",
+            CreatedAt = now.AddMinutes(-10)
+        });
+        if (removed)
+        {
+            db.LifecycleEvents.Add(new LifecycleEvent
+            {
+                PlayerId = previous.Id,
+                EventType = "TEMPLE_MISSING_ACTION_APPLIED",
+                MetadataJson = JsonUtil.Serialize(new { Action = "remove" }),
+                Status = "DONE",
+                CreatedAt = now.AddMinutes(-5)
+            });
+        }
+        var fresh = WomOnly("Fresh Name", "OPEN", now.AddMinutes(-2));
+        if (hasFreshCandidate) db.LifecycleEvents.Add(fresh);
+        await db.SaveChangesAsync();
+
+        var state = new FakeMessageState();
+        var channel = CreateFakeMessageChannel(state, 321UL, 900UL);
+        await using var provider = BuildProvider(db, new FakeWiseOldManClient());
+        var worker = CreateWorker(
+            provider,
+            new RecordingHttpClientFactory(),
+            new DiscordPromotionBotWorkerTestHooks
+            {
+                ResolveMessageChannelAsync = _ => Task.FromResult<object?>(channel)
+            });
+        SetWorkerDiscordState(worker, 321UL);
+
+        await InvokePrivateAsync(worker, "PostTempleNameChangeNeededMessages", CancellationToken.None);
+
+        db.ChangeTracker.Clear();
+        var reviews = await db.LifecycleEvents
+            .Where(x => x.EventType == TempleNameChangeReviewEventTypes.Required)
+            .ToListAsync();
+        if (!hasFreshCandidate)
+        {
+            Assert.Empty(reviews);
+            Assert.Equal(0, state.SendCalls);
+            return;
+        }
+
+        Assert.Equal(1, state.SendCalls);
+        var review = Assert.Single(reviews);
+        Assert.Equal(previous.Id, review.PlayerId);
+        using var metadata = JsonDocument.Parse(review.MetadataJson);
+        Assert.Equal("Fresh Name", metadata.RootElement.GetProperty("NewUsername").GetString());
+        Assert.Equal(fresh.Id, metadata.RootElement.GetProperty("WomOnlyEventId").GetInt32());
+    }
+
     [Fact]
     public async Task Unrelated_missing_identity_keeps_the_existing_remove_behavior()
     {
