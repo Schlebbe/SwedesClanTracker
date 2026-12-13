@@ -9,7 +9,10 @@ public interface IPromotionApprovalService
         Player player,
         string handledBy,
         string source,
-        CancellationToken ct);
+        CancellationToken ct,
+        Action<PromotionApprovalResult>? recordApproval = null);
+
+    Task<bool> DismissAsync(PromotionCandidate candidate, Action recordDismissal, CancellationToken ct);
 }
 
 public sealed record PromotionApprovalResult(
@@ -30,17 +33,110 @@ public sealed class PromotionApprovalService(
         Player player,
         string handledBy,
         string source,
-        CancellationToken ct)
+        CancellationToken ct,
+        Action<PromotionApprovalResult>? recordApproval = null)
     {
-        if (candidate.Status != PromotionStatus.PENDING)
+        return await WithDecisionLockAsync(candidate, async () =>
         {
-            return new PromotionApprovalResult(
-                Approved: false,
-                Retryable: false,
-                candidate.CandidateType,
-                $"Promotion was already handled ({candidate.Status}).");
+            var rejection = await CheckEligibilityAsync(candidate, player, ct);
+            if (rejection is not null)
+            {
+                return new PromotionApprovalResult(false, false, candidate.CandidateType, rejection);
+            }
+
+            var result = await ApplyAsync(candidate, player, handledBy, source, ct);
+            if (result.Approved)
+            {
+                // Both adapters stage their own audit/card update in the same commit.
+                recordApproval?.Invoke(result);
+                await db.SaveChangesAsync(ct);
+            }
+            return result;
+        }, ct);
+    }
+
+    public Task<bool> DismissAsync(PromotionCandidate candidate, Action recordDismissal, CancellationToken ct) =>
+        WithDecisionLockAsync(candidate, async () =>
+        {
+            if (!await IsStillPendingAsync(candidate, ct)) return false;
+
+            candidate.Status = PromotionStatus.DISMISSED;
+            recordDismissal();
+            await db.SaveChangesAsync(ct);
+            return true;
+        }, ct);
+
+    private async Task<T> WithDecisionLockAsync<T>(
+        PromotionCandidate candidate, Func<Task<T>> decide, CancellationToken ct)
+    {
+        // API and Discord run in different processes. Serialize per player, even for
+        // different cards, before re-reading the decision and making a bounded WOM call.
+        if (!db.Database.IsNpgsql()) return await decide();
+
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        await db.Database.ExecuteSqlAsync($"""
+            SELECT 1 FROM "Players" WHERE "Id" = {candidate.PlayerId} FOR UPDATE;
+            SELECT 1 FROM "PromotionCandidates" WHERE "Id" = {candidate.Id} FOR UPDATE;
+            """, ct);
+        var result = await decide();
+        await transaction.CommitAsync(ct);
+        return result;
+    }
+
+    private async Task<bool> IsStillPendingAsync(PromotionCandidate candidate, CancellationToken ct) =>
+        candidate.Status == PromotionStatus.PENDING && db.Entry(candidate).State == EntityState.Unchanged &&
+        await db.PromotionCandidates.AnyAsync(x =>
+            x.Id == candidate.Id && x.Status == PromotionStatus.PENDING &&
+            x.PlayerId == candidate.PlayerId && x.OldRank == candidate.OldRank && x.NewRank == candidate.NewRank &&
+            x.CandidateType == candidate.CandidateType && x.WomRoleAtEvaluation == candidate.WomRoleAtEvaluation, ct);
+
+    private async Task<string?> CheckEligibilityAsync(PromotionCandidate candidate, Player player, CancellationToken ct)
+    {
+        if (candidate.PlayerId != player.Id || db.Entry(player).State != EntityState.Unchanged ||
+            !await IsStillPendingAsync(candidate, ct))
+            return "This promotion changed or was already handled. Refresh the queue.";
+
+        // Approve-all and a Discord interaction can both hold tracked rows from
+        // before another decision. Do not rely on EF identity resolution here.
+        var username = player.Username;
+        await db.Entry(player).ReloadAsync(ct);
+        if (db.Entry(player).State == EntityState.Detached || player.Username != username ||
+            player.Status != PlayerStatus.ACTIVE)
+            return "The player changed or is not active. Refresh the queue.";
+
+        if (!RankRules.IsExactKnownClanRankMatch(candidate.OldRank, player.CurrentRank) ||
+            !RankRules.IsExactKnownClanRankMatch(candidate.NewRank, player.EligibleRank) ||
+            RankRules.RankOrder(candidate.NewRank) <= RankRules.RankOrder(player.CurrentRank))
+            return "The proposed rank change is no longer a current upward promotion. Refresh the player.";
+
+        var latest = await db.PlayerSnapshots.AsNoTracking()
+            .Where(x => x.PlayerId == player.Id)
+            .OrderByDescending(x => x.Timestamp)
+            .ThenByDescending(x => x.Id)
+            .FirstOrDefaultAsync(ct);
+        if (latest is null) return "No accepted snapshot is available. Refresh the player.";
+
+        // Web manual-pet edits can precede the next sync. Never mutate the accepted snapshot.
+        latest.PetCount = player.ManualPetOverride ?? player.StoredPetCount;
+        if (!RankRules.IsExactKnownClanRankMatch(RankEvaluator.Evaluate(latest).Rank, candidate.NewRank))
+            return "The latest stats no longer support this promotion. Refresh the player.";
+
+        if (await db.LifecycleEvents.AnyAsync(x =>
+                x.Status == "OPEN" && x.EventType == "MERGE_ACTION_REQUIRED", ct))
+        {
+            var references = await MergeReviewPolicy.GetOpenReferencesAsync(db, ct);
+            if (MergeReviewPolicy.ControlsPreviousIdentity(references, player.Id, player.Username) ||
+                await db.LifecycleEvents.AnyAsync(x => x.PlayerId == player.Id &&
+                    x.Status == "OPEN" && x.EventType == "MERGE_ACTION_REQUIRED", ct))
+                return "Promotion paused while the rename review is open.";
         }
 
+        return null;
+    }
+
+    private async Task<PromotionApprovalResult> ApplyAsync(
+        PromotionCandidate candidate, Player player, string handledBy, string source, CancellationToken ct)
+    {
         var candidateType = candidate.CandidateType;
         var womRoleBefore = candidate.WomRoleAtEvaluation;
 
@@ -54,6 +150,13 @@ public sealed class PromotionApprovalService(
 
             candidateType = candidate.CandidateType;
             womRoleBefore = candidate.WomRoleAtEvaluation;
+        }
+
+        if (candidateType != RankRules.ClassifyPromotionCandidate(candidate.NewRank, womRoleBefore) ||
+            RankRules.RankOrder(womRoleBefore ?? "") > RankRules.RankOrder(candidate.NewRank))
+        {
+            return new PromotionApprovalResult(false, false, candidateType,
+                "The observed Wise Old Man role is higher or inconsistent with this promotion. Review the role separately.");
         }
 
         WomRoleUpdateResult? womUpdate = null;
@@ -126,6 +229,12 @@ public sealed class PromotionApprovalService(
         {
             using var timeout = CreateWomTimeout(ct);
             var womRole = await wiseOldManClient.GetMemberRoleAsync(player.Username, timeout.Token);
+            if (RankRules.RankOrder(womRole ?? "") > RankRules.RankOrder(candidate.NewRank))
+            {
+                return (false, new PromotionApprovalResult(false, false, candidate.CandidateType,
+                    "The observed Wise Old Man role is higher than this promotion. Review the role separately."));
+            }
+
             candidate.WomRoleAtEvaluation = NormalizeObservedRole(womRole);
             candidate.CandidateType = RankRules.ClassifyPromotionCandidate(candidate.NewRank, womRole);
 

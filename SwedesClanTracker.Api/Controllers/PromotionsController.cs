@@ -41,8 +41,10 @@ public class PromotionsController(
     {
         var c = await db.PromotionCandidates.FirstOrDefaultAsync(x => x.Id == id, ct);
         if (c is null) return NotFound();
-        var p = await db.Players.FirstAsync(x => x.Id == c.PlayerId, ct);
-        var approval = await promotionApprovalService.ApproveAsync(c, p, GetHandledBy(), "web", ct);
+        var p = await db.Players.FirstOrDefaultAsync(x => x.Id == c.PlayerId, ct);
+        if (p is null) return Conflict("The player is no longer available.");
+        var approval = await promotionApprovalService.ApproveAsync(
+            c, p, GetHandledBy(), "web", ct, _ => QueueDiscordMessageUpdate(c.PlayerId, c.Id, "approve"));
         if (!approval.Approved)
         {
             var statusCode = approval.Retryable
@@ -59,8 +61,6 @@ public class PromotionsController(
             return StatusCode(statusCode, problem);
         }
 
-        QueueDiscordMessageUpdate(c.PlayerId, c.Id, "approve");
-        await db.SaveChangesAsync(ct);
         return Ok(new
         {
             Success = approval.WomUpdate?.Success ?? true,
@@ -75,10 +75,9 @@ public class PromotionsController(
     {
         var c = await db.PromotionCandidates.FirstOrDefaultAsync(x => x.Id == id, ct);
         if (c is null) return NotFound();
-        c.Status = PromotionStatus.DISMISSED;
-        QueueDiscordMessageUpdate(c.PlayerId, c.Id, "dismiss");
-        await db.SaveChangesAsync(ct);
-        return Ok();
+        var dismissed = await promotionApprovalService.DismissAsync(
+            c, () => QueueDiscordMessageUpdate(c.PlayerId, c.Id, "dismiss"), ct);
+        return dismissed ? Ok() : Conflict("This promotion changed or was already handled.");
     }
 
     [HttpPost("approve-all")]
@@ -103,12 +102,9 @@ public class PromotionsController(
                 p,
                 handledBy,
                 "web-approve-all",
-                ct);
-            if (approval.Approved)
-            {
-                approved++;
-                QueueDiscordMessageUpdate(c.PlayerId, c.Id, "approve");
-            }
+                ct,
+                _ => QueueDiscordMessageUpdate(c.PlayerId, c.Id, "approve"));
+            if (approval.Approved) approved++;
 
             womUpdates.Add(new
             {
@@ -120,7 +116,6 @@ public class PromotionsController(
                 UpdatedRole = approval.WomUpdate?.UpdatedRole,
                 approval.CandidateType
             });
-            await db.SaveChangesAsync(ct);
         }
 
         return Ok(new { approved, womUpdates });

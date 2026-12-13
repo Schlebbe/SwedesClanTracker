@@ -50,6 +50,140 @@ public sealed class PromotionsControllerTests
         Assert.Equal("Commander", row.GetProperty("WomRoleAtEvaluation").GetString());
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Bulk_approves_only_the_current_target_in_either_order(bool higherFirst)
+    {
+        await using var db = CreateDbContext();
+        var (controller, player, lower, higher, wom) = await SeedCompetingPromotionsAsync(db, higherFirst);
+
+        var response = Assert.IsType<OkObjectResult>(await controller.ApproveAll(CancellationToken.None));
+
+        var json = JsonSerializer.SerializeToElement(response.Value);
+        Assert.Equal(1, json.GetProperty("approved").GetInt32());
+        var updates = json.GetProperty("womUpdates").EnumerateArray().ToArray();
+        Assert.Equal(2, updates.Length);
+        Assert.False(updates.Single(x => x.GetProperty("Id").GetInt32() == lower.Id).GetProperty("Success").GetBoolean());
+        Assert.True(updates.Single(x => x.GetProperty("Id").GetInt32() == higher.Id).GetProperty("Success").GetBoolean());
+        Assert.Equal(["Captain"], wom.Updates);
+        await AssertOnlyHigherApprovedAsync(db, player.Id, lower.Id, higher.Id);
+    }
+
+    [Fact]
+    public async Task Higher_approval_then_older_card_and_late_dismissal_cannot_rewrite_standing_or_audit()
+    {
+        await using var db = CreateDbContext();
+        var (controller, player, lower, higher, wom) = await SeedCompetingPromotionsAsync(db, higherFirst: false);
+
+        Assert.IsType<OkObjectResult>(await controller.Approve(higher.Id, CancellationToken.None));
+        var error = Assert.IsAssignableFrom<ObjectResult>(await controller.Approve(lower.Id, CancellationToken.None));
+        Assert.Equal(409, error.StatusCode);
+        Assert.Equal(409, Assert.IsAssignableFrom<ObjectResult>(await controller.Dismiss(higher.Id, CancellationToken.None)).StatusCode);
+
+        Assert.Equal(["Captain"], wom.Updates);
+        await AssertOnlyHigherApprovedAsync(db, player.Id, lower.Id, higher.Id);
+    }
+
+    [Fact]
+    public async Task An_operator_can_still_dismiss_a_stale_pending_candidate_once()
+    {
+        await using var db = CreateDbContext();
+        var (controller, player, lower, _, wom) = await SeedCompetingPromotionsAsync(db, higherFirst: true);
+
+        Assert.IsType<OkResult>(await controller.Dismiss(lower.Id, CancellationToken.None));
+        Assert.Equal(409, Assert.IsAssignableFrom<ObjectResult>(await controller.Dismiss(lower.Id, CancellationToken.None)).StatusCode);
+
+        Assert.Empty(wom.Updates);
+        Assert.Equal("Brassican", player.CurrentRank);
+        Assert.Equal(PromotionStatus.DISMISSED, lower.Status);
+        var action = await db.LifecycleEvents.SingleAsync();
+        Assert.Equal("PROMOTION_DISCORD_ACTION_APPLIED", action.EventType);
+        using var metadata = JsonDocument.Parse(action.MetadataJson);
+        Assert.Equal("dismiss", metadata.RootElement.GetProperty("Action").GetString());
+    }
+
+    [Fact]
+    public async Task Removed_player_is_a_conflict_but_provider_timeout_remains_retryable()
+    {
+        await using var db = CreateDbContext();
+        var (controller, player, _, higher, wom) = await SeedCompetingPromotionsAsync(db, higherFirst: true);
+        player.Status = PlayerStatus.REMOVED_CONFIRMED;
+        await db.SaveChangesAsync();
+
+        Assert.Equal(409, Assert.IsAssignableFrom<ObjectResult>(await controller.Approve(higher.Id, CancellationToken.None)).StatusCode);
+        Assert.Empty(wom.Updates);
+        player.Status = PlayerStatus.ACTIVE;
+        await db.SaveChangesAsync();
+        wom.Timeout = true;
+        Assert.Equal(503, Assert.IsAssignableFrom<ObjectResult>(await controller.Approve(higher.Id, CancellationToken.None)).StatusCode);
+        Assert.Equal(["Captain"], wom.Updates);
+        Assert.Equal(PromotionStatus.PENDING, higher.Status);
+        Assert.Equal("Brassican", player.CurrentRank);
+        Assert.Empty(await db.LifecycleEvents.ToArrayAsync());
+    }
+
+    private static async Task AssertOnlyHigherApprovedAsync(TrackerDbContext db, int playerId, int lowerId, int higherId)
+    {
+        db.ChangeTracker.Clear();
+        Assert.Equal("Captain", (await db.Players.SingleAsync(x => x.Id == playerId)).CurrentRank);
+        Assert.Equal(PromotionStatus.APPROVED, (await db.PromotionCandidates.SingleAsync(x => x.Id == higherId)).Status);
+        Assert.NotEqual(PromotionStatus.APPROVED, (await db.PromotionCandidates.SingleAsync(x => x.Id == lowerId)).Status);
+        var events = await db.LifecycleEvents.OrderBy(x => x.EventType).ToArrayAsync();
+        Assert.Equal(["PROMOTION_DISCORD_ACTION_APPLIED", "WOM_ROLE_UPDATE_APPLIED"], events.Select(x => x.EventType));
+        Assert.All(events, ev =>
+        {
+            using var metadata = JsonDocument.Parse(ev.MetadataJson);
+            Assert.Equal(higherId, metadata.RootElement.GetProperty("CandidateId").GetInt32());
+        });
+    }
+
+    private static async Task<(PromotionsController, Player, PromotionCandidate, PromotionCandidate, RecordingWomClient)>
+        SeedCompetingPromotionsAsync(TrackerDbContext db, bool higherFirst)
+    {
+        var player = new Player { Username = "Synthetic", Status = PlayerStatus.ACTIVE, EligibleRank = "Captain" };
+        player.Snapshots.Add(new PlayerSnapshot { Ehb = 1000, TotalLevel = 2200, Timestamp = DateTimeOffset.UtcNow });
+        var lower = new PromotionCandidate
+        {
+            Player = player, OldRank = "Brassican", NewRank = "Commander",
+            CandidateType = PromotionCandidateType.needs_wom_rank_update, WomRoleAtEvaluation = "Member",
+            CreatedAt = DateTimeOffset.UtcNow.AddMinutes(-5)
+        };
+        var higher = new PromotionCandidate
+        {
+            Player = player, OldRank = "Brassican", NewRank = "Captain",
+            CandidateType = PromotionCandidateType.needs_wom_rank_update, WomRoleAtEvaluation = "Member",
+            CreatedAt = DateTimeOffset.UtcNow
+        };
+        db.PromotionCandidates.AddRange(higherFirst ? higher : lower, higherFirst ? lower : higher);
+        await db.SaveChangesAsync();
+        var wom = new RecordingWomClient();
+        var controller = new PromotionsController(db, new PromotionApprovalService(db, wom))
+        {
+            ControllerContext = new ControllerContext { HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext() }
+        };
+        return (controller, player, lower, higher, wom);
+    }
+
+    private sealed class RecordingWomClient : IWiseOldManClient
+    {
+        public List<string> Updates { get; } = [];
+        public bool Timeout { get; set; }
+        public Task<WomRoleUpdateResult> UpdateMemberRoleAsync(string username, string role, CancellationToken ct, bool invalidateCache = true)
+        {
+            Updates.Add(role);
+            return Task.FromResult(Timeout
+                ? new WomRoleUpdateResult(false, 0, "timeout", null, null, null)
+                : new WomRoleUpdateResult(true, 200, "ok", role, null, null));
+        }
+
+        public Task<string?> GetMemberRoleAsync(string username, CancellationToken ct) => throw new NotSupportedException();
+        public Task<IReadOnlyDictionary<string, string>> GetMemberRolesAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task<bool> IsImpAccountAsync(string username, CancellationToken ct) => throw new NotSupportedException();
+        public Task<(bool Success, string Details)> RemoveMemberAsync(string username, CancellationToken ct) => throw new NotSupportedException();
+        public Task InvalidateCacheAsync(CancellationToken ct) => throw new NotSupportedException();
+    }
+
     private static TrackerDbContext CreateDbContext()
     {
         var options = new DbContextOptionsBuilder<TrackerDbContext>()
@@ -65,7 +199,11 @@ public sealed class PromotionsControllerTests
             Player player,
             string handledBy,
             string source,
-            CancellationToken ct) =>
+            CancellationToken ct,
+            Action<PromotionApprovalResult>? recordApproval = null) =>
             throw new InvalidOperationException("GET must not call the approval service.");
+
+        public Task<bool> DismissAsync(PromotionCandidate candidate, Action recordDismissal, CancellationToken ct) =>
+            throw new InvalidOperationException("GET must not dismiss promotions.");
     }
 }
