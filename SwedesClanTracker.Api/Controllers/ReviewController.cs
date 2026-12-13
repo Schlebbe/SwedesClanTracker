@@ -29,7 +29,7 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
                 .OrderByDescending(x => x.CreatedAt)
                 .ThenByDescending(x => x.Id)
                 .ToListAsync(ct);
-        var openMergeReviews = await MergeReviewPolicy.GetOpenReferencesAsync(db, ct);
+        var cases = await ReviewCases.ReadAsync(db, ct);
 
         var rows = players.Select(player =>
         {
@@ -37,10 +37,7 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
             if (player.Status is PlayerStatus.NEW_PENDING_REVIEW or PlayerStatus.MISSING_PENDING_REVIEW or PlayerStatus.MERGE_SUGGESTED)
             {
                 var eventsForPlayer = lifecycle.Where(x => x.PlayerId == player.Id).ToList();
-                var suppressedByMerge = MergeReviewPolicy.ControlsPreviousIdentity(
-                    openMergeReviews,
-                    player.Id,
-                    player.Username);
+                var suppressedByMerge = cases.IsControlled(new(player.Id, player.Username, player.Status));
                 var hasOpenRequirement =
                     !suppressedByMerge && eventsForPlayer.Any(x => x.Status == "OPEN" &&
                         (x.EventType == "TEMPLE_MISSING_ACTION_REQUIRED" ||
@@ -65,15 +62,11 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
                     : "Handled";
             }
 
-            var mergeMeta = player.Status == PlayerStatus.MERGE_SUGGESTED
-                ? lifecycle
-                    .Where(x => x.PlayerId == player.Id &&
-                                x.EventType == "MERGE_SUGGESTED" &&
-                                x.Status == "OPEN")
-                    .OrderByDescending(x => x.CreatedAt)
-                    .Select(x => x.MetadataJson)
-                    .FirstOrDefault()
-                : null;
+            var review = cases.Get(player.Id);
+            // Never issue a version for data from a different read of the identity.
+            if (review?.Player.Username != player.Username || review.Player.Status != player.Status)
+                review = null;
+            if (review is null) cardState = "Review evidence incomplete or conflicting";
             return new ReviewQueueRowDto(
                 player.Id,
                 player.Username,
@@ -82,21 +75,36 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
                 player.EligibleRank,
                 player.LastSeen,
                 cardState,
-                mergeMeta);
+                review?.SuggestionMetadata,
+                review?.Version,
+                review?.TempleRequiredId,
+                review?.WomRequiredId,
+                review?.MergeRequiredId);
         });
 
         return Ok(rows);
     }
 
-    [HttpPost("players/{id:int}/status")]
-    public async Task<IActionResult> SetStatus(int id, [FromBody] SetStatusRequest req, CancellationToken ct)
+    [HttpGet("players/{id:int}/version")]
+    public async Task<IActionResult> Version(int id, CancellationToken ct)
     {
+        var review = (await ReviewCases.ReadAsync(db, ct)).Get(id);
+        if (review is null) return Conflict(ReviewCases.Stale);
+        return Ok(new { review.Player.Id, review.Player.Username, Status = review.Player.Status.ToString(),
+            ReviewVersion = review.Version, review.SuggestionMetadata });
+    }
+
+    [HttpPost("players/{id:int}/status")]
+    public async Task<IActionResult> SetStatus(int id, [FromBody] SetStatusRequest req, CancellationToken ct, [FromQuery] string? reviewVersion = null)
+    {
+        await using var tx = await ReviewCases.LockAsync(db, ct, id);
+        var cases = await ReviewCases.ReadAsync(db, ct);
+        var review = cases.Get(id);
         var p = await db.Players.FirstOrDefaultAsync(x => x.Id == id, ct);
         if (p is null) return NotFound();
-        if (await IsPreviousIdentityControlledByOpenMergeAsync(p, ct))
-        {
-            return Conflict("This identity is controlled by an open rename review.");
-        }
+        if (review is null || !review.Matches(reviewVersion) || cases.IsControlled(review.Player) ||
+            p.Username != review.Player.Username || p.Status != review.Player.Status)
+            return Conflict(ReviewCases.Stale);
         var handledBy = User.FindFirstValue(ClaimTypes.Name) ?? "web-admin";
         p.Status = req.Status;
         await CloseReviewLifecycleEventsResolvedByStatusAsync(p, handledBy, ct);
@@ -120,18 +128,22 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
             CreatedAt = DateTimeOffset.UtcNow
         });
         await db.SaveChangesAsync(ct);
+        if (tx is not null) await tx.CommitAsync(ct);
         return Ok();
     }
 
     [HttpPost("players/{id:int}/temple-missing/add")]
-    public async Task<IActionResult> AddBackToTemple(int id, CancellationToken ct)
+    public async Task<IActionResult> AddBackToTemple(int id, CancellationToken ct, [FromQuery] string? reviewVersion = null)
     {
+        await using var tx = await ReviewCases.LockAsync(db, ct, id);
+        var cases = await ReviewCases.ReadAsync(db, ct);
+        var review = cases.Get(id);
         var p = await db.Players.FirstOrDefaultAsync(x => x.Id == id, ct);
         if (p is null) return NotFound();
-        if (await IsPreviousIdentityControlledByOpenMergeAsync(p, ct))
-        {
-            return Conflict("This identity is controlled by an open rename review.");
-        }
+        if (review is null || !review.Matches(reviewVersion) || cases.IsControlled(review.Player) ||
+            p.Username != review.Player.Username || p.Status != review.Player.Status ||
+            !review.IsMissing || !review.TempleRequiredId.HasValue)
+            return Conflict(ReviewCases.Stale);
         var templeGroupId = config.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
         var templeApiKey = config["TempleOsrs:ApiKey"] ?? "";
         var womGroupId = config.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
@@ -174,20 +186,24 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
 
         p.Status = PlayerStatus.ACTIVE;
         await CloseReviewLifecycleEventsResolvedByStatusAsync(p, User.FindFirstValue(ClaimTypes.Name) ?? "web-admin", ct);
-        QueueTempleMissingDiscordUpdate(p.Id, p.Username, "add");
+        QueueTempleMissingDiscordUpdate(review, "add");
         await db.SaveChangesAsync(ct);
+        if (tx is not null) await tx.CommitAsync(ct);
         return Ok(new { player = p.Username, action = "added_to_temple_and_wom" });
     }
 
     [HttpPost("players/{id:int}/temple-missing/remove-db")]
-    public async Task<IActionResult> RemoveFromDb(int id, CancellationToken ct)
+    public async Task<IActionResult> RemoveFromDb(int id, CancellationToken ct, [FromQuery] string? reviewVersion = null)
     {
+        await using var tx = await ReviewCases.LockAsync(db, ct, id);
+        var cases = await ReviewCases.ReadAsync(db, ct);
+        var review = cases.Get(id);
         var p = await db.Players.FirstOrDefaultAsync(x => x.Id == id, ct);
         if (p is null) return NotFound();
-        if (await IsPreviousIdentityControlledByOpenMergeAsync(p, ct))
-        {
-            return Conflict("This identity is controlled by an open rename review.");
-        }
+        if (review is null || !review.Matches(reviewVersion) || cases.IsControlled(review.Player) ||
+            p.Username != review.Player.Username || p.Status != review.Player.Status ||
+            !review.IsMissing || !review.TempleRequiredId.HasValue)
+            return Conflict(ReviewCases.Stale);
         var womGroupId = config.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
         var womVerificationCode = config["WiseOldMan:VerificationCode"] ?? "";
         if (womGroupId > 0 && !string.IsNullOrWhiteSpace(womVerificationCode))
@@ -215,7 +231,7 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
             }
         }
 
-        QueueTempleMissingDiscordUpdate(p.Id, p.Username, "remove");
+        QueueTempleMissingDiscordUpdate(review, "remove");
 
         // Keep the player row, snapshots, and lifecycle evidence as a tombstone.
         // A rename can be reported by WOM shortly after this action; deleting the
@@ -226,6 +242,7 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
             User.FindFirstValue(ClaimTypes.Name) ?? "web-admin",
             ct);
         await db.SaveChangesAsync(ct);
+        if (tx is not null) await tx.CommitAsync(ct);
         return Ok(new { player = p.Username, action = "removed_from_wom_and_tombstoned" });
     }
 
@@ -258,38 +275,39 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
     }
 
     [HttpPost("players/{id:int}/merge/confirm")]
-    public async Task<IActionResult> ConfirmMergeSuggested(int id, CancellationToken ct)
+    public async Task<IActionResult> ConfirmMergeSuggested(int id, CancellationToken ct, [FromQuery] string? reviewVersion = null)
     {
         var handledBy = User.FindFirstValue(ClaimTypes.Name) ?? "web-admin";
-        var result = await mergeReviewService.ConfirmSuggestedAsync(id, handledBy, "web", ct);
-        if (!result.Success) return BadRequest(result.Message);
+        var result = await mergeReviewService.ConfirmSuggestedAsync(id, handledBy, "web", ct, reviewVersion);
+        if (!result.Success) return result.Stale ? Conflict(result.Message) : BadRequest(result.Message);
         return Ok(new { message = result.Message });
     }
 
     [HttpPost("players/{id:int}/merge/reassign")]
-    public async Task<IActionResult> ReassignMerge(int id, [FromBody] MergeReassignRequest req, CancellationToken ct)
+    public async Task<IActionResult> ReassignMerge(int id, [FromBody] MergeReassignRequest req, CancellationToken ct, [FromQuery] string? reviewVersion = null)
     {
         var handledBy = User.FindFirstValue(ClaimTypes.Name) ?? "web-admin";
-        var result = await mergeReviewService.ReassignAsync(id, req.PreviousUsername ?? "", handledBy, "web", ct);
-        if (!result.Success) return BadRequest(result.Message);
+        if (string.IsNullOrWhiteSpace(req.PreviousVersion)) return Conflict(ReviewCases.Stale);
+        var result = await mergeReviewService.ReassignAsync(id, req.PreviousUsername ?? "", handledBy, "web", ct, reviewVersion, req.PreviousVersion);
+        if (!result.Success) return result.Stale ? Conflict(result.Message) : BadRequest(result.Message);
         return Ok(new { message = result.Message });
     }
 
     [HttpPost("players/{id:int}/merge/manual")]
-    public async Task<IActionResult> ManualMerge(int id, [FromBody] MergeReassignRequest req, CancellationToken ct)
+    public async Task<IActionResult> ManualMerge(int id, [FromBody] MergeReassignRequest req, CancellationToken ct, [FromQuery] string? reviewVersion = null)
     {
         var handledBy = User.FindFirstValue(ClaimTypes.Name) ?? "web-admin";
-        var result = await mergeReviewService.ManualReassignAsync(id, req.PreviousUsername ?? "", handledBy, "web-manual", ct);
-        if (!result.Success) return BadRequest(result.Message);
+        var result = await mergeReviewService.ManualReassignAsync(id, req.PreviousUsername ?? "", handledBy, "web-manual", ct, reviewVersion);
+        if (!result.Success) return result.Stale ? Conflict(result.Message) : BadRequest(result.Message);
         return Ok(new { message = result.Message });
     }
 
     [HttpPost("players/{id:int}/merge/abort")]
-    public async Task<IActionResult> AbortMerge(int id, CancellationToken ct)
+    public async Task<IActionResult> AbortMerge(int id, CancellationToken ct, [FromQuery] string? reviewVersion = null)
     {
         var handledBy = User.FindFirstValue(ClaimTypes.Name) ?? "web-admin";
-        var result = await mergeReviewService.AbortAsync(id, handledBy, "web", ct);
-        if (!result.Success) return BadRequest(result.Message);
+        var result = await mergeReviewService.AbortAsync(id, handledBy, "web", ct, reviewVersion);
+        if (!result.Success) return result.Stale ? Conflict(result.Message) : BadRequest(result.Message);
         return Ok(new { message = result.Message });
     }
 
@@ -341,16 +359,18 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
         });
     }
 
-    private void QueueTempleMissingDiscordUpdate(int playerId, string username, string action)
+    private void QueueTempleMissingDiscordUpdate(ReviewCase review, string action)
     {
         var handledBy = User.FindFirstValue(ClaimTypes.Name) ?? "web-admin";
         db.LifecycleEvents.Add(new LifecycleEvent
         {
-            PlayerId = playerId,
+            PlayerId = review.Player.Id,
             EventType = "TEMPLE_MISSING_ACTION_APPLIED",
             MetadataJson = JsonUtil.Serialize(new
             {
-                Player = username,
+                Player = review.Player.Username,
+                RequiredEventId = review.TempleRequiredId,
+                ReviewVersion = review.Version,
                 Action = action,
                 HandledBy = handledBy,
                 Source = "web"
@@ -373,6 +393,7 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
         if (player.Status != PlayerStatus.MERGE_SUGGESTED)
         {
             eventTypes.Add("MERGE_SUGGESTED");
+            eventTypes.Add("MERGE_ACTION_REQUIRED");
         }
         else
         {
@@ -388,6 +409,10 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
         }
         if (player.Status == PlayerStatus.REMOVED_CONFIRMED)
         {
+            var pending = await db.PromotionCandidates
+                .Where(x => x.PlayerId == player.Id && x.Status == PromotionStatus.PENDING)
+                .ToListAsync(ct);
+            foreach (var candidate in pending) candidate.Status = PromotionStatus.DISMISSED;
             eventTypes.AddRange([
                 "WOM_RANK_MISMATCH_REQUIRED",
                 "WOM_RANK_MISMATCH_IGNORED"
@@ -405,14 +430,20 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
             x.Status == "OPEN", ct);
         if (hasOpenMerge) return;
 
-        db.LifecycleEvents.Add(new LifecycleEvent
+        // A newly authored manual review must be actionable immediately, not
+        // depend on a later sync to create its missing companion.
+        var metadata = JsonUtil.Serialize(new { player.Username, NewPlayerId = player.Id, Source = "web", HandledBy = handledBy });
+        foreach (var eventType in new[] { "MERGE_SUGGESTED", "MERGE_ACTION_REQUIRED" })
         {
-            PlayerId = player.Id,
-            EventType = "MERGE_SUGGESTED",
-            MetadataJson = JsonUtil.Serialize(new { player.Username, Source = "web", HandledBy = handledBy }),
-            Status = "OPEN",
-            CreatedAt = DateTimeOffset.UtcNow
-        });
+            db.LifecycleEvents.Add(new LifecycleEvent
+            {
+                PlayerId = player.Id,
+                EventType = eventType,
+                MetadataJson = metadata,
+                Status = "OPEN",
+                CreatedAt = DateTimeOffset.UtcNow
+            });
+        }
     }
 
     private async Task CloseOpenLifecycleEventsAsync(int playerId, CancellationToken ct, params string[] eventTypes)
@@ -436,5 +467,9 @@ public record ReviewQueueRowDto(
     string EligibleRank,
     DateTimeOffset LastSeen,
     string DiscordCardState,
-    string? MergeMetadataJson);
-public record MergeReassignRequest(string? PreviousUsername);
+    string? MergeMetadataJson,
+    string? ReviewVersion,
+    int? TempleRequiredId,
+    int? WomRequiredId,
+    int? MergeRequiredId);
+public record MergeReassignRequest(string? PreviousUsername, string? PreviousVersion = null);

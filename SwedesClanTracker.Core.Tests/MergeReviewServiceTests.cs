@@ -39,7 +39,7 @@ public class MergeReviewServiceTests
             currentPlayer.Id,
             "tester",
             "test",
-            CancellationToken.None);
+            CancellationToken.None, await VersionAsync(db, currentPlayer.Id));
 
         Assert.True(result.Success);
         db.ChangeTracker.Clear();
@@ -106,7 +106,7 @@ public class MergeReviewServiceTests
             selectedPrevious.Username,
             "tester",
             "test",
-            CancellationToken.None);
+            CancellationToken.None, await VersionAsync(db, currentPlayer.Id));
 
         Assert.True(result.Success);
         db.ChangeTracker.Clear();
@@ -267,7 +267,7 @@ public class MergeReviewServiceTests
             .ToListAsync();
 
         var result = await new MergeReviewService(db, new FakeWiseOldManClient())
-            .ConfirmSuggestedAsync(currentPlayer.Id, "tester", "test", CancellationToken.None);
+            .ConfirmSuggestedAsync(currentPlayer.Id, "tester", "test", CancellationToken.None, await VersionAsync(db, currentPlayer.Id));
 
         Assert.True(result.Success);
         db.ChangeTracker.Clear();
@@ -304,7 +304,7 @@ public class MergeReviewServiceTests
         await db.SaveChangesAsync();
 
         var result = await new MergeReviewService(db, new FakeWiseOldManClient())
-            .AbortAsync(currentPlayer.Id, "tester", "test", CancellationToken.None);
+            .AbortAsync(currentPlayer.Id, "tester", "test", CancellationToken.None, await VersionAsync(db, currentPlayer.Id));
 
         Assert.True(result.Success);
         db.ChangeTracker.Clear();
@@ -329,7 +329,7 @@ public class MergeReviewServiceTests
         await db.SaveChangesAsync();
 
         var result = await new MergeReviewService(db, new FakeWiseOldManClient())
-            .AbortAsync(currentPlayer.Id, "tester", "test", CancellationToken.None);
+            .AbortAsync(currentPlayer.Id, "tester", "test", CancellationToken.None, await VersionAsync(db, currentPlayer.Id));
 
         Assert.True(result.Success);
         db.ChangeTracker.Clear();
@@ -357,7 +357,7 @@ public class MergeReviewServiceTests
         await db.SaveChangesAsync();
 
         var result = await new MergeReviewService(db, new FakeWiseOldManClient())
-            .AbortAsync(currentPlayer.Id, "tester", "test", CancellationToken.None);
+            .AbortAsync(currentPlayer.Id, "tester", "test", CancellationToken.None, await VersionAsync(db, currentPlayer.Id));
 
         Assert.True(result.Success);
         db.ChangeTracker.Clear();
@@ -390,6 +390,189 @@ public class MergeReviewServiceTests
         Assert.Equal(2, await db.LifecycleEvents.CountAsync(x => x.PlayerId == player.Id && x.Status == "OPEN"));
     }
 
+    [Theory]
+    [InlineData("legacy")]
+    [InlineData("consumed")]
+    [InlineData("replaced")]
+    [InlineData("edited-pair")]
+    [InlineData("diverged")]
+    [InlineData("recycled")]
+    [InlineData("renamed")]
+    [InlineData("restored")]
+    [InlineData("duplicate")]
+    [InlineData("different-id")]
+    public async Task Changed_review_is_rejected_before_provider_or_local_mutations(string kind)
+    {
+        await using var db = CreateDbContext();
+        var previous = new Player { Username = "Old", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        var alternate = new Player { Username = "Other", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        var current = new Player { Username = "Lindal", Status = PlayerStatus.MERGE_SUGGESTED };
+        db.AddRange(previous, alternate, current);
+        await db.SaveChangesAsync();
+        var suggestion = CreateMergeEvent(current.Id, "MERGE_SUGGESTED", previous.Username, previous.Id);
+        var required = CreateMergeEvent(current.Id, "MERGE_ACTION_REQUIRED", previous.Username, previous.Id);
+        db.AddRange(suggestion, required);
+        await db.SaveChangesAsync();
+        string? version = await VersionAsync(db, current.Id);
+        switch (kind)
+        {
+            case "legacy": version = null; break;
+            case "consumed": required.Status = "DONE"; break;
+            case "replaced":
+                required.Status = "DONE";
+                db.Add(CreateMergeEvent(current.Id, required.EventType, previous.Username, previous.Id));
+                break;
+            case "edited-pair":
+                required.MetadataJson = suggestion.MetadataJson =
+                    CreateMergeEvent(current.Id, required.EventType, alternate.Username, alternate.Id).MetadataJson;
+                break;
+            case "diverged":
+                required.MetadataJson = CreateMergeEvent(current.Id, required.EventType, alternate.Username, alternate.Id).MetadataJson;
+                break;
+            case "recycled": previous.Username = "Renamed"; alternate.Username = "Old"; break;
+            case "renamed": current.Username = "Changed"; break;
+            case "restored": previous.Status = PlayerStatus.ACTIVE; break;
+            case "duplicate": db.Add(CreateMergeEvent(current.Id, required.EventType, alternate.Username, alternate.Id)); break;
+            case "different-id":
+                required.MetadataJson = suggestion.MetadataJson =
+                    CreateMergeEvent(current.Id, required.EventType, previous.Username, alternate.Id).MetadataJson;
+                break;
+        }
+        await db.SaveChangesAsync();
+        var wom = new FakeWiseOldManClient();
+        var service = new MergeReviewService(db, wom);
+        Assert.True((await service.ConfirmSuggestedAsync(current.Id, "test", "web", default, version)).Stale);
+        Assert.True((await service.ReassignAsync(current.Id, alternate.Username, "test", "discord", default, version)).Stale);
+        Assert.True((await service.AbortAsync(current.Id, "test", "discord", default, version)).Stale);
+        Assert.True((await service.ManualReassignAsync(current.Id, alternate.Username, "test", "web", default, version)).Stale);
+        Assert.Equal(0, wom.Calls);
+        Assert.False(db.ChangeTracker.HasChanges());
+        Assert.Equal(3, await db.Players.CountAsync());
+        Assert.False(await db.LifecycleEvents.AnyAsync(x => x.EventType == "MERGE_ACTION_APPLIED"));
+    }
+
+    [Theory]
+    [InlineData("current-as-previous")]
+    [InlineData("previous-as-current")]
+    [InlineData("previous-as-previous")]
+    public async Task Manual_pair_must_not_consume_an_identity_owned_by_another_review(string collision)
+    {
+        await using var db = CreateDbContext();
+        var old = new Player { Username = "Old", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        var current = new Player { Username = "Now", Status = PlayerStatus.ACTIVE };
+        var other = new Player { Username = "Lindal", Status = PlayerStatus.MERGE_SUGGESTED };
+        db.AddRange(old, current, other);
+        await db.SaveChangesAsync();
+        var subject = collision == "previous-as-current" ? old : other;
+        var target = collision == "current-as-previous" ? current : collision == "previous-as-current" ? other : old;
+        subject.Status = PlayerStatus.MERGE_SUGGESTED;
+        var metadata = JsonUtil.Serialize(new { NewPlayer = subject.Username, SuggestedPrevious = target.Username, PreviousPlayerId = target.Id });
+        db.AddRange(new LifecycleEvent { PlayerId = subject.Id, EventType = "MERGE_ACTION_REQUIRED", MetadataJson = metadata },
+            new LifecycleEvent { PlayerId = subject.Id, EventType = "MERGE_SUGGESTED", MetadataJson = metadata });
+        await db.SaveChangesAsync();
+        var wom = new FakeWiseOldManClient();
+        var result = await new MergeReviewService(db, wom).ManualReassignAsync(current.Id, old.Username, "test", "web", default);
+        Assert.True(result.Stale);
+        Assert.Equal(0, wom.Calls);
+        Assert.False(db.ChangeTracker.HasChanges());
+        Assert.Equal(2, await db.LifecycleEvents.CountAsync(x => x.Status == "OPEN"));
+    }
+
+    [Theory]
+    [InlineData("web")]
+    [InlineData("normalizer")]
+    [InlineData("inline")]
+    [InlineData("temple")]
+    [InlineData("name-only")]
+    public async Task Current_version_accepts_real_producer_shapes_and_preserves_exact_target(string producer)
+    {
+        await using var db = CreateDbContext();
+        var old = new Player { Username = "Old Alias", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        var current = new Player { Username = "Current", Status = PlayerStatus.MERGE_SUGGESTED };
+        db.AddRange(old, current);
+        await db.SaveChangesAsync();
+        var metadata = producer switch
+        {
+            "web" => JsonUtil.Serialize(new { current.Username, Source = "web" }),
+            "normalizer" => JsonUtil.Serialize(new { NewPlayer = current.Username, Source = "status-normalizer" }),
+            "name-only" => JsonUtil.Serialize(new { NewPlayer = current.Username, SuggestedPrevious = "Old_Alias" }),
+            _ => JsonUtil.Serialize(new
+            {
+                NewPlayer = current.Username, NewPlayerId = current.Id, SuggestedPrevious = old.Username,
+                PreviousPlayerId = old.Id, Source = producer == "inline" ? "discord-promotion-rename-selector" : "temple-name-change-live-verification"
+            })
+        };
+        var required = new LifecycleEvent { PlayerId = current.Id, EventType = "MERGE_ACTION_REQUIRED", MetadataJson = metadata };
+        db.AddRange(required, new LifecycleEvent { PlayerId = current.Id, EventType = "MERGE_SUGGESTED", MetadataJson = metadata });
+        await db.SaveChangesAsync();
+        var version = await VersionAsync(db, current.Id);
+        var wom = new FakeWiseOldManClient();
+        var service = new MergeReviewService(db, wom);
+        var result = producer is "web" or "normalizer"
+            ? await service.ReassignAsync(current.Id, old.Username, "test", "web", default, version)
+            : await service.ConfirmSuggestedAsync(current.Id, "test", "discord", default, version);
+        Assert.True(result.Success, result.Message);
+        Assert.Equal(old.Id, (await db.Players.SingleAsync()).Id);
+        Assert.Equal("Current", old.Username);
+        var applied = await db.LifecycleEvents.SingleAsync(x => x.EventType == "MERGE_ACTION_APPLIED");
+        Assert.True(LifecycleMetadataMatcher.HasIntProperty(applied.MetadataJson, "RequiredEventId", required.Id));
+        Assert.True(LifecycleMetadataMatcher.HasStringProperty(applied.MetadataJson, "ReviewVersion", version));
+        var calls = wom.Calls;
+        Assert.True(calls > 0);
+        Assert.True((await service.ConfirmSuggestedAsync(current.Id, "test", "discord", default, version)).Stale);
+        Assert.Equal(calls, wom.Calls);
+    }
+
+    [Fact]
+    public async Task Identical_duplicate_companion_changes_version_but_refreshed_case_can_still_be_aborted()
+    {
+        await using var db = CreateDbContext();
+        var old = new Player { Username = "Old", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        var current = new Player { Username = "Lindal", Status = PlayerStatus.MERGE_SUGGESTED };
+        db.AddRange(old, current);
+        await db.SaveChangesAsync();
+        db.AddRange(CreateMergeEvent(current.Id, "MERGE_SUGGESTED", old.Username, old.Id),
+            CreateMergeEvent(current.Id, "MERGE_ACTION_REQUIRED", old.Username, old.Id));
+        await db.SaveChangesAsync();
+        var original = await VersionAsync(db, current.Id);
+        db.Add(CreateMergeEvent(current.Id, "MERGE_ACTION_REQUIRED", old.Username, old.Id));
+        await db.SaveChangesAsync();
+        var service = new MergeReviewService(db, new FakeWiseOldManClient());
+        Assert.True((await service.AbortAsync(current.Id, "test", "web", default, original)).Stale);
+        var refreshed = await VersionAsync(db, current.Id);
+        Assert.NotEqual(original, refreshed);
+        Assert.True((await service.AbortAsync(current.Id, "test", "web", default, refreshed)).Success);
+        Assert.All(await db.LifecycleEvents.Where(x => x.PlayerId == current.Id && x.EventType == "MERGE_ACTION_REQUIRED").ToListAsync(),
+            x => Assert.Equal("DONE", x.Status));
+    }
+
+    [Fact]
+    public async Task Reassignment_picker_cannot_follow_a_recycled_alternate_name()
+    {
+        await using var db = CreateDbContext();
+        var old = new Player { Username = "Old", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        var current = new Player { Username = "Lindal", Status = PlayerStatus.MERGE_SUGGESTED };
+        var alternate = new Player { Username = "Choice", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        db.AddRange(old, current, alternate);
+        await db.SaveChangesAsync();
+        db.AddRange(CreateMergeEvent(current.Id, "MERGE_SUGGESTED", old.Username, old.Id),
+            CreateMergeEvent(current.Id, "MERGE_ACTION_REQUIRED", old.Username, old.Id));
+        await db.SaveChangesAsync();
+        var version = await VersionAsync(db, current.Id);
+        var selectedVersion = await VersionAsync(db, alternate.Id);
+        alternate.Username = "Changed";
+        db.Add(new Player { Username = "Choice", Status = PlayerStatus.MISSING_PENDING_REVIEW });
+        await db.SaveChangesAsync();
+        var wom = new FakeWiseOldManClient();
+        var service = new MergeReviewService(db, wom);
+        Assert.True((await service.ReassignAsync(current.Id, "Choice", "test", "discord", default, version, selectedVersion)).Stale);
+        Assert.Equal(0, wom.Calls);
+        Assert.False(db.ChangeTracker.HasChanges());
+    }
+
+    private static async Task<string> VersionAsync(TrackerDbContext db, int id) =>
+        (await ReviewCases.ReadAsync(db, CancellationToken.None)).Get(id)!.Version;
+
     private static LifecycleEvent CreateMergeEvent(int playerId, string eventType, string suggestedPrevious, int? suggestedPreviousPlayerId = null) => new()
     {
         PlayerId = playerId,
@@ -411,8 +594,13 @@ public class MergeReviewServiceTests
 
     private sealed class FakeWiseOldManClient : IWiseOldManClient
     {
-        public Task<string?> GetMemberRoleAsync(string username, CancellationToken ct) =>
-            Task.FromResult<string?>(null);
+        public int Calls { get; private set; }
+
+        public Task<string?> GetMemberRoleAsync(string username, CancellationToken ct)
+        {
+            Calls++;
+            return Task.FromResult<string?>(null);
+        }
 
         public Task<IReadOnlyDictionary<string, string>> GetMemberRolesAsync(CancellationToken ct) =>
             Task.FromResult<IReadOnlyDictionary<string, string>>(
@@ -428,10 +616,16 @@ public class MergeReviewServiceTests
             bool invalidateCache = true) =>
             Task.FromResult(new WomRoleUpdateResult(true, 200, "ok", role, null, username));
 
-        public Task<(bool Success, string Details)> RemoveMemberAsync(string username, CancellationToken ct) =>
-            Task.FromResult((true, "ok"));
+        public Task<(bool Success, string Details)> RemoveMemberAsync(string username, CancellationToken ct)
+        {
+            Calls++;
+            return Task.FromResult((true, "ok"));
+        }
 
-        public Task InvalidateCacheAsync(CancellationToken ct) =>
-            Task.CompletedTask;
+        public Task InvalidateCacheAsync(CancellationToken ct)
+        {
+            Calls++;
+            return Task.CompletedTask;
+        }
     }
 }

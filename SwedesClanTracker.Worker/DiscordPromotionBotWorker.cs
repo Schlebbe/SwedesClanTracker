@@ -283,6 +283,7 @@ public class DiscordPromotionBotWorker(
             .OrderBy(x => x.CreatedAt)
             .ToListAsync(ct);
 
+        var reviewCases = pending.Count == 0 ? null : await ReviewCases.ReadAsync(db, ct);
         foreach (var c in pending)
         {
             var postedEvents = await db.LifecycleEvents
@@ -383,6 +384,8 @@ public class DiscordPromotionBotWorker(
                 BuildStatsSummary(c.Latest?.Ehb, c.Latest?.Ehp, c.Latest?.Collections, c.ManualPetOverride ?? c.StoredPetCount),
                 c.Reason,
                 FormatSwedishTime(c.LastSynced));
+            var owner = reviewCases!.Get(c.PlayerId);
+            if (owner?.Player.Username != c.PlayerName || owner.Player.Status != c.PlayerStatus) continue;
             var renderFingerprint = ComputeRenderFingerprint(new
             {
                 Type = "promotion-card",
@@ -395,13 +398,14 @@ public class DiscordPromotionBotWorker(
                 CandidateType = candidateType.ToString(),
                 DiscordGuess = FormatDiscordGuessForFingerprint(discordGuess),
                 DiscordRankActionTargetUserId = exactDiscordMatch?.UserId,
-                RenameCandidates = renameCandidates.Select(x => new { x.Id, x.Username, x.CurrentRank, x.Status }).ToArray(),
+                ReviewVersion = owner.Version,
+                RenameCandidates = renameCandidates.Select(x => new { x.Id, x.Username, x.CurrentRank, x.Status, Version = reviewCases.Get(x.Id)?.Version }).ToArray(),
                 Stats = BuildStatsSummary(c.Latest?.Ehb, c.Latest?.Ehp, c.Latest?.Collections, c.ManualPetOverride ?? c.StoredPetCount),
                 c.Reason,
                 LastSynced = FormatSwedishTime(c.LastSynced)
             });
 
-            var builder = BuildPromotionCandidateComponents(c.Id, renameCandidates);
+            var builder = BuildPromotionCandidateComponents(c.Id, renameCandidates, reviewCases, owner.Version);
 
             if (postedEvent is not null)
             {
@@ -788,31 +792,16 @@ public class DiscordPromotionBotWorker(
         }
         if (parts[0] == "missingrename")
         {
-            if (parts.Length != 3)
-            {
-                await RespondToComponentAsync(component, "Unknown action.", ephemeral: true);
-                return;
-            }
             await HandleMissingRenameButtonAsync(component, parts);
             return;
         }
         if (parts[0] == "missing")
         {
-            if (parts.Length != 3)
-            {
-                await RespondToComponentAsync(component, "Unknown action.", ephemeral: true);
-                return;
-            }
             await HandleMissingTempleButtonAsync(component, parts);
             return;
         }
         if (parts[0] == "wommissing")
         {
-            if (parts.Length != 3)
-            {
-                await RespondToComponentAsync(component, "Unknown action.", ephemeral: true);
-                return;
-            }
             await HandleMissingWomButtonAsync(component, parts);
             return;
         }
@@ -838,21 +827,11 @@ public class DiscordPromotionBotWorker(
         }
         if (parts[0] == "templename")
         {
-            if (parts.Length != 3)
-            {
-                await RespondToComponentAsync(component, "Unknown action.", ephemeral: true);
-                return;
-            }
             await HandleTempleNameChangeButtonAsync(component, parts);
             return;
         }
         if (parts[0] == "merge")
         {
-            if (parts.Length != 3)
-            {
-                await RespondToComponentAsync(component, "Unknown action.", ephemeral: true);
-                return;
-            }
             await HandleMergeButtonAsync(component, parts);
             return;
         }
@@ -1605,7 +1584,9 @@ public class DiscordPromotionBotWorker(
 
     private static MessageComponent BuildPromotionCandidateComponents(
         int candidateId,
-        IReadOnlyList<RenameCandidateOption> renameCandidates)
+        IReadOnlyList<RenameCandidateOption> renameCandidates,
+        ReviewCases cases,
+        string version)
     {
         var builder = new ComponentBuilder()
             .WithButton("Approve", $"promo:approve:{candidateId}", ButtonStyle.Success)
@@ -1618,56 +1599,62 @@ public class DiscordPromotionBotWorker(
 
         var menu = BuildRenameCandidateSelectMenu(
             candidateId,
-            renameCandidates,
+            renameCandidates, cases, version,
             "Mark rename suspect: select previous player");
         return builder.WithSelectMenu(menu).Build();
     }
 
-    private static MessageComponent BuildInlineMergeReviewComponents(int playerId) =>
+    private static MessageComponent BuildInlineMergeReviewComponents(int playerId, string version) =>
         new ComponentBuilder()
-            .WithButton("Confirm rename", $"merge:confirm:{playerId}", ButtonStyle.Success)
-            .WithButton("Choose other candidate", $"merge:choose:{playerId}", ButtonStyle.Primary)
-            .WithButton("Manual previous name", $"merge:manual:{playerId}", ButtonStyle.Secondary)
-            .WithButton("Abort rename", $"merge:abort:{playerId}", ButtonStyle.Danger)
+            .WithButton("Confirm rename", $"merge:confirm:{playerId}:{version}", ButtonStyle.Success)
+            .WithButton("Choose other candidate", $"merge:choose:{playerId}:{version}", ButtonStyle.Primary)
+            .WithButton("Manual previous name", $"merge:manual:{playerId}:{version}", ButtonStyle.Secondary)
+            .WithButton("Abort rename", $"merge:abort:{playerId}:{version}", ButtonStyle.Danger)
             .Build();
 
     private static MessageComponent BuildInlineMergeReviewComponents(
         int playerId,
         int candidateId,
-        IReadOnlyList<RenameCandidateOption> renameCandidates)
+        IReadOnlyList<RenameCandidateOption> renameCandidates,
+        ReviewCases cases,
+        string version)
     {
         var builder = new ComponentBuilder()
-            .WithButton("Confirm rename", $"merge:confirm:{playerId}", ButtonStyle.Success)
-            .WithButton("Abort rename", $"merge:abort:{playerId}", ButtonStyle.Danger);
+            .WithButton("Confirm rename", $"merge:confirm:{playerId}:{version}", ButtonStyle.Success)
+            .WithButton("Abort rename", $"merge:abort:{playerId}:{version}", ButtonStyle.Danger);
         if (renameCandidates.Count == 0)
         {
             return builder.Build();
         }
 
         return builder
-            .WithSelectMenu(BuildRenameCandidateSelectMenu(candidateId, renameCandidates, "Change previous player"))
+            .WithSelectMenu(BuildRenameCandidateSelectMenu(candidateId, renameCandidates, cases, version, "Change previous player"))
             .Build();
     }
 
     private static SelectMenuBuilder BuildRenameCandidateSelectMenu(
         int candidateId,
         IReadOnlyList<RenameCandidateOption> renameCandidates,
+        ReviewCases cases,
+        string version,
         string placeholder)
     {
         var menu = new SelectMenuBuilder()
-            .WithCustomId($"promo:rename-select:{candidateId}")
+            .WithCustomId($"promo:rename-select:{candidateId}:{version}")
             .WithPlaceholder(placeholder)
             .WithMinValues(1)
             .WithMaxValues(1);
         foreach (var candidate in renameCandidates.Take(24))
         {
+            var choice = cases.Get(candidate.Id);
+            if (choice?.Player.Username != candidate.Username || choice.Player.Status != candidate.Status) continue;
             var label = ShortenHistoryText($"{candidate.Username} ({candidate.CurrentRank})", 100);
             var description = candidate.Status == PlayerStatus.REMOVED_CONFIRMED
                 ? "Removed tracker record"
                 : "Missing from current roster";
             menu.AddOption(
                 label,
-                candidate.Id.ToString(CultureInfo.InvariantCulture),
+                $"{candidate.Id}:{choice.Version}",
                 description);
         }
 
@@ -1676,6 +1663,14 @@ public class DiscordPromotionBotWorker(
             RenameSearchOptionValue,
             "Search by part of the previous username; results stay on this card.");
         return menu;
+    }
+
+    private static bool TryReadReviewSelection(string? value, out int id, out string version)
+    {
+        id = 0;
+        var parts = value?.Split(':');
+        version = parts is { Length: 2 } ? parts[1] : "";
+        return version.Length == 32 && int.TryParse(parts![0], out id);
     }
 
     private static Embed BuildPromotionRenameReviewEmbed(
@@ -2119,14 +2114,18 @@ public class DiscordPromotionBotWorker(
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
         var wiseOldManClient = scope.ServiceProvider.GetRequiredService<IWiseOldManClient>();
+        await using var tx = await ReviewCases.LockAsync(db, CancellationToken.None, playerId);
+        var cases = await ReviewCases.ReadAsync(db, CancellationToken.None);
+        var review = cases.Get(playerId);
         var player = await db.Players.FirstOrDefaultAsync(x => x.Id == playerId);
-        if (player is null)
+        if (player is null || review is null || parts.Length != 4 || !review.Matches(parts[3]) ||
+            !review.IsMissing || !review.TempleRequiredId.HasValue ||
+            player.Username != review.Player.Username || player.Status != review.Player.Status)
         {
-            await RespondToComponentAsync(component, "Player not found.", ephemeral: true);
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
             return;
         }
-        var openMergeReviews = await MergeReviewPolicy.GetOpenReferencesAsync(db, CancellationToken.None);
-        if (MergeReviewPolicy.ControlsPreviousIdentity(openMergeReviews, player.Id, player.Username))
+        if (cases.IsControlled(review.Player))
         {
             await RespondToComponentAsync(
                 component,
@@ -2143,6 +2142,7 @@ public class DiscordPromotionBotWorker(
         if (renameDetection is not null)
         {
             await BlockSensitiveActionForRenameAsync(db, component, renameDetection, player.Id, CancellationToken.None);
+            if (tx is not null) await tx.CommitAsync();
             return;
         }
         if (action == "add")
@@ -2223,8 +2223,8 @@ public class DiscordPromotionBotWorker(
                 "MERGE_ACTION_REQUIRED",
                 "MISSING_IN_ROSTER",
                 "TEMPLE_MISSING_ACTION_REQUIRED",
-                "WOM_MISSING_ACTION_REQUIRED",
-                "WOM_ONLY_ACTION_REQUIRED");
+                "WOM_MISSING_ACTION_REQUIRED");
+            await CloseOpenWomOnlyRequiredEventsAsync(db, NormalizeUsername(player.Username));
             var pendingPromotions = await db.PromotionCandidates
                 .Where(x => x.PlayerId == player.Id && x.Status == PromotionStatus.PENDING)
                 .ToListAsync();
@@ -2246,6 +2246,8 @@ public class DiscordPromotionBotWorker(
             MetadataJson = JsonUtil.Serialize(new
             {
                 Player = player.Username,
+                RequiredEventId = review.TempleRequiredId,
+                ReviewVersion = review.Version,
                 Action = action,
                 HandledBy = component.User.Username,
                 HandledByDiscordUserId = component.User.Id,
@@ -2257,6 +2259,7 @@ public class DiscordPromotionBotWorker(
             CreatedAt = DateTimeOffset.UtcNow
         });
         await db.SaveChangesAsync();
+        if (tx is not null) await tx.CommitAsync();
 
         var handled = $"Handled by {component.User.Username} ({action})";
         await UpdateComponentMessageAsync(component, BuildHandledEmbed(component.Message.Embeds.FirstOrDefault(), handled, action == "add" ? "approve" : "dismiss"));
@@ -2278,14 +2281,18 @@ public class DiscordPromotionBotWorker(
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
         var wiseOldManClient = scope.ServiceProvider.GetRequiredService<IWiseOldManClient>();
+        await using var tx = await ReviewCases.LockAsync(db, CancellationToken.None, playerId);
+        var cases = await ReviewCases.ReadAsync(db, CancellationToken.None);
+        var review = cases.Get(playerId);
         var player = await db.Players.FirstOrDefaultAsync(x => x.Id == playerId);
-        if (player is null)
+        if (player is null || review is null || parts.Length != 4 || !review.Matches(parts[3]) ||
+            !review.IsMissing || !review.WomRequiredId.HasValue ||
+            player.Username != review.Player.Username || player.Status != review.Player.Status)
         {
-            await RespondToComponentAsync(component, "Player not found.", ephemeral: true);
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
             return;
         }
-        var openMergeReviews = await MergeReviewPolicy.GetOpenReferencesAsync(db, CancellationToken.None);
-        if (MergeReviewPolicy.ControlsPreviousIdentity(openMergeReviews, player.Id, player.Username))
+        if (cases.IsControlled(review.Player))
         {
             await RespondToComponentAsync(
                 component,
@@ -2303,6 +2310,7 @@ public class DiscordPromotionBotWorker(
         if (renameDetection is not null)
         {
             await BlockSensitiveActionForRenameAsync(db, component, renameDetection, player.Id, CancellationToken.None);
+            if (tx is not null) await tx.CommitAsync();
             return;
         }
 
@@ -2363,8 +2371,8 @@ public class DiscordPromotionBotWorker(
                 "MERGE_ACTION_REQUIRED",
                 "MISSING_IN_ROSTER",
                 "TEMPLE_MISSING_ACTION_REQUIRED",
-                "WOM_MISSING_ACTION_REQUIRED",
-                "WOM_ONLY_ACTION_REQUIRED");
+                "WOM_MISSING_ACTION_REQUIRED");
+            await CloseOpenWomOnlyRequiredEventsAsync(db, NormalizeUsername(player.Username));
             var pendingPromotions = await db.PromotionCandidates
                 .Where(x => x.PlayerId == player.Id && x.Status == PromotionStatus.PENDING)
                 .ToListAsync();
@@ -2386,6 +2394,8 @@ public class DiscordPromotionBotWorker(
             MetadataJson = JsonUtil.Serialize(new
             {
                 Player = player.Username,
+                RequiredEventId = review.WomRequiredId,
+                ReviewVersion = review.Version,
                 Action = action,
                 HandledBy = component.User.Username,
                 HandledByDiscordUserId = component.User.Id,
@@ -2397,6 +2407,7 @@ public class DiscordPromotionBotWorker(
             CreatedAt = DateTimeOffset.UtcNow
         });
         await db.SaveChangesAsync();
+        if (tx is not null) await tx.CommitAsync();
 
         var handled = $"Handled by {component.User.Username} ({action})";
         await UpdateComponentMessageAsync(component, BuildHandledEmbed(component.Message.Embeds.FirstOrDefault(), handled, action == "reinstate" ? "approve" : "dismiss"));
@@ -2414,9 +2425,9 @@ public class DiscordPromotionBotWorker(
     private async Task HandleMissingRenameButtonAsync(SocketMessageComponent component, string[] parts)
     {
         var action = parts[1];
-        if (!int.TryParse(parts[2], out var previousPlayerId))
+        if (parts.Length != 4 || !int.TryParse(parts[2], out var previousPlayerId))
         {
-            await RespondToComponentAsync(component, "Malformed rename review request.", ephemeral: true);
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
             return;
         }
 
@@ -2424,7 +2435,7 @@ public class DiscordPromotionBotWorker(
         {
             var modal = new ModalBuilder()
                 .WithTitle("Select Current Name")
-                .WithCustomId($"missingrename:manual:{previousPlayerId}")
+                .WithCustomId($"missingrename:manual:{previousPlayerId}:{parts[3]}")
                 .AddTextInput(
                     "Current player username",
                     "current",
@@ -2444,28 +2455,23 @@ public class DiscordPromotionBotWorker(
 
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-        var previousPlayer = await db.Players.FirstOrDefaultAsync(x => x.Id == previousPlayerId);
-        if (previousPlayer is null)
+        var cases = await ReviewCases.ReadAsync(db, CancellationToken.None);
+        var previousReview = cases.Get(previousPlayerId);
+        if (previousReview is null || !previousReview.IsMissing || !previousReview.Matches(parts[3]))
         {
-            await RespondToComponentAsync(component, "Previous player not found.", ephemeral: true);
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
             return;
         }
 
-        if (previousPlayer.Status != PlayerStatus.MISSING_PENDING_REVIEW)
-        {
-            await RespondToComponentAsync(component, "This missing-player review is no longer active.", ephemeral: true);
-            return;
-        }
-
-        var openMergeReviews = await MergeReviewPolicy.GetOpenReferencesAsync(db, CancellationToken.None);
-        if (MergeReviewPolicy.ControlsPreviousIdentity(openMergeReviews, previousPlayer.Id, previousPlayer.Username))
+        var previousPlayer = previousReview.Player;
+        if (cases.IsControlled(previousPlayer))
         {
             await RespondToComponentAsync(component, "This identity is already controlled by an open rename review.", ephemeral: true);
             return;
         }
 
         var options = await GetMissingRenameTargetOptionsAsync(db, previousPlayerId, CancellationToken.None);
-        var picker = BuildMissingRenameTargetPicker(previousPlayerId, options);
+        var picker = BuildMissingRenameTargetPicker(previousPlayerId, options, cases, previousReview.Version);
         var prompt = options.Count == 0
             ? $"No recently discovered current names are available for `{previousPlayer.Username}`. Enter the current name manually."
             : $"Select the current name that replaced `{previousPlayer.Username}`. The merge will still require confirmation on a rename review card.";
@@ -2481,21 +2487,25 @@ public class DiscordPromotionBotWorker(
 
     private static MessageComponent BuildMissingRenameTargetPicker(
         int previousPlayerId,
-        IReadOnlyList<RenameCandidateOption> options)
+        IReadOnlyList<RenameCandidateOption> options,
+        ReviewCases cases,
+        string version)
     {
         var builder = new ComponentBuilder();
         if (options.Count > 0)
         {
             var menu = new SelectMenuBuilder()
-                .WithCustomId($"missingrename:select:{previousPlayerId}")
+                .WithCustomId($"missingrename:select:{previousPlayerId}:{version}")
                 .WithPlaceholder("Select the current/new player")
                 .WithMinValues(1)
                 .WithMaxValues(1);
             foreach (var option in options.Take(24))
             {
+                var choice = cases.Get(option.Id);
+                if (choice?.Player.Username != option.Username || choice.Player.Status != option.Status) continue;
                 menu.AddOption(
                     ShortenHistoryText($"{option.Username} ({option.CurrentRank})", 100),
-                    option.Id.ToString(CultureInfo.InvariantCulture),
+                    $"{option.Id}:{choice.Version}",
                     "Recently discovered current player");
             }
 
@@ -2503,23 +2513,23 @@ public class DiscordPromotionBotWorker(
         }
 
         return builder
-            .WithButton("Enter current name", $"missingrename:manual:{previousPlayerId}", ButtonStyle.Secondary)
+            .WithButton("Enter current name", $"missingrename:manual:{previousPlayerId}:{version}", ButtonStyle.Secondary)
             .Build();
     }
 
     private async Task HandleMissingRenameSelectAsync(SocketMessageComponent component, string customId)
     {
         var parts = customId.Split(':');
-        if (parts.Length != 3 || !int.TryParse(parts[2], out var previousPlayerId))
+        if (parts.Length != 4 || !int.TryParse(parts[2], out var previousPlayerId))
         {
-            await RespondToComponentAsync(component, "Malformed rename selection.", ephemeral: true);
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
             return;
         }
 
         var selected = component.Data.Values.FirstOrDefault();
-        if (!int.TryParse(selected, out var newPlayerId))
+        if (!TryReadReviewSelection(selected, out var newPlayerId, out var currentVersion))
         {
-            await RespondToComponentAsync(component, "No valid current player was selected.", ephemeral: true);
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
             return;
         }
 
@@ -2529,6 +2539,8 @@ public class DiscordPromotionBotWorker(
             db,
             previousPlayerId,
             newPlayerId,
+            parts[3],
+            currentVersion,
             component.User.Username,
             component.User.Id,
             CancellationToken.None);
@@ -2538,9 +2550,9 @@ public class DiscordPromotionBotWorker(
     private async Task HandleMissingRenameManualModalAsync(SocketModal modal, string customId)
     {
         var parts = customId.Split(':');
-        if (parts.Length != 3 || !int.TryParse(parts[2], out var previousPlayerId))
+        if (parts.Length != 4 || !int.TryParse(parts[2], out var previousPlayerId))
         {
-            await RespondModalAsync(modal, "Malformed rename target request.", true);
+            await RespondModalAsync(modal, ReviewCases.Stale, true);
             return;
         }
 
@@ -2556,9 +2568,9 @@ public class DiscordPromotionBotWorker(
 
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-        var normalizedUsername = NormalizeUsername(username);
-        var newPlayer = await db.Players.FirstOrDefaultAsync(x =>
-            x.Username.ToLower() == normalizedUsername.ToLower());
+        var cases = await ReviewCases.ReadAsync(db, CancellationToken.None);
+        var match = cases.Find(username);
+        var newPlayer = match is null ? null : cases.Get(match.Id);
         if (newPlayer is null)
         {
             await RespondModalAsync(modal, $"No tracked current player named `{username}` was found.", true);
@@ -2568,7 +2580,9 @@ public class DiscordPromotionBotWorker(
         var result = await CreateManualMissingRenameReviewAsync(
             db,
             previousPlayerId,
-            newPlayer.Id,
+            newPlayer.Player.Id,
+            parts[3],
+            newPlayer.Version,
             modal.User.Username,
             modal.User.Id,
             CancellationToken.None);
@@ -2579,6 +2593,8 @@ public class DiscordPromotionBotWorker(
         TrackerDbContext db,
         int previousPlayerId,
         int newPlayerId,
+        string previousVersion,
+        string currentVersion,
         string handledBy,
         ulong handledByDiscordUserId,
         CancellationToken ct)
@@ -2587,6 +2603,15 @@ public class DiscordPromotionBotWorker(
         {
             return new(false, "The previous and current player must be different records.");
         }
+
+        await using var tx = await ReviewCases.LockAsync(db, ct, previousPlayerId, newPlayerId);
+        var cases = await ReviewCases.ReadAsync(db, ct);
+        var previousReview = cases.Get(previousPlayerId);
+        var currentReview = cases.Get(newPlayerId);
+        if (previousReview is null || !previousReview.Matches(previousVersion) || !previousReview.IsMissing ||
+            currentReview is null || !currentReview.Matches(currentVersion) ||
+            cases.IsControlled(previousReview.Player) || cases.IsControlled(currentReview.Player))
+            return MergeActionResult.Changed;
 
         var previousPlayer = await db.Players.FirstOrDefaultAsync(x => x.Id == previousPlayerId, ct);
         var newPlayer = await db.Players.FirstOrDefaultAsync(x => x.Id == newPlayerId, ct);
@@ -2605,17 +2630,7 @@ public class DiscordPromotionBotWorker(
             return new(false, $"`{newPlayer.Username}` is not an active current-name target.");
         }
 
-        var openMergeReviews = await MergeReviewPolicy.GetOpenReferencesAsync(db, ct);
-        if (MergeReviewPolicy.ControlsPreviousIdentity(openMergeReviews, previousPlayer.Id, previousPlayer.Username))
-        {
-            return new(false, $"`{previousPlayer.Username}` is already controlled by an open rename review.");
-        }
-
-        var hasOpenMerge = await db.LifecycleEvents.AnyAsync(x =>
-            x.PlayerId == newPlayer.Id &&
-            x.EventType == "MERGE_ACTION_REQUIRED" &&
-            x.Status == "OPEN", ct);
-        if (hasOpenMerge || newPlayer.Status == PlayerStatus.MERGE_SUGGESTED)
+        if (currentReview.MergeRequiredId.HasValue || newPlayer.Status == PlayerStatus.MERGE_SUGGESTED)
         {
             return new(false, $"`{newPlayer.Username}` already has an open rename review.");
         }
@@ -2651,6 +2666,7 @@ public class DiscordPromotionBotWorker(
         });
 
         await db.SaveChangesAsync(ct);
+        if (tx is not null) await tx.CommitAsync(ct);
         return new(
             true,
             $"Rename review created: `{previousPlayer.Username}` → `{newPlayer.Username}`. A confirmation card will be posted; no merge has been applied yet.");
@@ -2767,19 +2783,27 @@ public class DiscordPromotionBotWorker(
             }
 
             var parts = customId.Split(':');
-            if (parts.Length != 2 || !int.TryParse(parts[1], out var playerId))
+            if (parts.Length != 3 || !int.TryParse(parts[1], out var playerId))
             {
-                await RespondToComponentAsync(component, "Malformed selection.", ephemeral: true);
+                await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
                 return;
             }
 
             var selected = component.Data.Values.FirstOrDefault();
-            if (string.IsNullOrWhiteSpace(selected))
+            if (!TryReadReviewSelection(selected, out var previousId, out var previousVersion))
             {
-                await RespondToComponentAsync(component, "No candidate selected.", ephemeral: true);
+                await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
                 return;
             }
-            await ApplyMergeActionAsync(component, playerId, "reassign", selected);
+            await using var selectionScope = scopeFactory.CreateAsyncScope();
+            var snapshot = await ReviewCases.ReadAsync(selectionScope.ServiceProvider.GetRequiredService<TrackerDbContext>(), CancellationToken.None);
+            var choice = snapshot.Get(previousId);
+            if (choice is null || !choice.Matches(previousVersion))
+            {
+                await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
+                return;
+            }
+            await ApplyMergeActionAsync(component, playerId, "reassign", choice.Player.Username, parts[2], previousVersion);
             try
             {
                 await component.Message.DeleteAsync();
@@ -2831,13 +2855,13 @@ public class DiscordPromotionBotWorker(
                 return;
             }
             var parts = modal.Data.CustomId.Split(':');
-            if (parts.Length != 2 || !int.TryParse(parts[1], out var playerId))
+            if (parts.Length != 3 || !int.TryParse(parts[1], out var playerId))
             {
-                await RespondModalAsync(modal, "Malformed manual rename request.", true);
+                await RespondModalAsync(modal, ReviewCases.Stale, true);
                 return;
             }
             var previous = modal.Data.Components.FirstOrDefault(x => x.CustomId == "previous")?.Value?.Trim();
-            await ApplyMergeActionAsync(modal, playerId, "manual", previous ?? "");
+            await ApplyMergeActionAsync(modal, playerId, "manual", previous ?? "", parts[2]);
         }
         catch (Exception ex)
         {
@@ -2877,9 +2901,16 @@ public class DiscordPromotionBotWorker(
             return;
         }
 
+        var cases = await ReviewCases.ReadAsync(db, CancellationToken.None);
+        var owner = cases.Get(candidate.PlayerId);
+        if (owner is null || owner.MergeRequiredId.HasValue)
+        {
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
+            return;
+        }
         await component.Message.ModifyAsync(props =>
         {
-            props.Components = BuildPromotionCandidateComponents(candidateId, options);
+            props.Components = BuildPromotionCandidateComponents(candidateId, options, cases, owner.Version);
         });
         await RespondToComponentAsync(component, "Select the previous player directly on this promotion card.", ephemeral: true);
     }
@@ -2887,15 +2918,15 @@ public class DiscordPromotionBotWorker(
     private async Task HandlePromotionRenameSearchSelectAsync(SocketMessageComponent component, string customId)
     {
         var parts = customId.Split(':');
-        if (parts.Length != 3 || !int.TryParse(parts[2], out var candidateId))
+        if (parts.Length != 4 || !int.TryParse(parts[2], out var candidateId))
         {
-            await component.RespondAsync("Malformed rename search request.", ephemeral: true);
+            await component.RespondAsync(ReviewCases.Stale, ephemeral: true);
             return;
         }
 
         var modal = new ModalBuilder()
             .WithTitle("Search Previous Players")
-            .WithCustomId($"promo:rename-search:{candidateId}:{component.Message.Id}")
+            .WithCustomId($"promo:rename-search:{candidateId}:{component.Message.Id}:{parts[3]}")
             .AddTextInput(
                 "Player name contains",
                 "query",
@@ -2909,11 +2940,11 @@ public class DiscordPromotionBotWorker(
     private async Task HandlePromotionRenameSearchModalAsync(SocketModal modal, string customId)
     {
         var parts = customId.Split(':');
-        if (parts.Length != 4 ||
+        if (parts.Length != 5 ||
             !int.TryParse(parts[2], out var candidateId) ||
             !ulong.TryParse(parts[3], out var messageId))
         {
-            await RespondModalAsync(modal, "Malformed rename search request.", true);
+            await RespondModalAsync(modal, ReviewCases.Stale, true);
             return;
         }
 
@@ -2937,6 +2968,14 @@ public class DiscordPromotionBotWorker(
         if (candidate.Status != PromotionStatus.PENDING)
         {
             await RespondModalAsync(modal, $"This promotion was already handled ({candidate.Status}).", true);
+            return;
+        }
+
+        var cases = await ReviewCases.ReadAsync(db, CancellationToken.None);
+        var owner = cases.Get(candidate.PlayerId);
+        if (owner is null || !owner.Matches(parts[4]) || cases.IsControlled(owner.Player))
+        {
+            await RespondModalAsync(modal, ReviewCases.Stale, true);
             return;
         }
 
@@ -2977,8 +3016,8 @@ public class DiscordPromotionBotWorker(
         await userMessage.ModifyAsync(props =>
         {
             props.Components = candidate.PlayerStatus == PlayerStatus.MERGE_SUGGESTED
-                ? BuildInlineMergeReviewComponents(candidate.PlayerId, candidate.Id, options)
-                : BuildPromotionCandidateComponents(candidateId, options);
+                ? BuildInlineMergeReviewComponents(candidate.PlayerId, candidate.Id, options, cases, owner.Version)
+                : BuildPromotionCandidateComponents(candidateId, options, cases, owner.Version);
         });
         await RespondModalAsync(modal, $"Showing {options.Count} matching previous player(s) on the promotion card.", true);
     }
@@ -2986,23 +3025,41 @@ public class DiscordPromotionBotWorker(
     private async Task HandlePromotionRenameSelectAsync(SocketMessageComponent component, string customId)
     {
         var parts = customId.Split(':');
-        if (parts.Length != 3 || !int.TryParse(parts[2], out var candidateId))
+        if (parts.Length != 4 || !int.TryParse(parts[2], out var candidateId))
         {
-            await RespondToComponentAsync(component, "Malformed rename selection.", ephemeral: true);
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
             return;
         }
 
         var selectedValue = component.Data.Values.FirstOrDefault();
-        if (!int.TryParse(selectedValue, out var previousPlayerId))
+        if (!TryReadReviewSelection(selectedValue, out var previousPlayerId, out var previousVersion))
         {
-            await RespondToComponentAsync(component, "No valid previous player was selected.", ephemeral: true);
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
             return;
         }
 
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
+        var ownerId = await db.PromotionCandidates.AsNoTracking().Where(x => x.Id == candidateId)
+            .Select(x => (int?)x.PlayerId).SingleOrDefaultAsync();
+        if (!ownerId.HasValue)
+        {
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
+            return;
+        }
+        await using var tx = await ReviewCases.LockAsync(db, CancellationToken.None, ownerId.Value, previousPlayerId);
+        var cases = await ReviewCases.ReadAsync(db, CancellationToken.None);
+        var owner = cases.Get(ownerId.Value);
+        var selected = cases.Get(previousPlayerId);
+        if (owner is null || !owner.Matches(parts[3]) || cases.IsControlled(owner.Player) ||
+            owner.Player.Status == PlayerStatus.REMOVED_CONFIRMED ||
+            selected is null || !selected.Matches(previousVersion) || cases.IsControlled(selected.Player, ownerId.Value))
+        {
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
+            return;
+        }
         var candidate = await db.PromotionCandidates.FirstOrDefaultAsync(x => x.Id == candidateId);
-        if (candidate is null)
+        if (candidate is null || candidate.PlayerId != ownerId.Value)
         {
             await RespondToComponentAsync(component, "Promotion candidate not found.", ephemeral: true);
             return;
@@ -3073,6 +3130,13 @@ public class DiscordPromotionBotWorker(
         });
 
         await db.SaveChangesAsync();
+        var refreshed = await ReviewCases.ReadAsync(db, CancellationToken.None);
+        var review = refreshed.Get(newPlayer.Id);
+        if (review?.MergeRequiredId != requiredEvent.Id)
+        {
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
+            return;
+        }
 
         var postedEvents = await db.LifecycleEvents
             .Where(x => x.EventType == "PROMOTION_DISCORD_POSTED")
@@ -3093,13 +3157,17 @@ public class DiscordPromotionBotWorker(
             promotionPosted.MetadataJson = JsonUtil.Serialize(promotionMetadata);
         }
 
-        var mergePosted = await db.LifecycleEvents
+        var mergePosts = await db.LifecycleEvents
             .Where(x => x.PlayerId == newPlayer.Id && x.EventType == "MERGE_DISCORD_POSTED")
             .OrderByDescending(x => x.CreatedAt)
-            .FirstOrDefaultAsync();
-        var mergePostedMetadata = JsonUtil.Serialize(new
+            .ToListAsync();
+        var mergePosted = mergePosts.FirstOrDefault(x =>
+            MetadataIntEquals(x.MetadataJson, "RequiredEventId", requiredEvent.Id) &&
+            MetadataUlongEquals(x.MetadataJson, "DiscordMessageId", component.Message.Id));
+        string PostedMetadata(string? version) => JsonUtil.Serialize(new
         {
             RequiredEventId = requiredEvent.Id,
+            ReviewVersion = version,
             NewPlayer = newPlayer.Username,
             SuggestedPrevious = previousPlayer.Username,
             PreviousPlayerId = previousPlayer.Id,
@@ -3109,21 +3177,23 @@ public class DiscordPromotionBotWorker(
         });
         if (mergePosted is null)
         {
-            db.LifecycleEvents.Add(new LifecycleEvent
+            mergePosted = new LifecycleEvent
             {
                 PlayerId = newPlayer.Id,
                 EventType = "MERGE_DISCORD_POSTED",
-                MetadataJson = mergePostedMetadata,
+                MetadataJson = PostedMetadata(null),
                 Status = "DONE",
                 CreatedAt = now
-            });
+            };
+            db.LifecycleEvents.Add(mergePosted);
         }
         else
         {
-            mergePosted.MetadataJson = mergePostedMetadata;
+            mergePosted.MetadataJson = PostedMetadata(null);
         }
 
         await db.SaveChangesAsync();
+        if (tx is not null) await tx.CommitAsync();
 
         var inlineRenameCandidates = await GetRenameCandidateOptionsAsync(
             db,
@@ -3140,8 +3210,11 @@ public class DiscordPromotionBotWorker(
                 newPlayer.CurrentRank,
                 newPlayer.EligibleRank,
                 component.User.Username);
-            props.Components = BuildInlineMergeReviewComponents(newPlayer.Id, candidate.Id, inlineRenameCandidates);
+            props.Components = BuildInlineMergeReviewComponents(newPlayer.Id, candidate.Id, inlineRenameCandidates, refreshed, review.Version);
         });
+        // A failed Discord edit must remain eligible for the regular refresh.
+        mergePosted.MetadataJson = PostedMetadata(review.Version);
+        await db.SaveChangesAsync();
         await RespondToComponentAsync(
             component,
             $"Rename review set: {newPlayer.Username} → {previousPlayer.Username}. Confirm the rename to merge the histories.",
@@ -3284,6 +3357,40 @@ public class DiscordPromotionBotWorker(
         await db.SaveChangesAsync();
     }
 
+    private static async Task<string?> TempleRenameVersionAsync(TrackerDbContext db, LifecycleEvent required, CancellationToken ct)
+    {
+        if (required.Status != "OPEN") return null;
+        var metadata = ReadLifecycleMetadata(required.MetadataJson);
+        if (IsTempleNameChangeConfirmed(metadata)) return null;
+        var previousName = NormalizeUsername(PickLifecycleValue(metadata, "PreviousUsername") ?? "");
+        var newName = NormalizeUsername(PickLifecycleValue(metadata, "NewUsername") ?? "");
+        var previousId = ExtractInt(required.MetadataJson, "PreviousPlayerId");
+        var womOnlyId = ExtractInt(required.MetadataJson, "WomOnlyEventId");
+        if (previousId != required.PlayerId || !womOnlyId.HasValue || string.IsNullOrWhiteSpace(newName)) return null;
+        var cases = await ReviewCases.ReadAsync(db, ct);
+        var previous = cases.Get(required.PlayerId);
+        if (previous is null || previous.Player.Status is not (PlayerStatus.MISSING_PENDING_REVIEW or PlayerStatus.REMOVED_CONFIRMED) ||
+            cases.Find(previousName)?.Id != previous.Player.Id ||
+            MergeReviewPolicy.ControlsPreviousIdentity(await MergeReviewPolicy.GetOpenReferencesAsync(db, ct), previous.Player.Id, previousName))
+            return null;
+        var womOnly = await db.LifecycleEvents.AsNoTracking().SingleOrDefaultAsync(x =>
+            x.Id == womOnlyId.Value && x.EventType == "WOM_ONLY_ACTION_REQUIRED" && x.Status == "OPEN", ct);
+        if (womOnly is null) return null;
+        var evidence = ReadLifecycleMetadata(womOnly.MetadataJson);
+        var subject = NormalizeUsername(PickLifecycleValue(evidence, "Username", "Player") ?? "");
+        if (!string.Equals(subject, newName, StringComparison.OrdinalIgnoreCase)) return null;
+        // The detector refreshes DetectedAt every poll. Include the stable evidence
+        // fields, not that timestamp. DONE old-side evidence is valid for recovery.
+        return ReviewCases.Fingerprint(new
+        {
+            required.Id, previous.Version, previousName, newName, Current = cases.Find(newName),
+            WomMissingId = ExtractInt(required.MetadataJson, "WomMissingEventId"),
+            TempleMissingId = ExtractInt(required.MetadataJson, "TempleMissingEventId"),
+            womOnlyId, Rank = PickLifecycleValue(metadata, "Rank"),
+            WomRole = PickLifecycleValue(metadata, "WomRole"), ActualRole = PickLifecycleValue(evidence, "ActualWomRole")
+        });
+    }
+
     private async Task HandleTempleNameChangeButtonAsync(SocketMessageComponent component, string[] parts)
     {
         var action = parts[1];
@@ -3300,6 +3407,9 @@ public class DiscordPromotionBotWorker(
 
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
+        var owner = await db.LifecycleEvents.AsNoTracking().Where(x => x.Id == requiredEventId)
+            .Select(x => x.PlayerId).SingleOrDefaultAsync();
+        await using var tx = await ReviewCases.LockAsync(db, CancellationToken.None, owner);
         var requiredEvent = await db.LifecycleEvents.FirstOrDefaultAsync(x =>
             x.Id == requiredEventId &&
             x.EventType == TempleNameChangeReviewEventTypes.Required);
@@ -3318,11 +3428,10 @@ public class DiscordPromotionBotWorker(
         var previousUsername = NormalizeUsername(PickLifecycleValue(metadata, "PreviousUsername") ?? "");
         var newUsername = NormalizeUsername(PickLifecycleValue(metadata, "NewUsername") ?? "");
         var previousPlayerId = ExtractInt(requiredEvent.MetadataJson, "PreviousPlayerId") ?? requiredEvent.PlayerId;
-        if (string.IsNullOrWhiteSpace(previousUsername) || string.IsNullOrWhiteSpace(newUsername))
+        if (requiredEvent.PlayerId != owner || parts.Length != 4 ||
+            await TempleRenameVersionAsync(db, requiredEvent, CancellationToken.None) != parts[3])
         {
-            requiredEvent.Status = "DONE";
-            await db.SaveChangesAsync();
-            await RespondToComponentAsync(component, "This Temple name-change review was malformed and has been closed.", ephemeral: true);
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
             return;
         }
 
@@ -3376,6 +3485,7 @@ public class DiscordPromotionBotWorker(
         });
 
         await db.SaveChangesAsync();
+        if (tx is not null) await tx.CommitAsync();
 
         var handledText = action == "confirm"
             ? $"Confirmed by {component.User.Username}; TempleOSRS manual name update is now expected."
@@ -3403,15 +3513,20 @@ public class DiscordPromotionBotWorker(
     private async Task HandleMergeButtonAsync(SocketMessageComponent component, string[] parts)
     {
         var action = parts[1];
-        if (!int.TryParse(parts[2], out var playerId))
+        if (parts.Length != 4 || !int.TryParse(parts[2], out var playerId))
         {
-            await RespondToComponentAsync(component, "Malformed merge action.", ephemeral: true);
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
             return;
         }
 
         if (action == "choose")
         {
-            var options = await GetMergeCandidateOptionsAsync(playerId);
+            var options = await GetMergeCandidateOptionsAsync(playerId, parts[3]);
+            if (options is null)
+            {
+                await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
+                return;
+            }
             if (options.Count == 0)
             {
                 await RespondToComponentAsync(component, "No alternate candidates available.", ephemeral: true);
@@ -3419,13 +3534,13 @@ public class DiscordPromotionBotWorker(
             }
 
             var menu = new SelectMenuBuilder()
-                .WithCustomId($"mergepick:{playerId}")
+                .WithCustomId($"mergepick:{playerId}:{parts[3]}")
                 .WithPlaceholder("Select previous player")
                 .WithMinValues(1)
                 .WithMaxValues(1);
             foreach (var option in options.Take(25))
             {
-                menu.AddOption(option, option);
+                menu.AddOption(option.Player.Username, $"{option.Player.Id}:{option.Version}");
             }
             var builder = new ComponentBuilder().WithSelectMenu(menu);
             await component.FollowupAsync("Pick the previous player to merge into.", components: builder.Build(), ephemeral: true);
@@ -3436,7 +3551,7 @@ public class DiscordPromotionBotWorker(
         {
             var modal = new ModalBuilder()
                 .WithTitle("Manual Previous Name")
-                .WithCustomId($"mergemanual:{playerId}")
+                .WithCustomId($"mergemanual:{playerId}:{parts[3]}")
                 .AddTextInput("Previous username", "previous", TextInputStyle.Short, placeholder: "e.g. Zymzalabim", maxLength: 64, required: true);
             await component.RespondWithModalAsync(modal.Build());
             return;
@@ -3444,14 +3559,15 @@ public class DiscordPromotionBotWorker(
 
         if (action is "confirm" or "abort")
         {
-            await ApplyMergeActionAsync(component, playerId, action, null);
+            await ApplyMergeActionAsync(component, playerId, action, null, parts[3]);
             return;
         }
 
         await RespondToComponentAsync(component, "Unknown merge action.", ephemeral: true);
     }
 
-    private async Task ApplyMergeActionAsync(SocketMessageComponent component, int playerId, string action, string? previousUsername)
+    private async Task ApplyMergeActionAsync(SocketMessageComponent component, int playerId, string action, string? previousUsername,
+        string version, string? previousVersion = null)
     {
         await using var scope = scopeFactory.CreateAsyncScope();
         var mergeService = scope.ServiceProvider.GetRequiredService<IMergeReviewService>();
@@ -3459,9 +3575,9 @@ public class DiscordPromotionBotWorker(
 
         MergeActionResult result = action switch
         {
-            "confirm" => await mergeService.ConfirmSuggestedAsync(playerId, component.User.Username, "discord", CancellationToken.None),
-            "abort" => await mergeService.AbortAsync(playerId, component.User.Username, "discord", CancellationToken.None),
-            _ => await mergeService.ReassignAsync(playerId, previousUsername ?? "", component.User.Username, "discord", CancellationToken.None)
+            "confirm" => await mergeService.ConfirmSuggestedAsync(playerId, component.User.Username, "discord", CancellationToken.None, version),
+            "abort" => await mergeService.AbortAsync(playerId, component.User.Username, "discord", CancellationToken.None, version),
+            _ => await mergeService.ReassignAsync(playerId, previousUsername ?? "", component.User.Username, "discord", CancellationToken.None, version, previousVersion)
         };
         if (!result.Success)
         {
@@ -3508,14 +3624,14 @@ public class DiscordPromotionBotWorker(
         }
     }
 
-    private async Task ApplyMergeActionAsync(SocketModal modal, int playerId, string action, string? previousUsername)
+    private async Task ApplyMergeActionAsync(SocketModal modal, int playerId, string action, string? previousUsername, string version)
     {
         await using var scope = scopeFactory.CreateAsyncScope();
         var mergeService = scope.ServiceProvider.GetRequiredService<IMergeReviewService>();
         MergeActionResult result = action switch
         {
-            "abort" => await mergeService.AbortAsync(playerId, modal.User.Username, "discord", CancellationToken.None),
-            _ => await mergeService.ReassignAsync(playerId, previousUsername ?? "", modal.User.Username, "discord", CancellationToken.None)
+            "abort" => await mergeService.AbortAsync(playerId, modal.User.Username, "discord", CancellationToken.None, version),
+            _ => await mergeService.ReassignAsync(playerId, previousUsername ?? "", modal.User.Username, "discord", CancellationToken.None, version)
         };
         await RespondModalAsync(modal, result.Message, true);
     }
@@ -6322,6 +6438,7 @@ public class DiscordPromotionBotWorker(
         logger.LogInformation("Temple missing action scan found {PendingCount} pending lifecycle events.", pending.Count);
         if (pending.Count == 0) return;
 
+        var cases = await ReviewCases.ReadAsync(db, ct);
         foreach (var ev in pending)
         {
             await db.Entry(ev).ReloadAsync(ct);
@@ -6333,6 +6450,8 @@ public class DiscordPromotionBotWorker(
                 ev.Status = "DONE";
                 continue;
             }
+            var review = cases.Get(player.Id);
+            if (review?.TempleRequiredId != ev.Id || review.Player.Username != player.Username) continue;
             if (IsOpenTempleNameChangeForPreviousUsername(openTempleNameChanges, player.Username))
             {
                 continue;
@@ -6376,6 +6495,7 @@ public class DiscordPromotionBotWorker(
             {
                 Type = "temple-missing-card",
                 EventId = ev.Id,
+                ReviewVersion = review.Version,
                 PlayerId = player.Id,
                 player.Username,
                 player.CurrentRank,
@@ -6388,9 +6508,9 @@ public class DiscordPromotionBotWorker(
             });
 
             var buttons = new ComponentBuilder()
-                .WithButton("Add back to Temple", $"missing:add:{player.Id}", ButtonStyle.Success)
-                .WithButton("Review rename", $"missingrename:choose:{player.Id}", ButtonStyle.Primary)
-                .WithButton("Remove from DB", $"missing:remove:{player.Id}", ButtonStyle.Danger);
+                .WithButton("Add back to Temple", $"missing:add:{player.Id}:{review.Version}", ButtonStyle.Success)
+                .WithButton("Review rename", $"missingrename:choose:{player.Id}:{review.Version}", ButtonStyle.Primary)
+                .WithButton("Remove from DB", $"missing:remove:{player.Id}:{review.Version}", ButtonStyle.Danger);
 
             var postedEvent = await db.LifecycleEvents
                 .Where(x => x.EventType == "TEMPLE_MISSING_DISCORD_POSTED" && x.PlayerId == ev.PlayerId)
@@ -6440,6 +6560,8 @@ public class DiscordPromotionBotWorker(
                     postedEvent.MetadataJson = JsonUtil.Serialize(new
                     {
                         Player = player.Username,
+                        RequiredEventId = ev.Id,
+                        ReviewVersion = review.Version,
                         ChannelId = liveDiscordMessage.Channel.Id,
                         DiscordMessageId = liveDiscordMessage.Id,
                         RenderFingerprint = renderFingerprint
@@ -6463,7 +6585,7 @@ public class DiscordPromotionBotWorker(
             {
                 PlayerId = player.Id,
                 EventType = "TEMPLE_MISSING_DISCORD_POSTED",
-                MetadataJson = JsonUtil.Serialize(new { Player = player.Username, ChannelId = _options.ChannelId, DiscordMessageId = msg.Id, RenderFingerprint = renderFingerprint }),
+                MetadataJson = JsonUtil.Serialize(new { Player = player.Username, RequiredEventId = ev.Id, ReviewVersion = review.Version, ChannelId = _options.ChannelId, DiscordMessageId = msg.Id, RenderFingerprint = renderFingerprint }),
                 Status = "DONE",
                 CreatedAt = DateTimeOffset.UtcNow
             });
@@ -6538,6 +6660,7 @@ public class DiscordPromotionBotWorker(
             .ToListAsync(ct);
         if (pending.Count == 0) return;
 
+        var cases = await ReviewCases.ReadAsync(db, ct);
         foreach (var ev in pending)
         {
             await db.Entry(ev).ReloadAsync(ct);
@@ -6549,6 +6672,8 @@ public class DiscordPromotionBotWorker(
                 ev.Status = "DONE";
                 continue;
             }
+            var review = cases.Get(player.Id);
+            if (review?.WomRequiredId != ev.Id || review.Player.Username != player.Username) continue;
             if (await HasOpenMergePendingForPreviousUsernameAsync(db, player.Username, ct))
             {
                 continue;
@@ -6622,6 +6747,7 @@ public class DiscordPromotionBotWorker(
             {
                 Type = "wom-missing-card",
                 EventId = ev.Id,
+                ReviewVersion = review.Version,
                 PlayerId = player.Id,
                 player.Username,
                 player.CurrentRank,
@@ -6634,9 +6760,9 @@ public class DiscordPromotionBotWorker(
             });
 
             var buttons = new ComponentBuilder()
-                .WithButton("Reinstate in WiseOldMan", $"wommissing:reinstate:{player.Id}", ButtonStyle.Success)
-                .WithButton("Review rename", $"missingrename:choose:{player.Id}", ButtonStyle.Primary)
-                .WithButton("Remove from Temple + DB", $"wommissing:remove:{player.Id}", ButtonStyle.Danger);
+                .WithButton("Reinstate in WiseOldMan", $"wommissing:reinstate:{player.Id}:{review.Version}", ButtonStyle.Success)
+                .WithButton("Review rename", $"missingrename:choose:{player.Id}:{review.Version}", ButtonStyle.Primary)
+                .WithButton("Remove from Temple + DB", $"wommissing:remove:{player.Id}:{review.Version}", ButtonStyle.Danger);
 
             var postedEvent = await db.LifecycleEvents
                 .Where(x => x.EventType == "WOM_MISSING_DISCORD_POSTED" && x.PlayerId == ev.PlayerId)
@@ -6686,6 +6812,8 @@ public class DiscordPromotionBotWorker(
                     postedEvent.MetadataJson = JsonUtil.Serialize(new
                     {
                         Player = player.Username,
+                        RequiredEventId = ev.Id,
+                        ReviewVersion = review.Version,
                         ChannelId = liveDiscordMessage.Channel.Id,
                         DiscordMessageId = liveDiscordMessage.Id,
                         RenderFingerprint = renderFingerprint
@@ -6706,7 +6834,7 @@ public class DiscordPromotionBotWorker(
             {
                 PlayerId = player.Id,
                 EventType = "WOM_MISSING_DISCORD_POSTED",
-                MetadataJson = JsonUtil.Serialize(new { Player = player.Username, ChannelId = _options.ChannelId, DiscordMessageId = msg.Id, RenderFingerprint = renderFingerprint }),
+                MetadataJson = JsonUtil.Serialize(new { Player = player.Username, RequiredEventId = ev.Id, ReviewVersion = review.Version, ChannelId = _options.ChannelId, DiscordMessageId = msg.Id, RenderFingerprint = renderFingerprint }),
                 Status = "DONE",
                 CreatedAt = DateTimeOffset.UtcNow
             });
@@ -7163,6 +7291,17 @@ public class DiscordPromotionBotWorker(
         await db.SaveChangesAsync(ct);
     }
 
+    private static LifecycleEvent? FindAppliedReviewPost(IEnumerable<LifecycleEvent> posts, LifecycleEvent applied)
+    {
+        if (!LifecycleMetadataMatcher.TryGetIntProperty(applied.MetadataJson, "RequiredEventId", out var requiredId) ||
+            !LifecycleMetadataMatcher.TryGetStringProperty(applied.MetadataJson, "ReviewVersion", out var version))
+            return null; // Legacy updates cannot safely identify a card.
+        return posts.Where(x => x.PlayerId == applied.PlayerId)
+            .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
+            .FirstOrDefault(x => MetadataIntEquals(x.MetadataJson, "RequiredEventId", requiredId) &&
+                LifecycleMetadataMatcher.HasStringProperty(x.MetadataJson, "ReviewVersion", version, StringComparison.Ordinal));
+    }
+
     private async Task ProcessTempleMissingActionUpdates(CancellationToken ct)
     {
         if (_client is null) return;
@@ -7185,7 +7324,7 @@ public class DiscordPromotionBotWorker(
             var handledBy = ud.RootElement.TryGetProperty("HandledBy", out var h) ? h.GetString() ?? "web-admin" : "web-admin";
             var source = ud.RootElement.TryGetProperty("Source", out var s) ? s.GetString() ?? "web" : "web";
 
-            var post = posted.FirstOrDefault(x => x.PlayerId == update.PlayerId);
+            var post = FindAppliedReviewPost(posted, update);
             if (post is null)
             {
                 update.Status = "DONE";
@@ -7222,13 +7361,8 @@ public class DiscordPromotionBotWorker(
                     "TEMPLE_MISSING_DISCORD_DELETE_SCHEDULED",
                     new { Reason = "temple-missing-action-handled-web", Action = action });
             }
-            await CloseOpenLifecycleEventsAsync(db, update.PlayerId,
-                "NEW_PLAYER",
-                "MERGE_SUGGESTED",
-                "DISCORD_MARK_RENAME_SUSPECT",
-                "MISSING_IN_ROSTER",
-                "TEMPLE_MISSING_ACTION_REQUIRED",
-                "WOM_MISSING_ACTION_REQUIRED");
+            // The web transaction already closed its own case. A later episode
+            // may now be open for the same player; this job is presentation only.
             update.Status = "DONE";
         }
 
@@ -7347,16 +7481,10 @@ public class DiscordPromotionBotWorker(
     {
         var previousPlayerId = ExtractInt(requiredEvent.MetadataJson, "PreviousPlayerId") ?? requiredEvent.PlayerId;
         var previousPlayer = await db.Players.FirstOrDefaultAsync(x => x.Id == previousPlayerId, ct);
-        if (previousPlayer is null)
-        {
-            previousPlayer = await db.Players.FirstOrDefaultAsync(
-                x => x.Username.ToLower() == previousUsername.ToLower(),
-                ct);
-        }
-
-        // A confirmed rename without its historical row cannot be reconciled safely.
-        // Keep the requirement open, but do not re-post it as a reminder.
-        if (previousPlayer is null)
+        // Never follow a recycled name or a transferred event onto another record.
+        if (previousPlayer is null || previousPlayer.Id != requiredEvent.PlayerId ||
+            !string.Equals(NormalizeUsername(previousPlayer.Username), previousUsername, StringComparison.OrdinalIgnoreCase) ||
+            previousPlayer.Status is not (PlayerStatus.MISSING_PENDING_REVIEW or PlayerStatus.REMOVED_CONFIRMED))
         {
             logger.LogWarning(
                 "Temple rename verification found {NewUsername}, but historical player {PreviousUsername} was not found. Leaving requirement {RequiredEventId} open.",
@@ -7603,19 +7731,8 @@ public class DiscordPromotionBotWorker(
             return;
         }
 
-        var renderFingerprint = ComputeRenderFingerprint(new
-        {
-            Type = "temple-name-change-needed-card",
-            RequiredEventId = requiredEvent.Id,
-            detection.PreviousPlayerId,
-            detection.PreviousUsername,
-            detection.NewUsername,
-            detection.Rank,
-            detection.WomRole,
-            detection.WomMissingEventId,
-            detection.TempleMissingEventId,
-            detection.WomOnlyEventId
-        });
+        var version = await TempleRenameVersionAsync(db, requiredEvent, ct);
+        if (version is null) return;
 
         var postedEvents = await db.LifecycleEvents
             .Where(x => x.EventType == TempleNameChangeReviewEventTypes.DiscordPosted)
@@ -7624,9 +7741,10 @@ public class DiscordPromotionBotWorker(
         var postedEvent = postedEvents.FirstOrDefault(x => MetadataIntEquals(x.MetadataJson, "RequiredEventId", requiredEvent.Id));
         var previousDiscordGuess = await GuessDiscordMemberForNamesAsync([detection.PreviousUsername], ct);
         var newDiscordGuess = await GuessDiscordMemberForNamesAsync([detection.NewUsername], ct);
-        renderFingerprint = ComputeRenderFingerprint(new
+        var renderFingerprint = ComputeRenderFingerprint(new
         {
             Type = "temple-name-change-needed-card",
+            ReviewVersion = version,
             RequiredEventId = requiredEvent.Id,
             detection.PreviousPlayerId,
             detection.PreviousUsername,
@@ -7646,7 +7764,7 @@ public class DiscordPromotionBotWorker(
             detection.WomRole,
             previousDiscordGuess,
             newDiscordGuess);
-        var components = BuildTempleNameChangeNeededComponents(requiredEvent.Id);
+        var components = BuildTempleNameChangeNeededComponents(requiredEvent.Id, version);
 
         if (postedEvent is not null)
         {
@@ -8162,7 +8280,7 @@ public class DiscordPromotionBotWorker(
     private async Task PostMergeActionMessages(CancellationToken ct)
     {
         if (_client is null) return;
-        var channel = _client.GetChannel(_options.ChannelId) as IMessageChannel;
+        var channel = await ResolveMessageChannelAsync(_options.ChannelId);
         if (channel is null) return;
 
         await using var scope = scopeFactory.CreateAsyncScope();
@@ -8171,20 +8289,34 @@ public class DiscordPromotionBotWorker(
             .Where(x => x.EventType == "MERGE_ACTION_REQUIRED" && x.Status == "OPEN")
             .OrderBy(x => x.CreatedAt)
             .ToListAsync(ct);
+        if (requiredEvents.Count == 0) return;
 
+        var cases = await ReviewCases.ReadAsync(db, ct);
         foreach (var ev in requiredEvents)
         {
+            var review = cases.Get(ev.PlayerId);
+            if (review?.MergeRequiredId != ev.Id || cases.IsControlled(review.Player)) continue;
             var mergePostedEvents = await db.LifecycleEvents
-                .Where(x => x.EventType == "MERGE_DISCORD_POSTED")
+                .Where(x => x.PlayerId == ev.PlayerId && x.EventType == "MERGE_DISCORD_POSTED")
                 .OrderByDescending(x => x.CreatedAt)
+                .ThenByDescending(x => x.Id)
                 .ToListAsync(ct);
             var posted = mergePostedEvents.FirstOrDefault(x => MetadataIntEquals(x.MetadataJson, "RequiredEventId", ev.Id));
-            if (posted is not null) continue;
+            IUserMessage? existing = null;
+            if (posted is not null)
+            {
+                if (LifecycleMetadataMatcher.HasStringProperty(posted.MetadataJson, "ReviewVersion", review.Version, StringComparison.Ordinal))
+                    continue;
+                // Old buttons carried only PlayerId. Refresh live cards in place;
+                // a historical post alone must not strand a changed/legacy case.
+                var lookup = await TryGetPostedUserMessageAsync(posted, $"merge:{ev.Id}");
+                if (lookup.State == PostedMessageLookupState.Unknown) continue;
+                existing = lookup.Message;
+            }
 
-            var metadata = ReadLifecycleMetadata(ev.MetadataJson);
-            var newPlayer = PickLifecycleValue(metadata, "NewPlayer") ?? $"Player #{ev.PlayerId}";
-            var suggested = PickLifecycleValue(metadata, "SuggestedPrevious") ?? "Unknown";
-            if (!string.IsNullOrWhiteSpace(suggested))
+            var newPlayer = review.Player.Username;
+            var suggested = review.SuggestedPrevious?.Username ?? "Unknown";
+            if (review.SuggestedPrevious is not null)
             {
                 await CloseOpenTempleNameChangeForMergeAsync(db, suggested, newPlayer, ev.PlayerId, ct);
                 await SuppressTempleMissingForMergeAsync(db, suggested, ev.PlayerId, ct);
@@ -8198,24 +8330,38 @@ public class DiscordPromotionBotWorker(
             AddDiscordGuessField(embedBuilder, "New Player", newPlayerDiscordGuess);
             AddDiscordGuessField(embedBuilder, "Suggested Previous", previousPlayerDiscordGuess);
             var embed = embedBuilder.Build();
-            var components = BuildInlineMergeReviewComponents(ev.PlayerId);
-            var msg = await channel.SendMessageAsync(embed: embed, components: components);
-            db.LifecycleEvents.Add(new LifecycleEvent
+            var components = BuildInlineMergeReviewComponents(ev.PlayerId, review.Version);
+            if (existing is not null)
             {
-                PlayerId = ev.PlayerId,
-                EventType = "MERGE_DISCORD_POSTED",
-                MetadataJson = JsonUtil.Serialize(new
+                await existing.ModifyAsync(props =>
                 {
-                    RequiredEventId = ev.Id,
-                    NewPlayer = newPlayer,
-                    SuggestedPrevious = suggested,
-                    NewPlayerDiscordGuess = FormatDiscordGuessForFingerprint(newPlayerDiscordGuess),
-                    SuggestedPreviousDiscordGuess = FormatDiscordGuessForFingerprint(previousPlayerDiscordGuess),
-                    ChannelId = _options.ChannelId,
-                    DiscordMessageId = msg.Id
-                }),
-                Status = "DONE",
-                CreatedAt = DateTimeOffset.UtcNow
+                    props.Embed = embed;
+                    props.Components = components;
+                });
+            }
+            else
+            {
+                existing = await channel.SendMessageAsync(embed: embed, components: components);
+                posted = new LifecycleEvent
+                {
+                    PlayerId = ev.PlayerId,
+                    EventType = "MERGE_DISCORD_POSTED",
+                    Status = "DONE",
+                    CreatedAt = DateTimeOffset.UtcNow
+                };
+                db.LifecycleEvents.Add(posted);
+            }
+            posted!.MetadataJson = JsonUtil.Serialize(new
+            {
+                RequiredEventId = ev.Id,
+                ReviewVersion = review.Version,
+                NewPlayer = newPlayer,
+                SuggestedPrevious = suggested,
+                PreviousPlayerId = review.SuggestedPrevious?.Id,
+                NewPlayerDiscordGuess = FormatDiscordGuessForFingerprint(newPlayerDiscordGuess),
+                SuggestedPreviousDiscordGuess = FormatDiscordGuessForFingerprint(previousPlayerDiscordGuess),
+                ChannelId = existing.Channel.Id,
+                DiscordMessageId = existing.Id
             });
             await db.SaveChangesAsync(ct);
         }
@@ -8689,20 +8835,13 @@ public class DiscordPromotionBotWorker(
         LifecycleEvent mergeActionEvent,
         CancellationToken ct)
     {
-        var metadata = ReadLifecycleMetadata(mergeActionEvent.MetadataJson);
-        var previousUsername = PickLifecycleValue(metadata, "SuggestedPrevious", "PreviousPlayer");
         var relatedPlayerIds = new HashSet<int> { mergeActionEvent.PlayerId };
-        if (!string.IsNullOrWhiteSpace(previousUsername))
-        {
-            var previousPlayerId = await db.Players
-                .Where(x => x.Username.ToLower() == previousUsername.ToLower())
-                .Select(x => (int?)x.Id)
-                .FirstOrDefaultAsync(ct);
-            if (previousPlayerId.HasValue) relatedPlayerIds.Add(previousPlayerId.Value);
-        }
+        if (LifecycleMetadataMatcher.TryGetIntProperty(mergeActionEvent.MetadataJson, "PreviousPlayerId", out var previousId))
+            relatedPlayerIds.Add(previousId);
 
         var pendingCandidates = await db.PromotionCandidates
-            .Where(x => x.Status == PromotionStatus.PENDING && relatedPlayerIds.Contains(x.PlayerId))
+            .Where(x => x.Status == PromotionStatus.PENDING && relatedPlayerIds.Contains(x.PlayerId) &&
+                        x.CreatedAt <= mergeActionEvent.CreatedAt && x.Player.Status != PlayerStatus.MERGE_SUGGESTED)
             .OrderBy(x => x.CreatedAt)
             .ToListAsync(ct);
         if (pendingCandidates.Count == 0) return;
@@ -8717,7 +8856,8 @@ public class DiscordPromotionBotWorker(
             .ToListAsync(ct);
 
         foreach (var postedEvent in postedEvents.Where(x =>
-                     ExtractInt(x.MetadataJson, "CandidateId") is int candidateId &&
+                     x.CreatedAt <= mergeActionEvent.CreatedAt &&
+                     LifecycleMetadataMatcher.TryGetIntProperty(x.MetadataJson, "CandidateId", out var candidateId) &&
                      candidateIds.Contains(candidateId) &&
                      IsPromotionPostedSupersededByMerge(x)))
         {
@@ -8731,7 +8871,7 @@ public class DiscordPromotionBotWorker(
 
             postedEvent.MetadataJson = JsonUtil.Serialize(new
             {
-                CandidateId = ExtractInt(postedEvent.MetadataJson, "CandidateId"),
+                CandidateId = LifecycleMetadataMatcher.TryGetIntProperty(postedEvent.MetadataJson, "CandidateId", out var id) ? id : (int?)null,
                 DiscordMessageId = messageId,
                 ChannelId = channelId,
                 RenderFingerprint = (string?)null,
@@ -8795,10 +8935,10 @@ public class DiscordPromotionBotWorker(
                 shouldRefreshPromotions = true;
             }
 
-            var posted = await db.LifecycleEvents
+            var posts = await db.LifecycleEvents
                 .Where(x => x.PlayerId == update.PlayerId && x.EventType == "MERGE_DISCORD_POSTED")
-                .OrderByDescending(x => x.CreatedAt)
-                .FirstOrDefaultAsync(ct);
+                .ToListAsync(ct);
+            var posted = FindAppliedReviewPost(posts, update);
             if (posted is not null)
             {
                 try
@@ -8891,33 +9031,22 @@ public class DiscordPromotionBotWorker(
         return lifecycle;
     }
 
-    private async Task<List<string>> GetMergeCandidateOptionsAsync(int playerId)
+    private async Task<List<ReviewCase>?> GetMergeCandidateOptionsAsync(int playerId, string version)
     {
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-        var mergeEvent = await db.LifecycleEvents
-            .Where(x => x.PlayerId == playerId && x.EventType == "MERGE_SUGGESTED")
-            .OrderByDescending(x => x.CreatedAt)
-            .FirstOrDefaultAsync();
-        if (mergeEvent is null) return [];
-        var metadata = ReadLifecycleMetadata(mergeEvent.MetadataJson);
-        var candidates = new List<string>();
-        var suggested = PickLifecycleValue(metadata, "SuggestedPrevious");
-        if (!string.IsNullOrWhiteSpace(suggested)) candidates.Add(suggested);
-        var allMissing = await db.Players
+        var cases = await ReviewCases.ReadAsync(db, CancellationToken.None);
+        var review = cases.Get(playerId);
+        if (review?.MergeRequiredId is null || !review.Matches(version) || cases.IsControlled(review.Player)) return null;
+        var ids = await db.Players.AsNoTracking()
             .Where(x => x.Status == PlayerStatus.MISSING_PENDING_REVIEW)
             .OrderBy(x => x.Username)
-            .Select(x => x.Username)
+            .Select(x => x.Id)
             .Take(10)
             .ToListAsync();
-        foreach (var candidate in allMissing)
-        {
-            if (!candidates.Any(x => string.Equals(x, candidate, StringComparison.OrdinalIgnoreCase)))
-            {
-                candidates.Add(candidate);
-            }
-        }
-        return candidates;
+        if (review.SuggestedPrevious is not null) ids.Insert(0, review.SuggestedPrevious.Id);
+        return ids.Distinct().Select(cases.Get).OfType<ReviewCase>()
+            .Where(x => !cases.IsControlled(x.Player, playerId)).ToList();
     }
 
     private async Task<IMessageChannel?> ResolveMessageChannelAsync(ulong channelId)
@@ -12044,11 +12173,11 @@ Shows all currently ignored players in:
             .Build();
     }
 
-    private static MessageComponent BuildTempleNameChangeNeededComponents(int requiredEventId)
+    private static MessageComponent BuildTempleNameChangeNeededComponents(int requiredEventId, string version)
     {
         return new ComponentBuilder()
-            .WithButton("Confirm", $"templename:confirm:{requiredEventId}", ButtonStyle.Success)
-            .WithButton("Decline", $"templename:decline:{requiredEventId}", ButtonStyle.Danger)
+            .WithButton("Confirm", $"templename:confirm:{requiredEventId}:{version}", ButtonStyle.Success)
+            .WithButton("Decline", $"templename:decline:{requiredEventId}:{version}", ButtonStyle.Danger)
             .Build();
     }
 
