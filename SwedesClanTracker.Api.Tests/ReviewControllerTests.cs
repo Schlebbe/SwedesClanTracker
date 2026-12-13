@@ -71,15 +71,191 @@ public sealed class ReviewControllerTests
             }
         };
 
+        Assert.IsType<ConflictObjectResult>(await controller.ManualMerge(636, new("Ticsmongo"), default));
+        Assert.Equal(0, service.NewPlayerId);
         var response = await controller.ManualMerge(
             636,
             new MergeReassignRequest("Ticsmongo"),
-            CancellationToken.None);
+            CancellationToken.None, "displayed-version");
+        Assert.Equal("displayed-version", service.Version);
 
         Assert.IsType<OkObjectResult>(response);
         Assert.Equal(636, service.NewPlayerId);
         Assert.Equal("Ticsmongo", service.PreviousUsername);
         Assert.Equal("web-manual", service.Source);
+    }
+
+    [Theory]
+    [InlineData("legacy")]
+    [InlineData("closed")]
+    [InlineData("restored")]
+    [InlineData("replaced")]
+    [InlineData("wrong-type")]
+    [InlineData("renamed")]
+    [InlineData("edited")]
+    [InlineData("controlled")]
+    public async Task Old_web_action_cannot_change_a_different_case(string kind)
+    {
+        await using var db = CreateDbContext();
+        var (controller, http, player, required, pending, version) = await SeedMissingAsync(db);
+        switch (kind)
+        {
+            case "legacy": version = null; break;
+            case "closed": required.Status = "DONE"; break;
+            case "restored": player.Status = PlayerStatus.ACTIVE; break;
+            case "replaced":
+                required.Status = "DONE";
+                db.LifecycleEvents.Add(new LifecycleEvent
+                {
+                    PlayerId = player.Id, EventType = required.EventType, MetadataJson = required.MetadataJson
+                });
+                break;
+            case "wrong-type": required.EventType = "WOM_MISSING_ACTION_REQUIRED"; break;
+            case "renamed": player.Username = "Different"; break;
+            case "edited": required.MetadataJson = JsonUtil.Serialize(new { player.Username, Source = "replacement" }); break;
+            case "controlled":
+                db.LifecycleEvents.Add(new LifecycleEvent
+                {
+                    PlayerId = 99, EventType = "MERGE_ACTION_REQUIRED",
+                    MetadataJson = JsonUtil.Serialize(new { SuggestedPreviousPlayerId = player.Id })
+                });
+                break;
+        }
+        await db.SaveChangesAsync();
+        var initial = player.Status;
+        Assert.IsType<ConflictObjectResult>(await controller.RemoveFromDb(player.Id, default, version));
+        Assert.IsType<ConflictObjectResult>(await controller.AddBackToTemple(player.Id, default, version));
+        Assert.IsType<ConflictObjectResult>(await controller.SetStatus(player.Id, new(PlayerStatus.REMOVED_CONFIRMED), default, version));
+        Assert.Equal(0, http.Calls);
+        Assert.Equal(initial, player.Status);
+        Assert.Equal(PromotionStatus.PENDING, pending.Status);
+        Assert.False(db.ChangeTracker.HasChanges());
+        Assert.False(await db.LifecycleEvents.AnyAsync(x => x.EventType == "TEMPLE_MISSING_ACTION_APPLIED"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Queue_version_applies_once_and_only_removal_dismisses_promotions(bool remove)
+    {
+        await using var db = CreateDbContext();
+        var (controller, http, player, required, pending, version) = await SeedMissingAsync(db);
+        player.LastSeen = DateTimeOffset.UtcNow; // unrelated sync timestamps do not expire the action
+        await db.SaveChangesAsync();
+        var result = remove ? await controller.RemoveFromDb(player.Id, default, version) :
+            await controller.AddBackToTemple(player.Id, default, version);
+        Assert.IsType<OkObjectResult>(result);
+        Assert.Equal(remove ? PlayerStatus.REMOVED_CONFIRMED : PlayerStatus.ACTIVE, player.Status);
+        Assert.Equal(remove ? PromotionStatus.DISMISSED : PromotionStatus.PENDING, pending.Status);
+        Assert.Equal("DONE", required.Status);
+        var update = await db.LifecycleEvents.SingleAsync(x => x.EventType == "TEMPLE_MISSING_ACTION_APPLIED");
+        Assert.True(LifecycleMetadataMatcher.HasIntProperty(update.MetadataJson, "RequiredEventId", required.Id));
+        Assert.True(LifecycleMetadataMatcher.HasStringProperty(update.MetadataJson, "ReviewVersion", version!));
+        Assert.IsType<ConflictObjectResult>(await controller.RemoveFromDb(player.Id, default, version));
+        Assert.Equal(remove ? 1 : 2, http.Calls);
+    }
+
+    [Fact]
+    public async Task Failed_provider_does_not_consume_case_or_dismiss_pending_candidate()
+    {
+        await using var db = CreateDbContext();
+        var (controller, http, player, required, pending, version) = await SeedMissingAsync(db);
+        http.Fail = true;
+        Assert.IsType<BadRequestObjectResult>(await controller.RemoveFromDb(player.Id, default, version));
+        Assert.Equal(PlayerStatus.MISSING_PENDING_REVIEW, player.Status);
+        Assert.Equal(PromotionStatus.PENDING, pending.Status);
+        Assert.Equal("OPEN", required.Status);
+        http.Fail = false;
+        Assert.IsType<OkObjectResult>(await controller.RemoveFromDb(player.Id, default, version));
+    }
+
+    private static async Task<(ReviewController, FakeHttp, Player, LifecycleEvent, PromotionCandidate, string?)>
+        SeedMissingAsync(TrackerDbContext db)
+    {
+        var player = new Player { Username = "Missing", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        db.Add(player);
+        await db.SaveChangesAsync();
+        var required = new LifecycleEvent
+        {
+            PlayerId = player.Id, EventType = "TEMPLE_MISSING_ACTION_REQUIRED",
+            MetadataJson = JsonUtil.Serialize(new { player.Username })
+        };
+        var pending = new PromotionCandidate { PlayerId = player.Id };
+        db.AddRange(required, pending);
+        await db.SaveChangesAsync();
+
+        var http = new FakeHttp();
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["TempleOsrs:ApiKey"] = "fake", ["WiseOldMan:GroupId"] = "1", ["WiseOldMan:VerificationCode"] = "fake"
+        }).Build();
+        var controller = new ReviewController(db, config, http, null!)
+        {
+            ControllerContext = new() { HttpContext = new DefaultHttpContext() }
+        };
+        var queue = Assert.IsType<OkObjectResult>(await controller.Queue(default));
+        var row = Assert.Single(Assert.IsAssignableFrom<IEnumerable<ReviewQueueRowDto>>(queue.Value));
+        Assert.Equal(required.Id, row.TempleRequiredId);
+        Assert.NotNull(row.ReviewVersion);
+        return (controller, http, player, required, pending, row.ReviewVersion);
+    }
+
+    private sealed class FakeHttp : HttpMessageHandler, IHttpClientFactory
+    {
+        public int Calls { get; private set; }
+        public bool Fail { get; set; }
+        public Func<Task>? DuringRequest { get; set; }
+        public HttpClient CreateClient(string name) => new(this, disposeHandler: false);
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Calls++;
+            if (DuringRequest is not null) await DuringRequest();
+            return new HttpResponseMessage(Fail ? System.Net.HttpStatusCode.ServiceUnavailable : System.Net.HttpStatusCode.OK);
+        }
+    }
+
+    [Fact]
+    public async Task Web_status_creates_an_immediately_bound_manual_case_and_reassign_requires_both_versions()
+    {
+        await using var db = CreateDbContext();
+        var (controller, http, player, _, _, version) = await SeedMissingAsync(db);
+        Assert.IsType<OkResult>(await controller.SetStatus(player.Id, new(PlayerStatus.MERGE_SUGGESTED), default, version));
+        var queue = Assert.IsType<OkObjectResult>(await controller.Queue(default));
+        var row = Assert.Single(Assert.IsAssignableFrom<IEnumerable<ReviewQueueRowDto>>(queue.Value));
+        Assert.NotNull(row.MergeRequiredId);
+        Assert.NotNull(row.ReviewVersion);
+        Assert.NotEqual(version, row.ReviewVersion);
+        Assert.IsType<ConflictObjectResult>(await controller.ReassignMerge(player.Id, new("Old"), default, row.ReviewVersion));
+        Assert.Equal(0, http.Calls);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task New_evidence_inserted_during_http_does_not_get_consumed(bool remove)
+    {
+        var options = new DbContextOptionsBuilder<TrackerDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new TrackerDbContext(options);
+        var (controller, http, player, required, pending, version) = await SeedMissingAsync(db);
+        http.DuringRequest = async () =>
+        {
+            await using var other = new TrackerDbContext(options);
+            other.Add(new LifecycleEvent
+            {
+                PlayerId = player.Id, EventType = "WOM_MISSING_ACTION_REQUIRED",
+                MetadataJson = JsonUtil.Serialize(new { player.Username })
+            });
+            await other.SaveChangesAsync();
+        };
+        var result = remove ? await controller.RemoveFromDb(player.Id, default, version)
+            : await controller.AddBackToTemple(player.Id, default, version);
+        Assert.IsType<ConflictObjectResult>(result);
+        Assert.Equal(1, http.Calls);
+        Assert.Equal(PlayerStatus.MISSING_PENDING_REVIEW, player.Status);
+        Assert.Equal(PromotionStatus.PENDING, pending.Status);
+        Assert.Equal("OPEN", required.Status);
+        Assert.Equal(2, await db.LifecycleEvents.CountAsync(x => x.Status == "OPEN"));
+        Assert.False(db.ChangeTracker.HasChanges());
     }
 
     private static TrackerDbContext CreateDbContext()
@@ -93,24 +269,26 @@ public sealed class ReviewControllerTests
     private sealed class RecordingMergeReviewService : IMergeReviewService
     {
         public int NewPlayerId { get; private set; }
+        public string? Version { get; private set; }
         public string? PreviousUsername { get; private set; }
         public string? Source { get; private set; }
 
-        public Task<MergeActionResult> ConfirmSuggestedAsync(int newPlayerId, string handledBy, string source, CancellationToken ct) =>
+        public Task<MergeActionResult> ConfirmSuggestedAsync(int newPlayerId, string handledBy, string source, CancellationToken ct, string? reviewVersion) =>
             Task.FromResult(new MergeActionResult(true, "ok"));
 
-        public Task<MergeActionResult> ReassignAsync(int newPlayerId, string previousUsername, string handledBy, string source, CancellationToken ct) =>
+        public Task<MergeActionResult> ReassignAsync(int newPlayerId, string previousUsername, string handledBy, string source, CancellationToken ct, string? reviewVersion, string? previousVersion = null) =>
             Task.FromResult(new MergeActionResult(true, "ok"));
 
-        public Task<MergeActionResult> ManualReassignAsync(int newPlayerId, string previousUsername, string handledBy, string source, CancellationToken ct)
+        public Task<MergeActionResult> ManualReassignAsync(int newPlayerId, string previousUsername, string handledBy, string source, CancellationToken ct, string? reviewVersion = null)
         {
+            Version = reviewVersion;
             NewPlayerId = newPlayerId;
             PreviousUsername = previousUsername;
             Source = source;
             return Task.FromResult(new MergeActionResult(true, "ok"));
         }
 
-        public Task<MergeActionResult> AbortAsync(int newPlayerId, string handledBy, string source, CancellationToken ct) =>
+        public Task<MergeActionResult> AbortAsync(int newPlayerId, string handledBy, string source, CancellationToken ct, string? reviewVersion) =>
             Task.FromResult(new MergeActionResult(true, "ok"));
     }
 }

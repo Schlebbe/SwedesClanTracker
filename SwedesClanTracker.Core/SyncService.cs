@@ -68,6 +68,9 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
         // intentionally allowed to propagate its fetch failure to the worker.
         var womRoles = await wiseOldManClient.GetMemberRolesAsync(ct);
         var openMergeReviews = await MergeReviewPolicy.GetOpenReferencesAsync(db, ct);
+        var templeHandoffs = await db.LifecycleEvents.AsNoTracking()
+            .Where(x => x.EventType == TempleNameChangeReviewEventTypes.Required && x.Status == "OPEN")
+            .ToListAsync(ct);
         var queue = new List<int>();
 
         foreach (var player in existing)
@@ -80,6 +83,11 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
                 openMergeReviews,
                 player.Id,
                 player.Username);
+
+            if (player.Status == PlayerStatus.MISSING_PENDING_REVIEW &&
+                ReviewCases.AwaitingTempleHandoff(templeHandoffs, player.Id, player.Username) &&
+                (missingInWom || !rosterSet.Contains(NormalizeUsername(player.Username))))
+                continue;
 
             if (rosterSet.Contains(NormalizeUsername(player.Username)))
             {

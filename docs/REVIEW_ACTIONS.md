@@ -1,0 +1,55 @@
+# Review actions: freshness contract
+
+The console remains read-only. For authenticated clients that use the existing
+`/api/review` write routes, keep the version **from the decision the operator
+actually saw**. Never fetch a fresh version just to retry an old confirmation.
+
+* `GET /api/review/queue` includes `reviewVersion`, `templeRequiredId`,
+  `womRequiredId` and `mergeRequiredId`. `GET /api/review/players/{id}/version`
+  supplies identity, status and version for explicit selections outside the queue.
+* Append `?reviewVersion=<value>` to `POST /api/review/players/{id}/` routes
+  `status`, `temple-missing/add`, `temple-missing/remove-db`, `merge/confirm`,
+  `merge/reassign`, `merge/abort`, `merge/manual` and `requeue-discord-card`.
+  Existing request bodies are unchanged except
+  `merge/reassign`: include both `previousUsername` and the selected player's
+  `previousVersion` from when that option was shown.
+* `merge/manual` still takes a deliberate, freshly typed `previousUsername`.
+  Even for an active subject with no open merge, first display the name, status
+  and `reviewVersion` returned by the player version endpoint above. Neither
+  identity can be taken from another review.
+* A stale or missing version returns **409 Conflict**. Reopen the current case,
+  check both identities, and make a new decision. A null queue version means the
+  evidence is incomplete or conflicting. Let the next successful roster sync
+  repair a missing companion. Persistent mismatched names/IDs or conflicting
+  open rows require operator investigation; refreshing cannot reconcile them.
+  Byte-identical duplicate merge companions are presented once, with every row
+  ID included in the version.
+
+Discord buttons, pickers and modals carry the same case version. Legacy controls
+cannot mutate a player. Wait for the worker's next successful scan, then reopen
+the current card and any selection dialog. The scan updates legacy or changed
+merge and Temple rename controls in place, or posts a replacement if the message
+is missing. Temple discovery uses the existing six-hour window; existing valid
+pending reviews can still be refreshed after it expires. Expired evidence releases
+only its unconfirmed reservation. A confirmed old/new pair waits for live Temple
+verification without opening a fresh missing case on every routine scan.
+A competing merge (even a suggestion awaiting its companion row), changed
+identity or new missing episode blocks the handoff for investigation. Posting a
+merge card cannot complete a confirmed handoff in place of live verification.
+A requeue applies only to the same case and
+the exact post IDs and payloads present at the time of the request.
+Old cleanup jobs without an exact matching requirement and version do not edit
+a card or close any review. No startup migration or historical data rewrite is
+required.
+
+Versions are change detectors, not credentials. Auth and Discord role checks
+still apply. PostgreSQL locks the selected players and their open review rows
+while API/Discord decisions run. A competing decision re-reads the case after
+waiting. Decisions also recheck the evidence after provider calls: an inserted
+requirement can invalidate the decision even while existing rows are locked.
+A merge rechecks both identities after loading history and closes only the
+reviewed decision IDs. Lifecycle events have no player foreign key, so row
+locks cannot prevent a separate writer from inserting a row after the last check.
+External writes are not part of the database transaction: a later
+failure cannot undo an already accepted Temple or WOM request. Existing
+provider verification and retry behavior still applies.
