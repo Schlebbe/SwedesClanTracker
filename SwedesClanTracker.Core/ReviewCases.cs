@@ -15,9 +15,48 @@ public sealed record ReviewCase(
     int? WomRequiredId,
     int? MergeRequiredId,
     ReviewIdentity? SuggestedPrevious,
-    string? SuggestionMetadata)
+    string? SuggestionMetadata,
+    int[] EventIds,
+    bool HasMissingEvidence)
 {
     public bool Matches(string? version) => string.Equals(Version, version, StringComparison.Ordinal);
+
+    public async Task<bool> IsCurrentAsync(TrackerDbContext db, CancellationToken ct, ReviewCase? selected = null)
+    {
+        var current = await ReviewCases.ReadAsync(db, ct);
+        if (!Matches(current.Get(Player.Id)?.Version) || current.IsControlled(Player)) return false;
+        return selected is null ||
+            (selected.Matches(current.Get(selected.Player.Id)?.Version) && !current.IsControlled(selected.Player, Player.Id));
+    }
+
+    // A requeue is delayed work. Bind the exact posted rows as well as the
+    // case: a replacement can have the same version but a new message ID.
+    public sealed record PostedCards(string Version, LifecycleEvent[] Posts);
+
+    public async Task<PostedCards> CapturePostsAsync(TrackerDbContext db, CancellationToken ct)
+    {
+        var related = await db.LifecycleEvents.AsNoTracking().Where(x => x.PlayerId == Player.Id &&
+            (x.EventType == "WOM_RANK_MISMATCH_REQUIRED" || x.EventType == "WOM_ONLY_ACTION_REQUIRED") &&
+            x.Status == "OPEN").ToListAsync(ct);
+        var ids = related.Where(x => x.EventType != "WOM_ONLY_ACTION_REQUIRED" ||
+            LifecycleMetadataMatcher.HasStringProperty(x.MetadataJson, "Username", Player.Username))
+            .Select(x => x.Id).Concat(EventIds).ToHashSet();
+        var rows = await db.LifecycleEvents.AsNoTracking().Where(x => x.PlayerId == Player.Id &&
+            (x.EventType == "TEMPLE_MISSING_DISCORD_POSTED" || x.EventType == "WOM_MISSING_DISCORD_POSTED" ||
+             x.EventType == "WOM_ONLY_DISCORD_POSTED" || x.EventType == "WOM_RANK_MISMATCH_DISCORD_POSTED" ||
+             x.EventType == "MERGE_DISCORD_POSTED"))
+            .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id).ToListAsync(ct);
+        var posts = rows.Where(x =>
+            LifecycleMetadataMatcher.TryGetIntProperty(x.MetadataJson, "RequiredEventId", out var id) && ids.Contains(id))
+            .DistinctBy(x => x.EventType).ToArray();
+        var hash = ReviewCases.Fingerprint(new
+        {
+            Version,
+            Related = related.Where(x => ids.Contains(x.Id)).OrderBy(x => x.Id).Select(x => new { x.Id, x.MetadataJson }),
+            Posts = posts.Select(x => new { x.Id, x.EventType, x.MetadataJson })
+        });
+        return new(hash, posts);
+    }
 
     public bool IsMissing => Player.Status == PlayerStatus.MISSING_PENDING_REVIEW &&
         (TempleRequiredId.HasValue || WomRequiredId.HasValue);
@@ -32,9 +71,10 @@ public sealed record ReviewCase(
 public sealed class ReviewCases
 {
     public const string Stale = "This review changed or is no longer actionable. Refresh the queue or use the latest Discord card after the next scan. If no current review appears, check for conflicting evidence.";
+    public const string ChangedDuringRequest = "The review changed during a provider request. No decision was saved. Check provider membership and reopen the review.";
     private static readonly string[] DecisionTypes =
     [
-        "NEW_PLAYER", "MISSING_IN_ROSTER", "TEMPLE_MISSING_ACTION_REQUIRED",
+        "NEW_PLAYER", "DISCORD_MARK_RENAME_SUSPECT", "MISSING_IN_ROSTER", "TEMPLE_MISSING_ACTION_REQUIRED",
         "WOM_MISSING_ACTION_REQUIRED", "MERGE_SUGGESTED", "MERGE_ACTION_REQUIRED",
         TempleNameChangeReviewEventTypes.Required
     ];
@@ -78,6 +118,21 @@ public sealed class ReviewCases
         return new ReviewCases(players, open, references);
     }
 
+    // A confirmed handoff consumes the old requirements but deliberately keeps
+    // the historical player MISSING until Temple shows the new name. Recreating
+    // those rows would look exactly like a subsequent missing episode.
+    public static bool AwaitingTempleHandoff(IEnumerable<LifecycleEvent> open, int playerId, string username) =>
+        open.Any(x => x.EventType == TempleNameChangeReviewEventTypes.Required && x.Status == "OPEN" &&
+            x.PlayerId == playerId && LifecycleMetadataMatcher.HasIntProperty(x.MetadataJson, "PreviousPlayerId", playerId) &&
+            LifecycleMetadataMatcher.TryGetStringProperty(x.MetadataJson, "PreviousUsername", out var previous) &&
+            MatchesName(username, previous) &&
+            LifecycleMetadataMatcher.TryGetStringProperty(x.MetadataJson, "NewUsername", out var next) &&
+            !string.IsNullOrWhiteSpace(next) && !MatchesName(username, next) &&
+            LifecycleMetadataMatcher.TryGetStringProperty(x.MetadataJson, "ConfirmedAt", out var confirmed) &&
+            !string.IsNullOrWhiteSpace(confirmed));
+
+    public bool IsAmbiguous(string name) => byName[Normalize(name)].Skip(1).Any();
+
     public ReviewIdentity? Find(string? username)
     {
         var matches = byName[Normalize(username)].Take(2).ToArray();
@@ -85,8 +140,15 @@ public sealed class ReviewCases
     }
 
     public bool IsControlled(ReviewIdentity player, int? exceptMergeId = null) =>
-        templeRenames.Contains(player.Id) ||
+        templeRenames.Contains(player.Id) || IsControlledByMerge(player, exceptMergeId);
+
+    // Temple decisions must ignore their own reservation, not the competing
+    // suggestion whose required companion has not been repaired yet.
+    public bool IsControlledByMerge(ReviewIdentity player, int? exceptMergeId = null) =>
         MergeReviewPolicy.ControlsPreviousIdentity(references, player.Id, player.Username, exceptMergeId);
+
+    internal static bool IsOpenDecision(LifecycleEvent row) =>
+        row.Status == "OPEN" && DecisionTypes.Contains(row.EventType);
 
     public ReviewCase? Get(int id)
     {
@@ -125,7 +187,8 @@ public sealed class ReviewCases
         return new ReviewCase(player, version,
             missing.SingleOrDefault(x => x.EventType == "TEMPLE_MISSING_ACTION_REQUIRED")?.Id,
             missing.SingleOrDefault(x => x.EventType == "WOM_MISSING_ACTION_REQUIRED")?.Id,
-            requirements.SingleOrDefault()?.Id, previous, suggestions.SingleOrDefault()?.MetadataJson);
+            requirements.SingleOrDefault()?.Id, previous, suggestions.SingleOrDefault()?.MetadataJson,
+            evidence.Select(x => x.Id).ToArray(), missing.Length > 0);
     }
 
     private object Evidence(int id) => events[id].Select(x => new { x.Id, x.EventType, x.MetadataJson });

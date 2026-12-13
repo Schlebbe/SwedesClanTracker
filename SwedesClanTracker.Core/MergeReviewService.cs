@@ -35,11 +35,9 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
         // Resolve IDs only to choose the locks. Never re-target a name after waiting.
         var initial = await ReviewCases.ReadAsync(db, ct);
         var displayed = initial.Get(newPlayerId);
-        if (displayed is null) return MergeActionResult.Changed;
-        var manual = action == "manual-reassign" && !displayed.MergeRequiredId.HasValue;
-        if ((!manual || reviewVersion is not null) && !displayed.Matches(reviewVersion))
+        if (displayed is null || !displayed.Matches(reviewVersion) ||
+            (action != "manual-reassign" && !displayed.MergeRequiredId.HasValue))
             return MergeActionResult.Changed;
-        if (!manual && !displayed.MergeRequiredId.HasValue) return MergeActionResult.Changed;
         var target = displayed.SuggestedPrevious;
         if (action is "reassign" or "manual-reassign")
         {
@@ -78,7 +76,7 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
             var oldPlayer = await db.Players.SingleOrDefaultAsync(x => x.Id == target.Id, ct);
             if (oldPlayer is null || oldPlayer.Status != target.Status || oldPlayer.Username != target.Username)
                 return MergeActionResult.Changed;
-            result = await MergeIntoPreviousAsync(newPlayer, oldPlayer, previous, review, action, handledBy, source, ct);
+            result = await MergeIntoPreviousAsync(newPlayer, oldPlayer, previous, review, selected, action, handledBy, source, ct);
         }
 
         if (tx is not null) await tx.CommitAsync(ct);
@@ -95,7 +93,7 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
             await EnsureReleasedMissingReviewAsync(oldPlayer, newPlayer.Id, source, ct);
         }
 
-        await CloseOpenLifecycleEventsAsync(newPlayer.Id, ct, "NEW_PLAYER", "MERGE_SUGGESTED", "MERGE_ACTION_REQUIRED");
+        await CloseOpenLifecycleEventsAsync(review, ct, "NEW_PLAYER", "MERGE_SUGGESTED", "MERGE_ACTION_REQUIRED");
         db.LifecycleEvents.Add(new LifecycleEvent
         {
             PlayerId = newPlayer.Id,
@@ -124,6 +122,7 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
         Player oldPlayer,
         Player? originalPrevious,
         ReviewCase review,
+        ReviewCase selected,
         string action,
         string handledBy,
         string source,
@@ -140,6 +139,7 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
         if (string.IsNullOrWhiteSpace(oldWomRole) ||
             string.Equals(oldWomRole, "member", StringComparison.OrdinalIgnoreCase))
         {
+            if (!await review.IsCurrentAsync(db, ct, selected)) return MergeActionResult.Changed;
             var womCleanup = await wiseOldManClient.RemoveMemberAsync(oldPlayer.Username, ct);
             womCleanupSummary = womCleanup.Success
                 ? $" WOM cleanup: attempted old-name removal ({womCleanup.Details})"
@@ -150,6 +150,17 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
             womCleanupSummary = $" WOM cleanup skipped: old name currently has WOM role '{oldWomRole}'. Run /wom-remove {oldPlayer.Username} if this is the stale previous name.";
         }
 
+        // LifecycleEvents has no player FK. A sync can append a new decision
+        // during provider I/O or while loading the history, despite the player
+        // locks. Freeze the transfer set and validate before staging any edits.
+        var snapshots = await db.PlayerSnapshots.Where(x => x.PlayerId == newPlayer.Id).ToListAsync(ct);
+        var promotions = await db.PromotionCandidates.Where(x => x.PlayerId == newPlayer.Id).ToListAsync(ct);
+        var lifecycle = await db.LifecycleEvents.Where(x => x.PlayerId == newPlayer.Id ||
+            (x.PlayerId == oldPlayer.Id && x.Status == "OPEN" && selected.EventIds.Contains(x.Id)))
+            .ToListAsync(ct);
+        if (lifecycle.Any(x => x.PlayerId == newPlayer.Id && ReviewCases.IsOpenDecision(x) &&
+                !review.EventIds.Contains(x.Id)) || !await review.IsCurrentAsync(db, ct, selected))
+            return new(false, ReviewCases.ChangedDuringRequest, true);
         if (originalPrevious is not null && originalPrevious.Id != oldPlayer.Id)
         {
             await EnsureReleasedMissingReviewAsync(originalPrevious, newPlayer.Id, source, ct);
@@ -168,16 +179,13 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
             ? newPlayer.EligibleRank
             : oldPlayer.EligibleRank;
 
-        var snapshots = await db.PlayerSnapshots.Where(x => x.PlayerId == newPlayer.Id).ToListAsync(ct);
         foreach (var snapshot in snapshots) snapshot.PlayerId = oldPlayer.Id;
 
-        var transferredPendingCandidateIds = await db.PromotionCandidates
-            .Where(x => x.PlayerId == newPlayer.Id && x.Status == PromotionStatus.PENDING)
+        var transferredPendingCandidateIds = promotions
+            .Where(x => x.Status == PromotionStatus.PENDING)
             .Select(x => x.Id)
             .OrderBy(x => x)
-            .ToListAsync(ct);
-
-        var promotions = await db.PromotionCandidates.Where(x => x.PlayerId == newPlayer.Id).ToListAsync(ct);
+            .ToList();
         var dismissedTransferredCandidateIds = new List<int>();
         foreach (var promotion in promotions)
         {
@@ -190,24 +198,14 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
             }
         }
 
-        var lifecycle = await db.LifecycleEvents.Where(x => x.PlayerId == newPlayer.Id).ToListAsync(ct);
-        await CloseOpenLifecycleEventsAsync(oldPlayer.Id, ct,
-            "NEW_PLAYER",
-            "MERGE_SUGGESTED",
-            "MERGE_ACTION_REQUIRED",
-            "MISSING_IN_ROSTER",
-            "TEMPLE_MISSING_ACTION_REQUIRED",
-            "WOM_MISSING_ACTION_REQUIRED");
-        foreach (var ev in lifecycle) ev.PlayerId = oldPlayer.Id;
-        foreach (var ev in lifecycle.Where(x => x.Status == "OPEN" &&
-                                                 (x.EventType == "NEW_PLAYER" ||
-                                                  x.EventType == "MERGE_SUGGESTED" ||
-                                                  x.EventType == "MERGE_ACTION_REQUIRED" ||
-                                                  x.EventType == "MISSING_IN_ROSTER" ||
-                                                  x.EventType == "TEMPLE_MISSING_ACTION_REQUIRED" ||
-                                                  x.EventType == "WOM_MISSING_ACTION_REQUIRED")))
+        foreach (var ev in lifecycle)
         {
-            ev.Status = "DONE";
+            var owner = ev.PlayerId == newPlayer.Id ? review : selected;
+            if (ev.Status == "OPEN" && owner.EventIds.Contains(ev.Id) &&
+                ev.EventType is "NEW_PLAYER" or "MERGE_SUGGESTED" or "MERGE_ACTION_REQUIRED" or
+                    "MISSING_IN_ROSTER" or "TEMPLE_MISSING_ACTION_REQUIRED" or "WOM_MISSING_ACTION_REQUIRED")
+                ev.Status = "DONE";
+            ev.PlayerId = oldPlayer.Id;
         }
 
         db.Players.Remove(newPlayer);
@@ -249,12 +247,9 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
             return;
         }
 
-        var openMergeReviews = await MergeReviewPolicy.GetOpenReferencesAsync(db, ct);
-        if (MergeReviewPolicy.ControlsPreviousIdentity(
-                openMergeReviews,
-                previousPlayer.Id,
-                previousPlayer.Username,
-                excludingMergePlayerId))
+        var cases = await ReviewCases.ReadAsync(db, ct);
+        var identity = new ReviewIdentity(previousPlayer.Id, previousPlayer.Username, previousPlayer.Status);
+        if (cases.IsControlled(identity, excludingMergePlayerId))
         {
             return;
         }
@@ -290,10 +285,11 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
         }
     }
 
-    private async Task CloseOpenLifecycleEventsAsync(int playerId, CancellationToken ct, params string[] eventTypes)
+    private async Task CloseOpenLifecycleEventsAsync(ReviewCase review, CancellationToken ct, params string[] eventTypes)
     {
         var events = await db.LifecycleEvents
-            .Where(x => x.PlayerId == playerId && x.Status == "OPEN" && eventTypes.Contains(x.EventType))
+            .Where(x => x.PlayerId == review.Player.Id && x.Status == "OPEN" &&
+                review.EventIds.Contains(x.Id) && eventTypes.Contains(x.EventType))
             .ToListAsync(ct);
         foreach (var ev in events) ev.Status = "DONE";
     }

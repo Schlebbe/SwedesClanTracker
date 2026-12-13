@@ -71,10 +71,13 @@ public sealed class ReviewControllerTests
             }
         };
 
+        Assert.IsType<ConflictObjectResult>(await controller.ManualMerge(636, new("Ticsmongo"), default));
+        Assert.Equal(0, service.NewPlayerId);
         var response = await controller.ManualMerge(
             636,
             new MergeReassignRequest("Ticsmongo"),
-            CancellationToken.None);
+            CancellationToken.None, "displayed-version");
+        Assert.Equal("displayed-version", service.Version);
 
         Assert.IsType<OkObjectResult>(response);
         Assert.Equal(636, service.NewPlayerId);
@@ -201,11 +204,13 @@ public sealed class ReviewControllerTests
     {
         public int Calls { get; private set; }
         public bool Fail { get; set; }
+        public Func<Task>? DuringRequest { get; set; }
         public HttpClient CreateClient(string name) => new(this, disposeHandler: false);
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             Calls++;
-            return Task.FromResult(new HttpResponseMessage(Fail ? System.Net.HttpStatusCode.ServiceUnavailable : System.Net.HttpStatusCode.OK));
+            if (DuringRequest is not null) await DuringRequest();
+            return new HttpResponseMessage(Fail ? System.Net.HttpStatusCode.ServiceUnavailable : System.Net.HttpStatusCode.OK);
         }
     }
 
@@ -224,6 +229,35 @@ public sealed class ReviewControllerTests
         Assert.Equal(0, http.Calls);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task New_evidence_inserted_during_http_does_not_get_consumed(bool remove)
+    {
+        var options = new DbContextOptionsBuilder<TrackerDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new TrackerDbContext(options);
+        var (controller, http, player, required, pending, version) = await SeedMissingAsync(db);
+        http.DuringRequest = async () =>
+        {
+            await using var other = new TrackerDbContext(options);
+            other.Add(new LifecycleEvent
+            {
+                PlayerId = player.Id, EventType = "WOM_MISSING_ACTION_REQUIRED",
+                MetadataJson = JsonUtil.Serialize(new { player.Username })
+            });
+            await other.SaveChangesAsync();
+        };
+        var result = remove ? await controller.RemoveFromDb(player.Id, default, version)
+            : await controller.AddBackToTemple(player.Id, default, version);
+        Assert.IsType<ConflictObjectResult>(result);
+        Assert.Equal(1, http.Calls);
+        Assert.Equal(PlayerStatus.MISSING_PENDING_REVIEW, player.Status);
+        Assert.Equal(PromotionStatus.PENDING, pending.Status);
+        Assert.Equal("OPEN", required.Status);
+        Assert.Equal(2, await db.LifecycleEvents.CountAsync(x => x.Status == "OPEN"));
+        Assert.False(db.ChangeTracker.HasChanges());
+    }
+
     private static TrackerDbContext CreateDbContext()
     {
         var options = new DbContextOptionsBuilder<TrackerDbContext>()
@@ -235,6 +269,7 @@ public sealed class ReviewControllerTests
     private sealed class RecordingMergeReviewService : IMergeReviewService
     {
         public int NewPlayerId { get; private set; }
+        public string? Version { get; private set; }
         public string? PreviousUsername { get; private set; }
         public string? Source { get; private set; }
 
@@ -246,6 +281,7 @@ public sealed class ReviewControllerTests
 
         public Task<MergeActionResult> ManualReassignAsync(int newPlayerId, string previousUsername, string handledBy, string source, CancellationToken ct, string? reviewVersion = null)
         {
+            Version = reviewVersion;
             NewPlayerId = newPlayerId;
             PreviousUsername = previousUsername;
             Source = source;

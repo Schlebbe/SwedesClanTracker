@@ -546,9 +546,12 @@ public sealed class DiscordMissingActionBehaviorTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Temple_name_change_honors_the_displayed_evidence_and_cannot_be_consumed_twice(bool changed)
+    [InlineData("heartbeat")]
+    [InlineData("closed")]
+    [InlineData("rank")]
+    [InlineData("role")]
+    [InlineData("partial-merge")]
+    public async Task Temple_name_change_honors_the_displayed_evidence_and_cannot_be_consumed_twice(string update)
     {
         await using var db = CreateDbContext();
         var player = new Player { Username = "Old", CurrentRank = "Lieutenant", Status = PlayerStatus.MISSING_PENDING_REVIEW };
@@ -583,18 +586,453 @@ public sealed class DiscordMissingActionBehaviorTests
         Assert.Equal("templename", button[0]);
         Assert.Equal("confirm", button[1]);
         Assert.Equal(4, button.Length);
-        if (changed)
+        var changed = update != "heartbeat";
+        switch (update)
         {
-            wom.Status = "DONE";
-            await db.SaveChangesAsync();
+            case "closed": wom.Status = "DONE"; break;
+            case "rank": player.CurrentRank = "Captain"; break;
+            case "role": wom.MetadataJson = JsonUtil.Serialize(new { Username = "New", ActualWomRole = "Captain" }); break;
+            case "heartbeat": player.LastSeen = DateTimeOffset.UtcNow; break;
+            case "partial-merge":
+                var competitor = new Player { Username = "Lindal", Status = PlayerStatus.MERGE_SUGGESTED };
+                db.Add(competitor);
+                await db.SaveChangesAsync();
+                db.Add(CreateMergeEvent(competitor.Id, "MERGE_SUGGESTED", player.Username, player.Id));
+                break;
         }
+        await db.SaveChangesAsync();
         await InvokeHandlerAsync(worker, "ProcessButtonActionAsync", CreateComponent(), button);
         await InvokeHandlerAsync(worker, "ProcessButtonActionAsync", CreateComponent(), button);
         Assert.Equal(changed ? 2 : 1, responses.Count);
         Assert.All(responses, x => Assert.Equal(ReviewCases.Stale, x));
         Assert.Equal(changed ? 0 : 1, await db.LifecycleEvents.CountAsync(x => x.EventType == TempleNameChangeReviewEventTypes.ActionApplied));
         Assert.Equal(changed ? "OPEN" : "DONE", missing.Status);
+        if (update == "partial-merge")
+        {
+            await InvokePrivateAsync(worker, "PostTempleNameChangeNeededMessages", CancellationToken.None);
+            Assert.False(await db.LifecycleEvents.AnyAsync(x =>
+                x.EventType == TempleNameChangeReviewEventTypes.Required && x.Status == "OPEN"));
+            Assert.Equal("OPEN", wom.Status);
+            Assert.Equal("OPEN", missing.Status);
+        }
         Assert.Equal(0, http.RequestCount);
+    }
+
+    [Theory]
+    [InlineData("closed-only")]
+    [InlineData("closed-reserved")]
+    [InlineData("old-open")]
+    [InlineData("old-unreserved")]
+    [InlineData("removed-recovery")]
+    [InlineData("old-open-in-place")]
+    public async Task Temple_poll_reserves_current_evidence_and_refreshes_valid_persisted_cases_only(string scenario)
+    {
+        await using var db = CreateDbContext();
+        var now = DateTimeOffset.UtcNow;
+        var aged = scenario.StartsWith("old-", StringComparison.Ordinal);
+        var closed = scenario.StartsWith("closed-", StringComparison.Ordinal);
+        var removed = scenario == "removed-recovery";
+        var old = new Player
+        {
+            Username = "Old", CurrentRank = "Lieutenant",
+            Status = removed ? PlayerStatus.REMOVED_CONFIRMED : PlayerStatus.MISSING_PENDING_REVIEW
+        };
+        var anchor = new Player { Username = "Anchor", Status = PlayerStatus.ACTIVE };
+        db.AddRange(old, anchor);
+        await db.SaveChangesAsync();
+        var when = aged ? now.AddDays(-2) : now.AddMinutes(-4);
+        var missing = new LifecycleEvent
+        {
+            PlayerId = old.Id, EventType = "TEMPLE_MISSING_ACTION_REQUIRED", CreatedAt = when,
+            MetadataJson = JsonUtil.Serialize(new { old.Username }), Status = removed ? "DONE" : "OPEN"
+        };
+        if (removed)
+            db.Add(new LifecycleEvent
+            {
+                PlayerId = old.Id, EventType = "TEMPLE_MISSING_ACTION_APPLIED", CreatedAt = when.AddSeconds(5),
+                MetadataJson = JsonUtil.Serialize(new { Action = "remove" }), Status = "DONE"
+            });
+        var wom = new LifecycleEvent
+        {
+            PlayerId = anchor.Id, EventType = "WOM_ONLY_ACTION_REQUIRED", CreatedAt = when.AddSeconds(10),
+            MetadataJson = JsonUtil.Serialize(new { Username = "New", ActualWomRole = "Lieutenant" }),
+            Status = closed ? "DONE" : "OPEN"
+        };
+        db.AddRange(missing, wom);
+        await db.SaveChangesAsync();
+
+        if (scenario is "closed-reserved" or "old-open" or "old-open-in-place")
+        {
+            var required = new LifecycleEvent
+            {
+                PlayerId = old.Id, EventType = TempleNameChangeReviewEventTypes.Required, CreatedAt = when.AddSeconds(20),
+                MetadataJson = JsonUtil.Serialize(new
+                {
+                    PreviousPlayerId = old.Id, PreviousUsername = old.Username, NewUsername = "New",
+                    Rank = old.CurrentRank, WomRole = old.CurrentRank,
+                    TempleMissingEventId = missing.Id, WomOnlyEventId = wom.Id
+                })
+            };
+            db.Add(required);
+            await db.SaveChangesAsync();
+            db.Add(new LifecycleEvent
+            {
+                PlayerId = old.Id, EventType = TempleNameChangeReviewEventTypes.DiscordPosted,
+                CreatedAt = when.AddSeconds(30), Status = "DONE",
+                MetadataJson = JsonUtil.Serialize(new { RequiredEventId = required.Id, ChannelId = 321UL, DiscordMessageId = 900UL })
+            });
+            await db.SaveChangesAsync();
+        }
+        var state = new FakeMessageState();
+        var channel = CreateFakeMessageChannel(state, 321UL, 900UL);
+        var responses = new List<string>();
+        await using var provider = BuildProvider(db, new FakeWiseOldManClient());
+        var worker = CreateWorker(provider, new RecordingHttpClientFactory(), new DiscordPromotionBotWorkerTestHooks
+        {
+            ResolveMessageChannelAsync = _ => Task.FromResult<object?>(channel),
+            RespondToComponentAsync = (_, text, _) => { responses.Add(text); return Task.CompletedTask; },
+            UpdateComponentMessageAsync = (_, _) => Task.CompletedTask
+        });
+        SetWorkerDiscordState(worker, 321UL);
+        await InvokePrivateAsync(worker, "PostTempleNameChangeNeededMessages", CancellationToken.None);
+        var requirements = await db.LifecycleEvents.Where(x => x.EventType == TempleNameChangeReviewEventTypes.Required).ToListAsync();
+        if (closed || scenario == "old-unreserved")
+        {
+            if (scenario == "closed-reserved") Assert.Equal("DONE", Assert.Single(requirements).Status);
+            else Assert.Empty(requirements);
+            Assert.Equal(0, state.ModifyCalls + state.SendCalls);
+            Assert.Equal("OPEN", missing.Status);
+            var cases = await ReviewCases.ReadAsync(db, default);
+            Assert.False(cases.IsControlled(cases.Get(old.Id)!.Player));
+            Assert.False(await db.LifecycleEvents.AnyAsync(x => x.EventType == TempleNameChangeReviewEventTypes.SuppressedCard));
+            return;
+        }
+
+        var open = Assert.Single(requirements);
+        Assert.Equal("OPEN", open.Status);
+        Assert.Equal(aged ? 1 : 0, state.ModifyCalls);
+        Assert.Equal(aged ? 0 : 1, state.SendCalls);
+        var button = ReadMessageButtons(state.Message!).First().CustomId.Split(':');
+        Assert.Equal(4, button.Length);
+        Assert.Equal(open.Id.ToString(), button[2]);
+        var unchanged = open.MetadataJson;
+        await InvokePrivateAsync(worker, "PostTempleNameChangeNeededMessages", CancellationToken.None);
+        Assert.Equal(unchanged, open.MetadataJson);
+        await InvokeHandlerAsync(worker, "ProcessButtonActionAsync", CreateComponent(), button[..3]);
+        Assert.Equal(ReviewCases.Stale, Assert.Single(responses));
+        Assert.Equal("OPEN", wom.Status);
+        await InvokeHandlerAsync(worker, "ProcessButtonActionAsync", CreateComponent(), button);
+        Assert.Equal("DONE", wom.Status);
+        Assert.Equal("DONE", missing.Status);
+        Assert.Equal("OPEN", open.Status);
+        Assert.Contains("ConfirmedAt", open.MetadataJson);
+        Assert.Equal(PlayerStatus.ACTIVE, anchor.Status);
+
+        if (!aged) return;
+        // A normal self-heal and a routine sync may both run while a human
+        // changes Temple. Neither should manufacture a new missing episode.
+        await InvokePrivateAsync(worker, "PostTempleMissingActionMessages", CancellationToken.None);
+        await InvokePrivateAsync(worker, "PostWomMissingActionMessages", CancellationToken.None);
+        var roles = new FakeWiseOldManClient(new Dictionary<string, string?>
+        {
+            ["Anchor"] = "Brassican", ["New"] = "Lieutenant"
+        });
+        await new TrackerSyncService(db, new FakeTempleRoster(["Anchor"]), roles).SyncRosterAndQueueAsync(default);
+        Assert.False((await ReviewCases.ReadAsync(db, default)).Get(old.Id)!.HasMissingEvidence);
+        Assert.Equal("OPEN", open.Status);
+
+        var inPlace = scenario == "old-open-in-place";
+        if (!inPlace)
+            await new TrackerSyncService(db, new FakeTempleRoster(["Anchor", "New"]), roles).SyncRosterAndQueueAsync(default);
+        var verified = CreateWorker(provider, new RecordingHttpClientFactory(["Anchor", "New"]), new DiscordPromotionBotWorkerTestHooks());
+        await InvokePrivateAsync(verified, "ReconcileConfirmedTempleNameChangesAsync", db, CancellationToken.None);
+        Assert.Equal("DONE", open.Status);
+        Assert.Equal("DONE", missing.Status);
+        if (inPlace)
+        {
+            Assert.Equal("New", old.Username);
+            Assert.Equal(PlayerStatus.ACTIVE, old.Status);
+        }
+        else
+        {
+            var target = await db.Players.SingleAsync(x => x.Username == "New");
+            var review = (await ReviewCases.ReadAsync(db, default)).Get(target.Id)!;
+            Assert.Equal(old.Id, review.SuggestedPrevious?.Id);
+            Assert.NotNull(review.MergeRequiredId);
+        }
+    }
+
+    [Theory]
+    [InlineData("new")]
+    [InlineData("same-pair")]
+    [InlineData("other-pair")]
+    [InlineData("closed")]
+    [InlineData("replaced")]
+    [InlineData("new-episode")]
+    [InlineData("partial-merge")]
+    [InlineData("same-pair-plus-partial")]
+    [InlineData("unrelated-partial")]
+    public async Task Confirmed_handoff_rereads_the_case_after_roster_wait_and_never_overwrites_a_competing_pair(string scenario)
+    {
+        var options = new DbContextOptionsBuilder<TrackerDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new TrackerDbContext(options);
+        var old = new Player { Username = "Old", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        var other = new Player { Username = "Other", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        var current = new Player { Username = "Lindal", Status = PlayerStatus.NEW_PENDING_REVIEW };
+        db.AddRange(old, other, current);
+        await db.SaveChangesAsync();
+        var pending = new LifecycleEvent
+        {
+            PlayerId = old.Id, EventType = TempleNameChangeReviewEventTypes.Required, CreatedAt = DateTimeOffset.UtcNow.AddDays(-1),
+            MetadataJson = JsonUtil.Serialize(new
+            {
+                PreviousUsername = old.Username, PreviousPlayerId = old.Id, NewUsername = current.Username,
+                Rank = old.CurrentRank, ConfirmedAt = DateTimeOffset.UtcNow.AddMinutes(-10)
+            })
+        };
+        db.Add(pending);
+        await db.SaveChangesAsync();
+        var displayed = pending.MetadataJson;
+        var http = new RecordingHttpClientFactory([current.Username]);
+        string? pair = null;
+        LifecycleEvent? partial = null;
+        http.DuringRequest = async () =>
+        {
+            await using var otherDb = new TrackerDbContext(options);
+            var observed = await otherDb.LifecycleEvents.SingleAsync();
+            switch (scenario)
+            {
+                case "closed": observed.Status = "DONE"; break;
+                case "replaced":
+                    observed.Status = "DONE";
+                    otherDb.Add(new LifecycleEvent
+                    {
+                        PlayerId = old.Id, EventType = pending.EventType,
+                        MetadataJson = displayed, CreatedAt = DateTimeOffset.UtcNow
+                    });
+                    break;
+                case "new-episode":
+                    otherDb.Add(new LifecycleEvent
+                    {
+                        PlayerId = old.Id, EventType = "TEMPLE_MISSING_ACTION_REQUIRED",
+                        MetadataJson = JsonUtil.Serialize(new { old.Username })
+                    });
+                    break;
+                case "same-pair":
+                case "same-pair-plus-partial":
+                case "other-pair":
+                    var owner = scenario == "other-pair" ? other : old;
+                    (await otherDb.Players.SingleAsync(x => x.Id == current.Id)).Status = PlayerStatus.MERGE_SUGGESTED;
+                    var suggested = CreateMergeEvent(current.Id, "MERGE_SUGGESTED", owner.Username, owner.Id);
+                    pair = suggested.MetadataJson;
+                    otherDb.AddRange(suggested, CreateMergeEvent(current.Id, "MERGE_ACTION_REQUIRED", owner.Username, owner.Id));
+                    break;
+            }
+            if (scenario is "partial-merge" or "same-pair-plus-partial" or "unrelated-partial")
+            {
+                var competitor = new Player { Username = "Competitor", Status = PlayerStatus.MERGE_SUGGESTED };
+                otherDb.Add(competitor);
+                await otherDb.SaveChangesAsync();
+                partial = new LifecycleEvent
+                {
+                    PlayerId = competitor.Id, EventType = "MERGE_SUGGESTED",
+                    MetadataJson = JsonUtil.Serialize(new
+                    {
+                        NewPlayer = competitor.Username,
+                        SuggestedPrevious = scenario == "unrelated-partial" ? other.Username : old.Username
+                    })
+                };
+                otherDb.Add(partial);
+            }
+            await otherDb.SaveChangesAsync();
+        };
+        await using var provider = BuildProvider(db, new FakeWiseOldManClient());
+        var worker = CreateWorker(provider, http, new DiscordPromotionBotWorkerTestHooks());
+        await InvokePrivateAsync(worker, "ReconcileConfirmedTempleNameChangesAsync", db, CancellationToken.None);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        Assert.Equal(1, http.RequestCount);
+        var reviews = await db.LifecycleEvents.Where(x => x.EventType == pending.EventType).OrderBy(x => x.Id).ToListAsync();
+        Assert.Equal(scenario is "new" or "same-pair" or "closed" or "replaced" or "unrelated-partial" ? "DONE" : "OPEN", reviews[0].Status);
+        Assert.Equal(displayed, reviews[0].MetadataJson);
+        if (scenario == "replaced") Assert.Equal("OPEN", reviews[1].Status);
+        if (partial is not null)
+        {
+            var untouched = await db.LifecycleEvents.SingleAsync(x => x.Id == partial.Id);
+            Assert.Equal(partial.MetadataJson, untouched.MetadataJson);
+            Assert.Equal("OPEN", untouched.Status);
+        }
+        var merges = await db.LifecycleEvents.Where(x => x.PlayerId == current.Id && x.EventType.StartsWith("MERGE_")).ToListAsync();
+        if (pair is not null)
+        {
+            Assert.Equal(2, merges.Count);
+            Assert.All(merges, x => { Assert.Equal(pair, x.MetadataJson); Assert.Equal("OPEN", x.Status); });
+        }
+        else if (scenario is "new" or "unrelated-partial")
+        {
+            Assert.Equal(2, merges.Count);
+            Assert.All(merges, x => Assert.True(LifecycleMetadataMatcher.HasIntProperty(x.MetadataJson, "PreviousPlayerId", old.Id)));
+        }
+        else Assert.Empty(merges);
+        if (scenario == "new-episode")
+            Assert.True(await db.LifecycleEvents.AnyAsync(x => x.EventType == "TEMPLE_MISSING_ACTION_REQUIRED" && x.Status == "OPEN"));
+        Assert.Equal("Old", (await db.Players.SingleAsync(x => x.Id == old.Id)).Username);
+        if (scenario == "same-pair-plus-partial")
+        {
+            // Posting the pair's Discord controls must not bypass live reconciliation.
+            var channel = CreateFakeMessageChannel(new FakeMessageState(), 321UL, 900UL);
+            var poster = CreateWorker(provider, http, new DiscordPromotionBotWorkerTestHooks
+            {
+                ResolveMessageChannelAsync = _ => Task.FromResult<object?>(channel)
+            });
+            SetWorkerDiscordState(poster, 321UL);
+            await InvokePrivateAsync(poster, "PostMergeActionMessages", CancellationToken.None);
+            Assert.Equal("OPEN", (await db.LifecycleEvents.AsNoTracking().SingleAsync(x => x.Id == pending.Id)).Status);
+        }
+    }
+
+    [Fact]
+    public async Task Missing_removal_during_provider_call_cannot_consume_a_new_episode()
+    {
+        var options = new DbContextOptionsBuilder<TrackerDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new TrackerDbContext(options);
+        var player = new Player { Username = "Missing", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        db.Add(player);
+        await db.SaveChangesAsync();
+        var missing = new LifecycleEvent
+        {
+            PlayerId = player.Id, EventType = "TEMPLE_MISSING_ACTION_REQUIRED",
+            MetadataJson = JsonUtil.Serialize(new { player.Username })
+        };
+        db.Add(missing);
+        await db.SaveChangesAsync();
+        var http = new RecordingHttpClientFactory
+        {
+            DuringRequest = async () =>
+            {
+                await using var other = new TrackerDbContext(options);
+                other.Add(new LifecycleEvent
+                {
+                    PlayerId = player.Id, EventType = "WOM_MISSING_ACTION_REQUIRED", MetadataJson = missing.MetadataJson
+                });
+                await other.SaveChangesAsync();
+            }
+        };
+        var responses = new List<string>();
+        await using var provider = BuildProvider(db, new FakeWiseOldManClient());
+        var worker = CreateWorker(provider, http, new DiscordPromotionBotWorkerTestHooks
+        {
+            RespondToComponentAsync = (_, text, _) => { responses.Add(text); return Task.CompletedTask; }
+        });
+        await InvokeHandlerAsync(worker, "HandleMissingTempleButtonAsync", CreateComponent(),
+            ["missing", "remove", player.Id.ToString(), await VersionAsync(db, player.Id)]);
+        Assert.Equal(1, http.RequestCount);
+        Assert.Equal(ReviewCases.ChangedDuringRequest, Assert.Single(responses));
+        Assert.Equal(PlayerStatus.MISSING_PENDING_REVIEW, player.Status);
+        Assert.Equal(2, await db.LifecycleEvents.CountAsync(x => x.Status == "OPEN"));
+        Assert.False(db.ChangeTracker.HasChanges());
+    }
+
+    [Theory]
+    [InlineData("fresh")]
+    [InlineData("replaced")]
+    [InlineData("legacy")]
+    public async Task Requeue_deletes_only_the_displayed_card_and_allows_its_repost(string scenario)
+    {
+        await using var db = CreateDbContext();
+        var old = new Player { Username = "Old", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        var current = new Player { Username = "Lindal", Status = PlayerStatus.MERGE_SUGGESTED };
+        db.AddRange(old, current);
+        await db.SaveChangesAsync();
+        var required = CreateMergeEvent(current.Id, "MERGE_ACTION_REQUIRED", old.Username, old.Id);
+        db.AddRange(required, CreateMergeEvent(current.Id, "MERGE_SUGGESTED", old.Username, old.Id));
+        await db.SaveChangesAsync();
+        var review = (await ReviewCases.ReadAsync(db, default)).Get(current.Id)!;
+        string Metadata(ulong id) => JsonUtil.Serialize(new
+        {
+            RequiredEventId = required.Id, ReviewVersion = review.Version,
+            ChannelId = 321UL, DiscordMessageId = id
+        });
+        var posted = new LifecycleEvent
+        {
+            PlayerId = current.Id, EventType = "MERGE_DISCORD_POSTED", Status = "DONE", MetadataJson = Metadata(900)
+        };
+        db.Add(posted);
+        await db.SaveChangesAsync();
+        var request = new LifecycleEvent
+        {
+            PlayerId = current.Id, EventType = "DISCORD_REVIEW_REQUEUE_REQUESTED",
+            MetadataJson = scenario == "legacy" ? "{}" :
+                JsonUtil.Serialize(new { PostsVersion = (await review.CapturePostsAsync(db, default)).Version })
+        };
+        db.Add(request);
+        if (scenario == "replaced") posted.MetadataJson = Metadata(901);
+        await db.SaveChangesAsync();
+        var state = new FakeMessageState();
+        var channel = CreateFakeMessageChannel(state, 321UL, 900UL);
+        await using var provider = BuildProvider(db, new FakeWiseOldManClient());
+        var worker = CreateWorker(provider, new RecordingHttpClientFactory(), new DiscordPromotionBotWorkerTestHooks
+        {
+            ResolveMessageChannelAsync = _ => Task.FromResult<object?>(channel)
+        });
+        SetWorkerDiscordState(worker, 321UL);
+        await InvokePrivateAsync(worker, "ProcessReviewCardRequeueRequests", CancellationToken.None);
+        Assert.Equal("DONE", request.Status);
+        Assert.Equal(scenario == "fresh" ? 1 : 0, state.DeleteCalls);
+        await InvokePrivateAsync(worker, "PostMergeActionMessages", CancellationToken.None);
+        Assert.Equal(scenario == "fresh" ? 1 : 0, state.SendCalls);
+        Assert.Equal("OPEN", required.Status);
+    }
+
+    [Fact]
+    public async Task Inline_abort_restores_quoted_candidate_and_cancels_only_its_own_pending_deletion()
+    {
+        await using var db = CreateDbContext();
+        var owner = new Player { Username = "Current", Status = PlayerStatus.ACTIVE };
+        db.Add(owner);
+        await db.SaveChangesAsync();
+        var candidate = new PromotionCandidate
+        {
+            PlayerId = owner.Id, Status = PromotionStatus.PENDING, CreatedAt = DateTimeOffset.UtcNow.AddMinutes(-3)
+        };
+        db.Add(candidate);
+        await db.SaveChangesAsync();
+        var post = new LifecycleEvent
+        {
+            PlayerId = owner.Id, EventType = "PROMOTION_DISCORD_POSTED", CreatedAt = DateTimeOffset.UtcNow.AddMinutes(-2),
+            MetadataJson = JsonUtil.Serialize(new
+            {
+                CandidateId = candidate.Id.ToString(), ChannelId = "321", DiscordMessageId = "900", SupersededByMerge = "true"
+            })
+        };
+        var abort = new LifecycleEvent
+        {
+            PlayerId = owner.Id, EventType = "MERGE_ACTION_APPLIED", CreatedAt = DateTimeOffset.UtcNow
+        };
+        LifecycleEvent Schedule(ulong id) => new()
+        {
+            PlayerId = owner.Id, EventType = "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED",
+            MetadataJson = JsonUtil.Serialize(new { ChannelId = 321UL, DiscordMessageId = id, Extra = new { Reason = "merge-action-handled" } })
+        };
+        var own = Schedule(900);
+        var other = Schedule(901);
+        db.AddRange(post, abort, own, other);
+        await db.SaveChangesAsync();
+        var responses = new List<string>();
+        await using var provider = BuildProvider(db, new FakeWiseOldManClient());
+        var worker = CreateWorker(provider, new RecordingHttpClientFactory(), new DiscordPromotionBotWorkerTestHooks
+        {
+            RespondToComponentAsync = (_, text, _) => { responses.Add(text); return Task.CompletedTask; }
+        });
+        await InvokePrivateAsync(worker, "RestorePromotionCardsAfterMergeAbortAsync", db, abort, CancellationToken.None);
+        await db.SaveChangesAsync();
+        Assert.Equal("DONE", own.Status);
+        Assert.True(DiscordDeleteScheduleMatcher.IsCancelled(own));
+        Assert.Equal("OPEN", other.Status);
+        Assert.True(LifecycleMetadataMatcher.HasStringProperty(post.MetadataJson, "ReenableAfterMergeAbort", "true"));
+        await InvokeHandlerAsync(worker, "ProcessButtonActionAsync", CreateComponent(), ["promo", "rename", candidate.Id.ToString()]);
+        Assert.Equal(ReviewCases.Stale, Assert.Single(responses));
+        Assert.False(db.ChangeTracker.HasChanges());
     }
 
     private static DiscordPromotionBotWorker CreateWorker(
@@ -957,6 +1395,13 @@ public sealed class DiscordMissingActionBehaviorTests
         }
     }
 
+    private sealed class FakeTempleRoster(IReadOnlyList<string> names) : ITempleClient
+    {
+        public Task<IReadOnlyList<string>> GetRosterAsync(CancellationToken ct) => Task.FromResult(names);
+        public Task<PlayerStatsDto?> GetPlayerStatsAsync(string username, CancellationToken ct) => throw new NotSupportedException();
+        public Task<int?> GetPetsAsync(string username, CancellationToken ct) => throw new NotSupportedException();
+    }
+
     private sealed class RecordingHttpClientFactory : IHttpClientFactory
     {
         private readonly IReadOnlyCollection<string> templeRoster;
@@ -966,21 +1411,23 @@ public sealed class DiscordMissingActionBehaviorTests
             this.templeRoster = templeRoster?.ToArray() ?? [];
         }
 
+        public Func<Task>? DuringRequest { get; set; }
         public int RequestCount { get; private set; }
 
         public HttpClient CreateClient(string name) => new(new RecordingHandler(this));
 
         private sealed class RecordingHandler(RecordingHttpClientFactory owner) : HttpMessageHandler
         {
-            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
             {
                 owner.RequestCount++;
+                if (owner.DuringRequest is not null) await owner.DuringRequest();
                 var response = new HttpResponseMessage(HttpStatusCode.OK);
                 if (request.Method == HttpMethod.Get)
                 {
                     response.Content = new StringContent(JsonSerializer.Serialize(owner.templeRoster));
                 }
-                return Task.FromResult(response);
+                return response;
             }
         }
     }
