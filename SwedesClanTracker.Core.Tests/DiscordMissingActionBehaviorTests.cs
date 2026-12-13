@@ -625,6 +625,8 @@ public sealed class DiscordMissingActionBehaviorTests
     [InlineData("old-unreserved")]
     [InlineData("removed-recovery")]
     [InlineData("old-open-in-place")]
+    [InlineData("old-open-slash")]
+    [InlineData("old-open-priority")]
     public async Task Temple_poll_reserves_current_evidence_and_refreshes_valid_persisted_cases_only(string scenario)
     {
         await using var db = CreateDbContext();
@@ -661,7 +663,7 @@ public sealed class DiscordMissingActionBehaviorTests
         db.AddRange(missing, wom);
         await db.SaveChangesAsync();
 
-        if (scenario is "closed-reserved" or "old-open" or "old-open-in-place")
+        if (scenario == "closed-reserved" || scenario.StartsWith("old-open", StringComparison.Ordinal))
         {
             var required = new LifecycleEvent
             {
@@ -737,7 +739,15 @@ public sealed class DiscordMissingActionBehaviorTests
         {
             ["Anchor"] = "Brassican", ["New"] = "Lieutenant"
         });
-        await new TrackerSyncService(db, new FakeTempleRoster(["Anchor"]), roles).SyncRosterAndQueueAsync(default);
+        if (scenario == "old-open-slash")
+        {
+            await MissingReviewLifecycle.EnsureOpenPairAsync(db, old, "discord-slash-update", default);
+            await db.SaveChangesAsync();
+        }
+        if (scenario == "old-open-priority")
+            await ProcessQueuedPriorityRequestAsync(db, old, roles);
+        else
+            await new TrackerSyncService(db, new FakeTempleRoster(["Anchor"]), roles).SyncRosterAndQueueAsync(default);
         Assert.False((await ReviewCases.ReadAsync(db, default)).Get(old.Id)!.HasMissingEvidence);
         Assert.Equal("OPEN", open.Status);
 
@@ -1395,10 +1405,45 @@ public sealed class DiscordMissingActionBehaviorTests
         }
     }
 
+    private static async Task ProcessQueuedPriorityRequestAsync(TrackerDbContext db, Player old, IWiseOldManClient roles)
+    {
+        var request = new LifecycleEvent { PlayerId = old.Id, EventType = "PRIORITY_UPDATE_REQUEST" };
+        db.Add(request);
+        await db.SaveChangesAsync();
+        var roster = new FakeTempleRoster(["Anchor"]);
+        await using var services = new ServiceCollection()
+            .AddSingleton(db)
+            .AddSingleton(roles)
+            .AddSingleton<IConfiguration>(new ConfigurationBuilder().Build())
+            .AddSingleton<ITempleClient>(roster)
+            .AddScoped<ITrackerSyncService, TrackerSyncService>()
+            .BuildServiceProvider();
+        var factory = services.GetRequiredService<IServiceScopeFactory>();
+        var status = new AppStatusReporter(factory, NullLogger<AppStatusReporter>.Instance);
+        using var tracker = new TrackerWorker(factory, new PlayerUpdateQueue(), status, NullLogger<TrackerWorker>.Instance);
+        await tracker.StartAsync(default);
+        try
+        {
+            // The first player lookup occurs after processing the priority batch
+            // and the subsequent regular roster sync. Don't depend on a sleep.
+            Assert.Equal("Anchor", await roster.FirstLookup.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+        finally
+        {
+            await tracker.StopAsync(default);
+        }
+        Assert.Equal("DONE", request.Status);
+    }
+
     private sealed class FakeTempleRoster(IReadOnlyList<string> names) : ITempleClient
     {
+        public TaskCompletionSource<string> FirstLookup { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task<IReadOnlyList<string>> GetRosterAsync(CancellationToken ct) => Task.FromResult(names);
-        public Task<PlayerStatsDto?> GetPlayerStatsAsync(string username, CancellationToken ct) => throw new NotSupportedException();
+        public Task<PlayerStatsDto?> GetPlayerStatsAsync(string username, CancellationToken ct)
+        {
+            FirstLookup.TrySetResult(username);
+            return Task.FromResult<PlayerStatsDto?>(null);
+        }
         public Task<int?> GetPetsAsync(string username, CancellationToken ct) => throw new NotSupportedException();
     }
 

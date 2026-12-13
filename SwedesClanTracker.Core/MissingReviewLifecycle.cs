@@ -16,11 +16,16 @@ public static class MissingReviewLifecycle
         string source,
         CancellationToken ct)
     {
-        var existing = await db.LifecycleEvents
+        var existing = await db.LifecycleEvents.AsNoTracking()
             .Where(x => x.PlayerId == player.Id &&
                         x.Status == "OPEN" &&
-                        PairEventTypes.Contains(x.EventType))
+                        (PairEventTypes.Contains(x.EventType) || x.EventType == TempleNameChangeReviewEventTypes.Required))
             .ToListAsync(ct);
+
+        // Both /update and a queued priority request can observe the old
+        // name missing while Temple is changing it. Keep any genuine later
+        // evidence intact, but do not manufacture a fresh episode here.
+        if (ReviewCases.AwaitingTempleHandoff(existing, player.Id, player.Username)) return;
 
         var trackedOpenTypes = db.ChangeTracker
             .Entries<LifecycleEvent>()
