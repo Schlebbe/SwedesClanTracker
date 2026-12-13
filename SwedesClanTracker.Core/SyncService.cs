@@ -613,7 +613,8 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
         }
 
         var womRole = await wiseOldManClient.GetMemberRoleAsync(player.Username, ct);
-        var hasCurrentPromotion = await RefreshPendingPromotionCandidatesAsync(player, syncedAt, ct);
+        var hasCurrentPromotion = await PendingPromotionLifecycle.RefreshAsync(
+            db, player, syncedAt, "player-sync", dismissReached: true, ct);
         var isRankUpgradeExcludedRole = RankRules.IsSpecialWomRole(womRole ?? "");
         if (isRankUpgradeExcludedRole)
         {
@@ -664,48 +665,6 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
 
     private static string? NormalizeObservedWomRole(string? womRole) =>
         string.IsNullOrWhiteSpace(womRole) ? null : RankRules.NormalizeRankName(womRole);
-
-    private async Task<bool> RefreshPendingPromotionCandidatesAsync(Player player, DateTimeOffset now, CancellationToken ct)
-    {
-        var pending = await db.PromotionCandidates
-            .Where(x => x.PlayerId == player.Id && x.Status == PromotionStatus.PENDING)
-            .ToListAsync(ct);
-        var hasCurrentPromotion = false;
-        foreach (var candidate in pending)
-        {
-            var alreadyReached = RankRules.RankOrder(candidate.NewRank) <= RankRules.RankOrder(player.CurrentRank);
-            if (!alreadyReached)
-            {
-                if (!RankRules.IsExactKnownClanRankMatch(candidate.NewRank, player.EligibleRank)) continue;
-                if (RankRules.IsExactKnownClanRankMatch(candidate.OldRank, player.CurrentRank))
-                {
-                    hasCurrentPromotion = true;
-                    continue;
-                }
-                // A stale starting rank must not prevent a new proposal for the same target.
-            }
-
-            candidate.Status = PromotionStatus.DISMISSED;
-            db.LifecycleEvents.Add(new LifecycleEvent
-            {
-                PlayerId = player.Id,
-                EventType = alreadyReached
-                    ? "PROMOTION_CANDIDATE_ALREADY_CURRENT_RANK"
-                    : "PROMOTION_CANDIDATE_SUPERSEDED",
-                MetadataJson = JsonUtil.Serialize(new
-                {
-                    CandidateId = candidate.Id,
-                    player.Username,
-                    CurrentRank = player.CurrentRank,
-                    CandidateNewRank = candidate.NewRank,
-                    Source = "player-sync"
-                }),
-                Status = "DONE",
-                CreatedAt = now
-            });
-        }
-        return hasCurrentPromotion;
-    }
 
     private async Task CloseReviewLifecycleEventsResolvedByStatusAsync(Player player, CancellationToken ct)
     {

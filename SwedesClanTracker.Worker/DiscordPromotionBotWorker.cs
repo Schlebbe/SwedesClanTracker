@@ -12926,11 +12926,9 @@ Shows all currently ignored players in:
             return false;
         }
 
-        var exists = await db.PromotionCandidates.AnyAsync(x =>
-            x.PlayerId == player.Id &&
-            x.Status == PromotionStatus.PENDING &&
-            x.NewRank == player.EligibleRank);
-        if (exists) return false;
+        var hasCurrentPromotion = await PendingPromotionLifecycle.RefreshAsync(
+            db, player, snapshot.Timestamp, "manual-pets", dismissReached: false, CancellationToken.None);
+        if (hasCurrentPromotion) return false;
 
         db.PromotionCandidates.Add(new PromotionCandidate
         {

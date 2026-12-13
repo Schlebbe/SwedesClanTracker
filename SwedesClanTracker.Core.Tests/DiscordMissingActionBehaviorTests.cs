@@ -798,6 +798,54 @@ public sealed class DiscordMissingActionBehaviorTests
     }
 
     [Fact]
+    public async Task Manual_pets_reproposes_a_target_from_the_new_standing_without_waiting_for_sync()
+    {
+        await using var db = CreateDbContext();
+        var player = new Player { Username = "Synthetic", Status = PlayerStatus.ACTIVE };
+        player.Snapshots.Add(new PlayerSnapshot { TotalLevel = 2200, Timestamp = DateTimeOffset.UtcNow.AddMinutes(-1) });
+        db.Players.Add(player);
+        await db.SaveChangesAsync();
+
+        var wom = new FakeWiseOldManClient();
+        var approvals = new PromotionApprovalService(db, wom);
+        await using var provider = BuildProvider(db, wom);
+        var worker = CreateWorker(provider, new RecordingHttpClientFactory(), new DiscordPromotionBotWorkerTestHooks());
+        async Task SetPetsAsync(int count)
+        {
+            player.ManualPetOverride = count;
+            await InvokePrivateAsync(worker, "ReevaluatePlayerForManualPetsAsync", db, wom, player);
+            await db.SaveChangesAsync();
+        }
+
+        await SetPetsAsync(10);
+        var stale = await db.PromotionCandidates.SingleAsync();
+        Assert.Equal("Captain", stale.NewRank);
+        await SetPetsAsync(9);
+        var commander = await db.PromotionCandidates.SingleAsync(x => x.NewRank == "Commander");
+        Assert.True((await approvals.ApproveAsync(commander, player, "tester", "discord", CancellationToken.None)).Approved);
+        Assert.Equal(PromotionStatus.PENDING, stale.Status);
+
+        var unrelated = new PromotionCandidate { Player = player, OldRank = "Brassican", NewRank = "General" };
+        db.PromotionCandidates.Add(unrelated);
+        await db.SaveChangesAsync();
+        await SetPetsAsync(10);
+        await SetPetsAsync(10);
+
+        var current = await db.PromotionCandidates.SingleAsync(x => x.Status == PromotionStatus.PENDING && x.NewRank == "Captain");
+        Assert.NotEqual(stale.Id, current.Id);
+        Assert.Equal("Commander", current.OldRank);
+        Assert.Equal(PromotionStatus.DISMISSED, stale.Status);
+        Assert.Equal(PromotionStatus.PENDING, unrelated.Status);
+        Assert.Equal(PromotionStatus.APPROVED, commander.Status);
+        var superseded = await db.LifecycleEvents.SingleAsync(x => x.EventType == "PROMOTION_CANDIDATE_SUPERSEDED");
+        using var metadata = JsonDocument.Parse(superseded.MetadataJson);
+        Assert.Equal(stale.Id, metadata.RootElement.GetProperty("CandidateId").GetInt32());
+        Assert.Equal("manual-pets", metadata.RootElement.GetProperty("Source").GetString());
+        Assert.True((await approvals.ApproveAsync(current, player, "tester", "discord", CancellationToken.None)).Approved);
+        Assert.Equal("Captain", player.CurrentRank);
+    }
+
+    [Fact]
     public async Task Manual_pets_can_update_removed_history_but_cannot_propose_a_new_promotion()
     {
         await using var db = CreateDbContext();
