@@ -535,7 +535,6 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
         var rankResult = RankEvaluator.Evaluate(snapshot);
         player.EligibleRank = rankResult.Rank;
         player.LastSynced = syncedAt;
-        await DismissSatisfiedPendingPromotionCandidatesAsync(player, syncedAt, ct);
         var shouldEvaluateRename = player.Status == PlayerStatus.NEW_PENDING_REVIEW || renameRecheckRequested;
         if (shouldEvaluateRename)
         {
@@ -606,7 +605,16 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
             }
         }
 
+        // Removed identities can still supply recovery history, but not new promotions.
+        if (player.Status == PlayerStatus.REMOVED_CONFIRMED)
+        {
+            await db.SaveChangesAsync(ct);
+            return;
+        }
+
         var womRole = await wiseOldManClient.GetMemberRoleAsync(player.Username, ct);
+        var hasCurrentPromotion = await PendingPromotionLifecycle.RefreshAsync(
+            db, player, syncedAt, "player-sync", dismissReached: true, ct);
         var isRankUpgradeExcludedRole = RankRules.IsSpecialWomRole(womRole ?? "");
         if (isRankUpgradeExcludedRole)
         {
@@ -618,41 +626,38 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
                 db.PromotionCandidates.RemoveRange(pendingForExcludedRole);
             }
         }
-        else if (RankRules.RankOrder(player.EligibleRank) > RankRules.RankOrder(player.CurrentRank))
+        else if (!hasCurrentPromotion &&
+                 RankRules.IsKnownClanRank(player.CurrentRank) &&
+                 RankRules.RankOrder(player.EligibleRank) > RankRules.RankOrder(player.CurrentRank))
         {
-            var exists = await db.PromotionCandidates.AnyAsync(x =>
-                x.PlayerId == player.Id && x.Status == PromotionStatus.PENDING && x.NewRank == player.EligibleRank, ct);
-            if (!exists)
+            var candidateType = RankRules.ClassifyPromotionCandidate(player.EligibleRank, womRole);
+            db.PromotionCandidates.Add(new PromotionCandidate
             {
-                var candidateType = RankRules.ClassifyPromotionCandidate(player.EligibleRank, womRole);
-                db.PromotionCandidates.Add(new PromotionCandidate
+                PlayerId = player.Id,
+                OldRank = player.CurrentRank,
+                NewRank = player.EligibleRank,
+                Reason = rankResult.Explanation,
+                CandidateType = candidateType,
+                WomRoleAtEvaluation = NormalizeObservedWomRole(womRole),
+                Status = PromotionStatus.PENDING,
+                CreatedAt = DateTimeOffset.UtcNow
+            });
+            db.LifecycleEvents.Add(new LifecycleEvent
+            {
+                PlayerId = player.Id,
+                EventType = "PROMOTION_CANDIDATE_CREATED",
+                MetadataJson = JsonUtil.Serialize(new
                 {
-                    PlayerId = player.Id,
+                    player.Username,
                     OldRank = player.CurrentRank,
                     NewRank = player.EligibleRank,
                     Reason = rankResult.Explanation,
                     CandidateType = candidateType,
-                    WomRoleAtEvaluation = NormalizeObservedWomRole(womRole),
-                    Status = PromotionStatus.PENDING,
-                    CreatedAt = DateTimeOffset.UtcNow
-                });
-                db.LifecycleEvents.Add(new LifecycleEvent
-                {
-                    PlayerId = player.Id,
-                    EventType = "PROMOTION_CANDIDATE_CREATED",
-                    MetadataJson = JsonUtil.Serialize(new
-                    {
-                        player.Username,
-                        OldRank = player.CurrentRank,
-                        NewRank = player.EligibleRank,
-                        Reason = rankResult.Explanation,
-                        CandidateType = candidateType,
-                        WomRoleAtEvaluation = NormalizeObservedWomRole(womRole)
-                    }),
-                    Status = "DONE",
-                    CreatedAt = DateTimeOffset.UtcNow
-                });
-            }
+                    WomRoleAtEvaluation = NormalizeObservedWomRole(womRole)
+                }),
+                Status = "DONE",
+                CreatedAt = DateTimeOffset.UtcNow
+            });
         }
 
         await db.SaveChangesAsync(ct);
@@ -660,39 +665,6 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
 
     private static string? NormalizeObservedWomRole(string? womRole) =>
         string.IsNullOrWhiteSpace(womRole) ? null : RankRules.NormalizeRankName(womRole);
-
-    private async Task DismissSatisfiedPendingPromotionCandidatesAsync(Player player, DateTimeOffset now, CancellationToken ct)
-    {
-        var satisfiedCandidates = await db.PromotionCandidates
-            .Where(x =>
-                x.PlayerId == player.Id &&
-                x.Status == PromotionStatus.PENDING)
-            .ToListAsync(ct);
-        satisfiedCandidates = satisfiedCandidates
-            .Where(x => RankRules.RankOrder(x.NewRank) <= RankRules.RankOrder(player.CurrentRank))
-            .ToList();
-        if (satisfiedCandidates.Count == 0) return;
-
-        foreach (var candidate in satisfiedCandidates)
-        {
-            candidate.Status = PromotionStatus.DISMISSED;
-            db.LifecycleEvents.Add(new LifecycleEvent
-            {
-                PlayerId = player.Id,
-                EventType = "PROMOTION_CANDIDATE_ALREADY_CURRENT_RANK",
-                MetadataJson = JsonUtil.Serialize(new
-                {
-                    CandidateId = candidate.Id,
-                    player.Username,
-                    CurrentRank = player.CurrentRank,
-                    CandidateNewRank = candidate.NewRank,
-                    Source = "player-sync"
-                }),
-                Status = "DONE",
-                CreatedAt = now
-            });
-        }
-    }
 
     private async Task CloseReviewLifecycleEventsResolvedByStatusAsync(Player player, CancellationToken ct)
     {

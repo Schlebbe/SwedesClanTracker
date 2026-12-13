@@ -483,6 +483,46 @@ public class TrackerSyncServiceTests
     }
 
     [Fact]
+    public async Task ProcessPlayerAsync_keeps_removed_history_without_creating_a_promotion()
+    {
+        await using var db = CreateDbContext();
+        var player = new Player { Username = "Tombstone", Status = PlayerStatus.REMOVED_CONFIRMED };
+        db.Players.Add(player);
+        await db.SaveChangesAsync();
+        var service = new TrackerSyncService(
+            db, new FakeTempleClient([], new PlayerStatsDto(2200, 0, 0, 0)),
+            new FakeWiseOldManClient(new Dictionary<string, string> { [player.Username] = "Member" }));
+
+        await service.ProcessPlayerAsync(player.Id, CancellationToken.None);
+
+        Assert.Equal(PlayerStatus.REMOVED_CONFIRMED, player.Status);
+        Assert.Equal(2200, (await db.PlayerSnapshots.SingleAsync()).TotalLevel);
+        Assert.Empty(await db.PromotionCandidates.ToArrayAsync());
+        Assert.False(await db.LifecycleEvents.AnyAsync(x => x.EventType == "PROMOTION_CANDIDATE_CREATED"));
+    }
+
+    [Fact]
+    public async Task ProcessPlayerAsync_reproposes_a_target_after_the_recorded_starting_rank_changes()
+    {
+        await using var db = CreateDbContext();
+        var player = new Player { Username = "Promotable", CurrentRank = "Commander", Status = PlayerStatus.ACTIVE };
+        var prior = new PromotionCandidate { Player = player, OldRank = "Brassican", NewRank = "Captain" };
+        db.PromotionCandidates.Add(prior);
+        await db.SaveChangesAsync();
+        var service = new TrackerSyncService(
+            db, new FakeTempleClient([], new PlayerStatsDto(2200, 1000, 0, 0)),
+            new FakeWiseOldManClient(new Dictionary<string, string> { [player.Username] = "Member" }));
+
+        await service.ProcessPlayerAsync(player.Id, CancellationToken.None);
+        await service.ProcessPlayerAsync(player.Id, CancellationToken.None);
+
+        var current = await db.PromotionCandidates.SingleAsync(x => x.Status == PromotionStatus.PENDING);
+        Assert.Equal("Commander", current.OldRank);
+        Assert.Equal("Captain", current.NewRank);
+        Assert.Equal(PromotionStatus.DISMISSED, prior.Status);
+    }
+
+    [Fact]
     public async Task ProcessPlayerAsync_persists_database_only_promotion_classification()
     {
         await using var db = CreateDbContext();

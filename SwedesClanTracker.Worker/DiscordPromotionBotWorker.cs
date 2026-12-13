@@ -249,7 +249,7 @@ public class DiscordPromotionBotWorker(
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
 
         var pending = await db.PromotionCandidates
-            .Where(x => x.Status == PromotionStatus.PENDING)
+            .Where(x => x.Status == PromotionStatus.PENDING && x.Player.Status != PlayerStatus.REMOVED_CONFIRMED)
             .OrderBy(x => x.CreatedAt)
             .Select(x => new
             {
@@ -966,18 +966,58 @@ public class DiscordPromotionBotWorker(
         var promotionPostedEvent = action == "approve"
             ? await FindPromotionPostedEventAsync(db, candidate.PlayerId, candidate.Id, component.Message.Id)
             : null;
+        // Legacy cards may need a member lookup. Keep network reads outside the
+        // decision lock, but don't write match metadata on a rejected approval.
+        var legacyGuess = promotionPostedEvent is not null &&
+            !ReadLifecycleMetadata(promotionPostedEvent.MetadataJson).ContainsKey("DiscordMatchCandidates")
+            ? await GuessDiscordMemberForPlayerAsync(db, player.Id, player.Username, CancellationToken.None)
+            : null;
         IReadOnlyList<DiscordMemberGuessMatch> promotionDiscordMatchOptions = promotionPostedEvent is null
             ? Array.Empty<DiscordMemberGuessMatch>()
-            : await ResolvePromotionDiscordMatchOptionsAsync(
-                db,
-                promotionPostedEvent,
-                player.Username,
-                ct: CancellationToken.None);
+            : legacyGuess?.Matches ?? ReadPromotionDiscordMatchCandidates(promotionPostedEvent.MetadataJson);
         var promotionDiscordRankTargetUserId = PromotionDiscordActionRules
             .FindUniqueExactMatch(new DiscordMemberGuessResult(promotionDiscordMatchOptions))?
             .UserId;
 
-        SwedesClanTracker.Core.WomRoleUpdateResult? promotionWomUpdate = null;
+        void RecordAction(SwedesClanTracker.Core.WomRoleUpdateResult? promotionWomUpdate)
+        {
+            if (promotionPostedEvent is not null)
+            {
+                if (legacyGuess is not null) SetPromotionDiscordMatchMetadata(promotionPostedEvent, legacyGuess);
+                SetPromotionDiscordRankActionMetadata(
+                    promotionPostedEvent,
+                    available: action == "approve" && promotionDiscordMatchOptions.Count > 0,
+                    completed: false,
+                    success: null,
+                    details: null);
+            }
+
+            db.LifecycleEvents.Add(new LifecycleEvent
+            {
+                PlayerId = player.Id,
+                EventType = "PROMOTION_DISCORD_ACTION_APPLIED",
+                MetadataJson = JsonUtil.Serialize(new
+                {
+                    CandidateId = candidate.Id,
+                    Action = action,
+                    PreviousRank = candidate.OldRank,
+                    NewRank = candidate.NewRank,
+                    AcceptedRank = action == "approve" ? candidate.NewRank : null,
+                    HandledBy = component.User.Username,
+                    HandledByDiscordUserId = component.User.Id,
+                    WomUpdateSuccess = promotionWomUpdate?.Success,
+                    WomUpdateDetails = promotionWomUpdate?.Details,
+                    WomUpdatedRole = promotionWomUpdate?.UpdatedRole,
+                    DiscordRankActionTargetUserId = promotionDiscordRankTargetUserId,
+                    Source = "discord",
+                    ChannelId = component.Channel.Id,
+                    DiscordMessageId = component.Message.Id
+                }),
+                Status = "OPEN",
+                CreatedAt = DateTimeOffset.UtcNow
+            });
+        }
+
         if (action == "approve")
         {
             var approval = await promotionApprovalService.ApproveAsync(
@@ -985,21 +1025,21 @@ public class DiscordPromotionBotWorker(
                 player,
                 component.User.Username,
                 "discord",
-                CancellationToken.None);
+                CancellationToken.None,
+                result => RecordAction(result.WomUpdate));
             if (!approval.Approved)
             {
-                await RespondToComponentAsync(
-                    component,
-                    $"Promotion remains pending. {approval.Details}",
-                    ephemeral: true);
+                await RespondToComponentAsync(component, approval.Details, ephemeral: true);
                 return;
             }
-
-            promotionWomUpdate = approval.WomUpdate;
         }
         else if (action == "dismiss")
         {
-            candidate.Status = PromotionStatus.DISMISSED;
+            if (!await promotionApprovalService.DismissAsync(candidate, () => RecordAction(null), CancellationToken.None))
+            {
+                await RespondToComponentAsync(component, "This promotion changed or was already handled.", ephemeral: true);
+                return;
+            }
         }
         else
         {
@@ -1007,42 +1047,6 @@ public class DiscordPromotionBotWorker(
             return;
         }
 
-        if (promotionPostedEvent is not null)
-        {
-            SetPromotionDiscordRankActionMetadata(
-                promotionPostedEvent,
-                available: action == "approve" && promotionDiscordMatchOptions.Count > 0,
-                completed: false,
-                success: null,
-                details: null);
-        }
-
-        db.LifecycleEvents.Add(new LifecycleEvent
-        {
-            PlayerId = player.Id,
-            EventType = "PROMOTION_DISCORD_ACTION_APPLIED",
-            MetadataJson = JsonUtil.Serialize(new
-            {
-                CandidateId = candidate.Id,
-                Action = action,
-                PreviousRank = candidate.OldRank,
-                NewRank = candidate.NewRank,
-                AcceptedRank = action == "approve" ? candidate.NewRank : null,
-                HandledBy = component.User.Username,
-                HandledByDiscordUserId = component.User.Id,
-                WomUpdateSuccess = promotionWomUpdate?.Success,
-                WomUpdateDetails = promotionWomUpdate?.Details,
-                WomUpdatedRole = promotionWomUpdate?.UpdatedRole,
-                DiscordRankActionTargetUserId = promotionDiscordRankTargetUserId,
-                Source = "discord",
-                ChannelId = component.Channel.Id,
-                DiscordMessageId = component.Message.Id
-            }),
-            Status = "OPEN",
-            CreatedAt = DateTimeOffset.UtcNow
-        });
-
-        await db.SaveChangesAsync();
         ScheduleDelete(candidate.Id, player.Id);
         var handledText = $"Handled by {component.User.Username} ({action}) via discord";
         if (action == "approve" && promotionDiscordRankTargetUserId.HasValue)
@@ -12900,6 +12904,7 @@ Shows all currently ignored players in:
 
         var rankResult = RankEvaluator.Evaluate(snapshot);
         player.EligibleRank = rankResult.Rank;
+        if (player.Status == PlayerStatus.REMOVED_CONFIRMED) return false;
 
         var womRole = await wiseOldManClient.GetMemberRoleAsync(player.Username, CancellationToken.None);
         var isRankUpgradeExcludedRole = RankRules.IsSpecialWomRole(womRole ?? "");
@@ -12915,16 +12920,15 @@ Shows all currently ignored players in:
             return true;
         }
 
-        if (RankRules.RankOrder(player.EligibleRank) <= RankRules.RankOrder(player.CurrentRank))
+        if (!RankRules.IsKnownClanRank(player.CurrentRank) ||
+            RankRules.RankOrder(player.EligibleRank) <= RankRules.RankOrder(player.CurrentRank))
         {
             return false;
         }
 
-        var exists = await db.PromotionCandidates.AnyAsync(x =>
-            x.PlayerId == player.Id &&
-            x.Status == PromotionStatus.PENDING &&
-            x.NewRank == player.EligibleRank);
-        if (exists) return false;
+        var hasCurrentPromotion = await PendingPromotionLifecycle.RefreshAsync(
+            db, player, snapshot.Timestamp, "manual-pets", dismissReached: false, CancellationToken.None);
+        if (hasCurrentPromotion) return false;
 
         db.PromotionCandidates.Add(new PromotionCandidate
         {

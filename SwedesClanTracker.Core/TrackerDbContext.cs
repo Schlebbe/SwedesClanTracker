@@ -21,6 +21,9 @@ public class TrackerDbContext(DbContextOptions<TrackerDbContext> options) : DbCo
         modelBuilder.Entity<PromotionCandidate>(e =>
         {
             e.Property(x => x.Reason).HasMaxLength(2048).IsRequired();
+            // Sync can stage a dismissal/delete before a web or Discord approval commits.
+            // Include the original status in UPDATE/DELETE predicates without a new column.
+            e.Property(x => x.Status).IsConcurrencyToken();
             e.Property(x => x.CandidateType);
             e.Property(x => x.WomRoleAtEvaluation)
                 .HasMaxLength(64);
