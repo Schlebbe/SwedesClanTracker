@@ -193,6 +193,11 @@ public sealed class PromotionApprovalService(
             if (!check.CanWrite)
                 return new(false, false, candidate.CandidateType,
                     "The current Wise Old Man role is missing or protected. Check the roster before approving.");
+            // Only individual decisions may replace Member. Use the fresh
+            // observation, not the role stored when the proposal was created.
+            if (RankRules.IsWomMember(womRoleBefore) && source is not ("web" or "discord"))
+                return new(false, false, candidate.CandidateType,
+                    "Wise Old Man shows Member. Review this player and approve the promotion individually.");
             if (pending.ObservedFloor is int floor && RankRules.RankOrder(womRoleBefore!) < floor)
                 return new(false, false, candidate.CandidateType,
                     "Wise Old Man shows a lower role than the admin verified. Check the roster before using a separate role action.");

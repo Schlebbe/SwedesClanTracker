@@ -60,7 +60,12 @@ public sealed class WomRoleCheck
 {
     private Func<string, CancellationToken, Task<WomRoleUpdateResult>>? send;
     public string? Role { get; }
-    public bool CanWrite => RankRules.IsKnownClanRank(Role ?? "");
+    public bool CanWrite => RankRules.IsKnownClanRank(Role ?? "") || RankRules.IsWomMember(Role);
+
+    // Imp is an explicit command target only from an existing clan rank.
+    public bool CanWriteTo(string target) => CanWrite &&
+        (RankRules.IsKnownClanRank(target) ||
+         (!RankRules.IsWomMember(Role) && string.Equals(target, "imp", StringComparison.OrdinalIgnoreCase)));
 
     internal WomRoleCheck(string? role, Func<string, CancellationToken, Task<WomRoleUpdateResult>> send)
     {
@@ -73,7 +78,7 @@ public sealed class WomRoleCheck
         var dispatch = Interlocked.Exchange(ref send, null);
         if (!CanWrite)
             return WomRoleUpdateResult.Blocked("The current Wise Old Man role is missing or protected. No update was sent.");
-        if (!RankRules.IsKnownClanRank(target) && !string.Equals(target, "imp", StringComparison.OrdinalIgnoreCase))
+        if (!CanWriteTo(target))
             return WomRoleUpdateResult.Blocked("Invalid Wise Old Man rank.");
         if (dispatch is null || ct.IsCancellationRequested)
             return WomRoleUpdateResult.Blocked("The Wise Old Man role check expired.");

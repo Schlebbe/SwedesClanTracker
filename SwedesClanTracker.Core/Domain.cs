@@ -126,9 +126,6 @@ public static class RankRules
     private static readonly HashSet<string> NormalizedSpecialWomRoles =
         SpecialWomRoles.Select(NormalizeRankName).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-    private static readonly HashSet<string> NormalizedKnownNonClanWomRoles =
-        new(["member"], StringComparer.OrdinalIgnoreCase);
-
     public static IReadOnlyList<string> OrderedClanRanks => OrderedRankNames;
 
     public static IReadOnlyList<string> AssignableClanRanks => AssignableClanRankNames;
@@ -157,18 +154,21 @@ public static class RankRules
         return OrderedRankNames.Any(x => string.Equals(x, normalized, StringComparison.OrdinalIgnoreCase));
     }
 
+    public static bool IsWomMember(string? role) =>
+        string.Equals(NormalizeRankName(role ?? ""), "member", StringComparison.OrdinalIgnoreCase);
+
     public static bool IsSpecialWomRole(string role)
     {
         var normalized = NormalizeRankName(role);
-        if (string.IsNullOrWhiteSpace(normalized) || NormalizedKnownNonClanWomRoles.Contains(normalized)) return false;
+        if (string.IsNullOrWhiteSpace(normalized) || IsWomMember(normalized)) return false;
 
         return NormalizedSpecialWomRoles.Contains(normalized) || !IsKnownClanRank(normalized);
     }
 
-    // Member remains visible for roster/mismatch review. Like a fun role it
-    // must not generate a promotion. Missing roles can still be resolved later.
+    // Member is a promotable source, never a clan rank. Missing data can
+    // still generate an unknown-role proposal that requires a fresh check.
     public static bool IsExcludedFromWomPromotion(string? role) =>
-        !string.IsNullOrWhiteSpace(role) && !IsKnownClanRank(role);
+        !string.IsNullOrWhiteSpace(role) && !IsKnownClanRank(role) && !IsWomMember(role);
 
     public static bool IsExactKnownClanRankMatch(string left, string right)
     {
@@ -179,12 +179,7 @@ public static class RankRules
     public static PromotionCandidateType ClassifyPromotionCandidate(string newRank, string? womRole)
     {
         if (string.IsNullOrWhiteSpace(womRole)) return PromotionCandidateType.unknown_wom_role;
-        if (string.Equals(NormalizeRankName(womRole), "member", StringComparison.OrdinalIgnoreCase))
-        {
-            // Preserve the classification on historical proposals, not write
-            // permission. Only a fresh, known clan role permits a PUT.
-            return PromotionCandidateType.needs_wom_rank_update;
-        }
+        if (IsWomMember(womRole)) return PromotionCandidateType.needs_wom_rank_update;
         if (IsSpecialWomRole(womRole)) return PromotionCandidateType.unknown_wom_role;
         if (!IsKnownClanRank(womRole)) return PromotionCandidateType.unknown_wom_role;
 
