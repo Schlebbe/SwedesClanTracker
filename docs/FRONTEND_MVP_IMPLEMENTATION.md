@@ -12,14 +12,23 @@ The main app orchestrates authentication, navigation, loading, and API calls. It
 
 ## Current API-backed surfaces
 
-| Surface | Source | Purpose |
+[appDataApi.js](../swedesclantracker-frontend/src/data/appDataApi.js)
+uses [the console controller](../SwedesClanTracker.Api/Controllers/ReadOnlyConsoleController.cs)
+for authenticated, read-only data. Older dashboard and admin endpoints are
+not the browser's data source; other clients and operator scripts may still
+use them.
+
+| Surface | GET | Purpose |
 | --- | --- | --- |
-| Dashboard | `/api/app/home`, `/api/status` | health, roster summary, open work, meaningful changes |
-| Clan members | `/api/app/roster` | search, status, freshness, flags, profile entry |
-| Player profiles | `/api/app/players/{id}/profile` | persisted player state, cases, lifecycle events |
-| Review queues | `/api/app/admin-queue`, `/api/app/admin-queue/{id}` | inspect current administrative work |
-| Activity log | `/api/app/clan-log` | lifecycle and tracker activity |
-| Readiness | `/api/app/readiness` | runtime and configuration signals |
+| Overview | `/api/app/console/overview` | health, roster summary, open work, meaningful changes |
+| Clan members | `/api/app/console/roster` | search, status, freshness, flags, profile entry |
+| Player profiles | `/api/app/console/players/{playerId}/profile` | persisted player state, cases, lifecycle events |
+| Review queues | `/api/app/console/reviews`, `/api/app/console/reviews/{caseId}`, `/api/app/console/reviews/ignored-policies` | inspect current work and ignored policies |
+| Activity log | `/api/app/console/activity` | lifecycle and tracker activity |
+| System | `/api/app/console/system` | runtime and configuration signals |
+
+Authentication uses `GET /api/auth/session`, `POST /api/auth/login` and
+`POST /api/auth/logout`. Start with [the local setup](../README.md#run-locally-on-windows).
 
 ## Non-goals
 
@@ -30,8 +39,11 @@ Do not add mock statistics, fake charts, placeholder quick actions, visual-targe
 From `swedesclantracker-frontend` run:
 
 ```text
-npm run build
+npm ci
+npm test
 npm run lint
+npm run build
+npm run verify:bundle
 ```
 
 If API code changes later, also run the relevant .NET build from the repository root.

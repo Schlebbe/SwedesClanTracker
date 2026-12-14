@@ -8,6 +8,15 @@ Local full-stack OSRS clan rank tracker:
 
 Production is Raspberry Pi first: PostgreSQL, `systemd`, and `nginx`. Windows remains supported for local development and optional service hosting, but SQL Server is no longer used.
 
+## Starting from a clean clone
+
+Use [the frontend guide](docs/FRONTEND_MVP_IMPLEMENTATION.md) for the active
+console routes and [rank policy](docs/RANK_POLICY.md) for the live ladder.
+[AGENTS.md](AGENTS.md) also requires a private redesign brief,
+`docs/CODEX_TASKS.md`, for frontend implementation. It is intentionally
+ignored by Git. If it is missing, pause that work and obtain the local brief;
+do not commit it. The public guide is not a substitute for the brief.
+
 ## Defaults
 - Tracker defaults:
   - `Tracker:TempleApiCallsPerMinute = 5`
@@ -37,7 +46,9 @@ Create a local development database using pgAdmin or `psql`. Recommended dev dat
 swedesclantracker_dev
 ```
 
-Set user secrets for both backend projects.
+Run from the repository root. Store development credentials in user secrets,
+not in tracked configuration. The API migrates the configured database on
+startup, so verify that both hosts point to the development database.
 
 API:
 ```powershell
@@ -48,24 +59,34 @@ dotnet user-secrets set "Auth:Username" "YOUR_ADMIN_USER" --project SwedesClanTr
 dotnet user-secrets set "Auth:Password" "YOUR_ADMIN_PASS" --project SwedesClanTracker.Api
 ```
 
-Worker:
+Optional Worker (for a separate, authorized sync test only):
 ```powershell
 dotnet user-secrets set "ConnectionStrings:DefaultConnection" "Host=localhost;Port=5432;Database=swedesclantracker_dev;Username=swedes;Password=YOUR_PASSWORD" --project SwedesClanTracker.Worker
 dotnet user-secrets set "TempleOsrs:ApiKey" "YOUR_KEY" --project SwedesClanTracker.Worker
 dotnet user-secrets set "WiseOldMan:VerificationCode" "YOUR_WOM_VERIFICATION_CODE" --project SwedesClanTracker.Worker
-dotnet user-secrets set "DiscordBot:Token" "YOUR_DISCORD_BOT_TOKEN" --project SwedesClanTracker.Worker
-dotnet user-secrets set "DiscordBot:AdminRoleId" "YOUR_DISCORD_ADMIN_ROLE_ID" --project SwedesClanTracker.Worker
+dotnet user-secrets set "DiscordBot:Enabled" "false" --project SwedesClanTracker.Worker
 ```
 
-Run the stack:
+To view the console, use two terminals. Start the API first and wait for it
+to listen on port 5166:
 ```powershell
 dotnet run --project SwedesClanTracker.Api
-dotnet run --project SwedesClanTracker.Worker
+```
+
+Start the frontend from the second terminal:
+```powershell
 cd swedesclantracker-frontend
+npm ci
+$env:VITE_API_PROXY_TARGET = "http://127.0.0.1:5166"
 npm run dev
 ```
 
-The API applies EF Core migrations on startup.
+The Worker is not needed to view existing data. It contacts external providers
+even with Discord disabled. Confirm the roster sources, credentials and target
+groups (`TempleOsrs:GroupId` and `WiseOldMan:GroupId`) before starting it.
+A local database does not isolate those calls. For an authorized sync run,
+start `dotnet run --project SwedesClanTracker.Worker` in a third terminal
+after API startup.
 
 ### What a manual roster sync returns
 
@@ -101,8 +122,8 @@ The completed 2026-11-01 cutover is retained for audit and recovery in
 [`tools/migrations/2026-11-01-brassican`](tools/migrations/2026-11-01-brassican/README.md),
 outside the normal application solution.
 
-Normal Pi deployments still publish the full stack, restart the services, and
-run health verification. Optional `-BackendOnly` skips frontend work;
+The Windows Pi deployment script normally publishes the full stack,
+restarts the services and runs verification. Optional `-BackendOnly` skips frontend work;
 `-NoRestart` requires API and Worker to be stopped and leaves them stopped.
 Discord profile/configuration helpers still restart Worker by default;
 their optional `-NoRestart` stages configuration without changing its running
@@ -121,9 +142,11 @@ bash scripts/linux/tests/wrapper-regression.sh
 bash scripts/linux/tests/backup-regression.sh
 ```
 
-### Runbook By Intent (Windows-Only, No Linux Commands Needed)
-You can run these scripts directly by right-clicking the `.ps1` file and choosing **Run with PowerShell**.
-Approve UAC prompts for scripts that stop/start Windows services.
+### From a Windows workstation
+
+Run these scripts in PowerShell from the repository root. Check the target
+host, SSH key and known-hosts file before making changes. For example, preview
+a deployment with `pwsh -NoProfile -File scripts/windows/pi/deploy-pi-stack.ps1 -WhatIf`.
 
 - Deploy Pi stack:
   - `scripts/windows/pi/deploy-pi-stack.ps1`
@@ -133,7 +156,7 @@ Approve UAC prompts for scripts that stop/start Windows services.
 - Switch Pi worker to real Discord:
   - `scripts/windows/pi/discord/set-pi-discord-profile.ps1 -ProfileName real`
   - `scripts/windows/pi/discord/switch-pi-discord-real.ps1`
-- Show current Pi worker Discord profile:
+- Compare the IDs staged in the Pi Worker env file with local Discord profiles (not proof of the active process, bot status or rank map):
   - `scripts/windows/pi/discord/get-pi-discord-profile.ps1`
 - Verify Pi burn-in health:
   - `scripts/windows/pi/verify-pi-stack.ps1`
@@ -154,17 +177,12 @@ Approve UAC prompts for scripts that stop/start Windows services.
   - `scripts/windows/pi/control-pi-worker.ps1`
 - Control Pi API quickly:
   - `scripts/windows/pi/control-pi-api.ps1`
-- Cut over to Pi + real Discord:
-  - `scripts/windows/pi/cutover-to-pi-real-discord.ps1`
-- Roll back to Windows services:
-  - `scripts/windows/pi/rollback-to-windows.ps1`
 
-One-time Pi database setup:
-```bash
-SWEDES_DB_PASSWORD='use-a-long-random-password' sudo -E scripts/linux/create-pi-database.sh
-```
+The parallel Windows/SQL Server burn-in was a historical migration, not a
+current deployment option. There is no automated Windows rollback in this
+checkout. Do not start a second Worker against the live clan to validate it.
 
-Legacy Windows service maintenance scripts are also click-runnable via **Run with PowerShell**:
+Optional Windows service maintenance, separate from Pi deployment:
 - `scripts/windows/check-services.ps1`
 - `scripts/windows/publish-release.ps1`
 - `scripts/windows/install-services.ps1`
@@ -175,14 +193,36 @@ Discord profile switching setup (one-time on your workstation):
 ```powershell
 Copy-Item deploy\env\discord-profiles.example.json deploy\env\discord-profiles.json
 ```
-`deploy/env/discord-profiles.json` is git-ignored so local overrides stay out of source control. The bot token is reused from the Pi's existing `/etc/swedesclantracker/worker.env` unless you explicitly pass `-DiscordToken`.
+`deploy/env/discord-profiles.json` is git-ignored. Check the profile values
+and the workstation's `DISCORD_BOT_TOKEN` before switching. Without a token
+from `-DiscordToken` or that variable, the script reuses the token in
+`/etc/swedesclantracker/worker.env`.
 
-One-time Pi service/nginx setup, from a clone or copied repo on the Pi:
+### Initial setup on the Pi
+
+From the repository root on the Pi, use Bash explicitly. The scripts do not
+need the executable bit. Review the nginx site and set `LAN_CIDR` to your own
+network before installing services. The installer also enables the units and
+can add a firewall rule.
+
 ```bash
-sudo scripts/linux/install-pi-services.sh
+sudo env LAN_CIDR="${LAN_CIDR:?Set your trusted LAN range}" bash scripts/linux/install-pi-services.sh
 ```
 
-Create production env files from the examples:
+Create the database once. This can change the password of an existing role.
+Enter the password at the prompt rather than putting it in the command line:
+
+```bash
+(
+  read -r -s -p 'Database password: ' SWEDES_DB_PASSWORD || exit 1
+  echo
+  export SWEDES_DB_PASSWORD
+  sudo --preserve-env=SWEDES_DB_PASSWORD bash scripts/linux/create-pi-database.sh
+)
+```
+
+Create production env files from the examples **only on a fresh install**.
+These commands overwrite existing settings:
 ```bash
 sudo install -m 0600 deploy/env/api.env.example /etc/swedesclantracker/api.env
 sudo install -m 0600 deploy/env/worker.env.example /etc/swedesclantracker/worker.env
@@ -190,42 +230,40 @@ sudo nano /etc/swedesclantracker/api.env
 sudo nano /etc/swedesclantracker/worker.env
 ```
 
-Build release artifacts from a machine with .NET SDK, Node/npm, bash, and rsync:
+### From a Bash workstation
+
+Build release artifacts with the .NET 10 SDK and Node/npm:
+
 ```bash
-scripts/linux/publish-release.sh
+bash scripts/linux/publish-release.sh
 ```
 
-Deploy to the Pi:
+Deploy and then verify separately from the workstation (requires SSH and
+rsync). Replace both placeholders and verify the host first. Deployment
+replaces the published files and restarts the services.
+
 ```bash
-scripts/linux/deploy-to-pi.sh sebastian@192.168.10.106 /path/to/ssh/key
+PI_TARGET='user@host'
+PI_KEY='/path/to/ssh/key'
+bash scripts/linux/deploy-to-pi.sh "$PI_TARGET" "$PI_KEY"
+bash scripts/linux/verify-pi-stack.sh "$PI_TARGET" "$PI_KEY"
 ```
 
-Check services on the Pi:
+### On the Pi after deployment
+
+Check services and logs:
 ```bash
 systemctl status swedesclantracker-api swedesclantracker-worker nginx
 journalctl -u swedesclantracker-api -f
 journalctl -u swedesclantracker-worker -f
-scripts/linux/verify-pi-stack.sh sebastian@192.168.10.106 /path/to/ssh/key
 ```
 
 Allow LAN-only dashboard access if it is not already configured:
 ```bash
-sudo ufw allow from 192.168.10.0/24 to any port 80 proto tcp
+sudo ufw allow from "${LAN_CIDR:?Set your trusted LAN range}" to any port 80 proto tcp
 ```
 
 Do not port-forward the dashboard or API from the router.
-
-## Parallel Migration (Windows Live, Pi Burn-In)
-- Keep Windows services + SQL Server + real Swedes Discord live during validation.
-- Run Pi against PostgreSQL and temporary Discord while it builds real live state.
-- Pi burn-in can keep production Temple/WiseOldMan credentials and group IDs when that is an explicit operator choice.
-- Switch Pi Discord values using:
-  - `scripts/windows/pi/discord/set-pi-discord-profile.ps1 -ProfileName temporary`
-  - `scripts/windows/pi/discord/set-pi-discord-profile.ps1 -ProfileName real`
-  - `scripts/windows/pi/discord/get-pi-discord-profile.ps1`
-- Cut over or roll back using:
-  - `scripts/windows/pi/cutover-to-pi-real-discord.ps1`
-  - `scripts/windows/pi/rollback-to-windows.ps1`
 
 ## PostgreSQL Backup And Restore
 The runner and timer use `SWEDES_DB_NAME` (default: `swedesclantracker`). For a custom
