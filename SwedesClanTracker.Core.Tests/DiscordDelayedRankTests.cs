@@ -134,13 +134,9 @@ public sealed partial class DiscordMissingActionBehaviorTests
         {
             Assert.Empty(fixture.Writes);
             Assert.Single(fixture.Responses);
-            if (change == "higher-role")
-                Assert.True(LifecycleMetadataMatcher.HasStringProperty(Assert.Single(applied).MetadataJson, "Success", "false"));
-            else
-            {
-                Assert.Empty(applied);
-                Assert.Equal(before, savedPost.MetadataJson);
-            }
+            Assert.Empty(applied);
+            Assert.Equal(before, savedPost.MetadataJson);
+            if (change == "higher-role") Assert.Contains("Choose any Discord user", fixture.Responses.Single());
         }
         Assert.Equal(0, fixture.Http.RequestCount);
     }
@@ -223,23 +219,9 @@ public sealed partial class DiscordMissingActionBehaviorTests
         Assert.Equal(0, fixture.Http.RequestCount);
     }
 
-    [Theory]
-    [InlineData("automatic")]
-    [InlineData("duplicate-at-post")]
-    [InlineData("near-match")]
-    [InlineData("ambiguous")]
-    [InlineData("custom")]
-    [InlineData("custom-missing")]
-    [InlineData("custom-bot")]
-    [InlineData("missing-mapping")]
-    [InlineData("missing-role")]
-    [InlineData("missing-member")]
-    [InlineData("member-left")]
-    [InlineData("legacy-receipt")]
-    public async Task Delayed_promotion_rank_binds_the_public_confirmation_even_after_a_private_selection(string path)
+    private static async Task<LifecycleEvent> ApproveDiscordRankAsync(
+        TrackerDbContext db, RankFixture fixture, string path)
     {
-        await using var db = CreateDbContext();
-        await using var fixture = new RankFixture(db);
         var player = fixture.Player;
         player.CurrentRank = "Commander";
         player.EligibleRank = "Captain";
@@ -252,7 +234,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         db.Add(candidate);
         await db.SaveChangesAsync();
         if (path is "custom" or "near-match") fixture.Change("near-match");
-        if (path is "ambiguous" or "missing-mapping" or "missing-role" or "missing-member") fixture.Change(path);
+        if (path is "ambiguous" or "missing-mapping" or "missing-role" or "missing-member" or "duplicate-mapping") fixture.Change(path);
         var guess = DiscordMemberGuessing.Guess([player.Username], path == "duplicate-at-post"
             ? new[] { fixture.Match, fixture.Match with { UserId = 202 } } : [fixture.Match]);
         var post = new LifecycleEvent
@@ -269,13 +251,34 @@ public sealed partial class DiscordMissingActionBehaviorTests
         }
         db.Add(post);
         await db.SaveChangesAsync();
-        string Control(string name) => Assert.Single(fixture.Controls!.Components.SelectMany(FlattenComponentTree),
-            x => x.CustomId.StartsWith($"promo:{name}:")).CustomId;
-        Task Click(string id) => InvokeHandlerAsync(fixture.Worker, "ProcessButtonActionAsync", CreateComponent(), id.Split(':'));
-        await Click($"promo:approve:{candidate.Id}");
+        await fixture.ClickAsync($"promo:approve:{candidate.Id}");
         Assert.Equal(PromotionStatus.APPROVED, candidate.Status);
         Assert.Equal("Captain", player.CurrentRank);
-        if (path is "missing-mapping" or "missing-role" or "legacy-receipt")
+        return post;
+    }
+
+    [Theory]
+    [InlineData("automatic")]
+    [InlineData("duplicate-at-post")]
+    [InlineData("near-match")]
+    [InlineData("ambiguous")]
+    [InlineData("custom")]
+    [InlineData("custom-missing")]
+    [InlineData("custom-bot")]
+    [InlineData("duplicate-mapping")]
+    [InlineData("missing-mapping")]
+    [InlineData("missing-role")]
+    [InlineData("missing-member")]
+    [InlineData("member-left")]
+    [InlineData("legacy-receipt")]
+    public async Task Delayed_promotion_rank_binds_the_public_confirmation_even_after_a_private_selection(string path)
+    {
+        await using var db = CreateDbContext();
+        await using var fixture = new RankFixture(db);
+        var post = await ApproveDiscordRankAsync(db, fixture, path);
+        string Control(string name) => fixture.Control(name);
+        Task Click(string id) => fixture.ClickAsync(id);
+        if (path is "missing-mapping" or "missing-role" or "duplicate-mapping" or "legacy-receipt")
         {
             Assert.Null(fixture.Controls);
             await InvokePrivateAsync(fixture.Worker, "ProcessMessageActionUpdates", CancellationToken.None);
@@ -341,6 +344,169 @@ public sealed partial class DiscordMissingActionBehaviorTests
         var audit = await db.LifecycleEvents.AsNoTracking().SingleAsync(x => x.EventType == "PROMOTION_DISCORD_RANK_ACTION_APPLIED");
         Assert.True(LifecycleMetadataMatcher.HasUlongProperty(audit.MetadataJson, "DiscordUserId", target));
         Assert.Equal(0, fixture.Http.RequestCount);
+    }
+
+    [Theory]
+    [InlineData("higher-role", false)]
+    [InlineData("higher-role", true)]
+    [InlineData("missing-prerequisite", false)]
+    [InlineData("missing-prerequisite", true)]
+    public async Task Delayed_promotion_rank_does_not_offer_an_ineligible_member_and_keeps_a_working_picker(
+        string change, bool manual)
+    {
+        await using var db = CreateDbContext();
+        await using var fixture = new RankFixture(db);
+        if (!manual) fixture.Change(change);
+        var post = await ApproveDiscordRankAsync(db, fixture, "automatic");
+        var before = post.MetadataJson;
+        if (!manual)
+        {
+            var only = Assert.Single(fixture.Controls!.Components.SelectMany(FlattenComponentTree));
+            Assert.StartsWith("promo:discord-user-select:", only.CustomId);
+            await fixture.ProcessAsync();
+            Assert.Equal(only.CustomId, Assert.Single(ReadMessageButtons(fixture.State.Message!)).CustomId);
+            Assert.Contains("Expected the previous rank", fixture.State.ModifiedEmbed!.Footer!.Value.Text);
+        }
+
+        var menu = await fixture.OpenPickerAsync();
+        if (manual) fixture.Change(change);
+        await fixture.ChooseAsync(menu, 201);
+        Assert.Contains("Choose any Discord user", Assert.Single(fixture.Responses));
+        Assert.Equal(before, post.MetadataJson);
+        Assert.Empty(fixture.Writes);
+        Assert.False(await db.LifecycleEvents.AnyAsync(x => x.EventType == "PROMOTION_DISCORD_RANK_ACTION_APPLIED"));
+
+        // The rejected choice didn't invalidate the picker. Verify another account.
+        fixture.RoleIds = [102, 999];
+        await fixture.ChooseAsync(menu, 202);
+        await fixture.ClickAsync(fixture.Control("discord-rank"));
+        Assert.Equal(new[] { "+104", "-102" }, fixture.Writes);
+        var audit = await db.LifecycleEvents.SingleAsync(x => x.EventType == "PROMOTION_DISCORD_RANK_ACTION_APPLIED");
+        Assert.True(LifecycleMetadataMatcher.HasUlongProperty(audit.MetadataJson, "DiscordUserId", 202));
+    }
+
+    [Theory]
+    [InlineData("higher-role")]
+    [InlineData("missing-prerequisite")]
+    [InlineData("already-correct")]
+    public async Task Delayed_promotion_rank_rechecks_the_chosen_account_when_confirmed(string change)
+    {
+        await using var db = CreateDbContext();
+        await using var fixture = new RankFixture(db);
+        if (change == "already-correct") fixture.Change(change);
+        var post = await ApproveDiscordRankAsync(db, fixture, "automatic");
+        await fixture.ChooseAsync(await fixture.OpenPickerAsync(), 202);
+        var before = post.MetadataJson;
+        fixture.Change(change);
+        await fixture.ClickAsync(fixture.Control("discord-rank"));
+        Assert.Empty(fixture.Writes);
+        var audits = db.LifecycleEvents.AsNoTracking().Where(x => x.EventType == "PROMOTION_DISCORD_RANK_ACTION_APPLIED");
+        if (change == "already-correct")
+        {
+            Assert.True(LifecycleMetadataMatcher.HasStringProperty((await audits.SingleAsync()).MetadataJson, "AlreadyCorrect", "true"));
+            return;
+        }
+
+        Assert.False(await audits.AnyAsync());
+        Assert.Equal(before, post.MetadataJson);
+        Assert.Contains("Choose any Discord user", fixture.Responses.Last());
+        Assert.Single(fixture.Controls!.Components.SelectMany(FlattenComponentTree));
+        fixture.RoleIds = [102, 999];
+        await fixture.ChooseAsync(await fixture.OpenPickerAsync(), 201);
+        await fixture.ClickAsync(fixture.Control("discord-rank"));
+        Assert.Equal(new[] { "+104", "-102" }, fixture.Writes);
+        Assert.True(LifecycleMetadataMatcher.HasUlongProperty((await audits.SingleAsync()).MetadataJson, "DiscordUserId", 201));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Delayed_promotion_rank_reselecting_the_same_member_never_revives_old_controls(bool viaAnotherMember)
+    {
+        await using var db = CreateDbContext();
+        await using var fixture = new RankFixture(db);
+        var post = await ApproveDiscordRankAsync(db, fixture, "automatic");
+        await fixture.ChooseAsync(await fixture.OpenPickerAsync(), 201);
+        var firstConfirmation = fixture.Control("discord-rank");
+        var firstPicker = await fixture.OpenPickerAsync();
+        var menu = firstPicker;
+        if (viaAnotherMember)
+        {
+            await fixture.ChooseAsync(menu, 202);
+            menu = await fixture.OpenPickerAsync();
+        }
+        await fixture.ChooseAsync(menu, 201);
+        var latest = fixture.Control("discord-rank");
+        Assert.NotEqual(firstConfirmation, latest);
+        var revision = post.MetadataJson;
+        db.ChangeTracker.Clear();
+        await fixture.ChooseAsync(firstPicker, 202);
+        await fixture.ClickAsync(firstConfirmation);
+        Assert.All(fixture.Responses.TakeLast(2), text => Assert.Contains("/discord-rank-review-post", text));
+        Assert.Equal(latest, fixture.Control("discord-rank"));
+        Assert.Equal(revision, (await db.LifecycleEvents.AsNoTracking().SingleAsync(x => x.Id == post.Id)).MetadataJson);
+        Assert.Empty(fixture.Writes);
+
+        await fixture.ProcessAsync();
+        Assert.Contains(ReadMessageButtons(fixture.State.Message!), x => x.CustomId == latest);
+        await fixture.ClickAsync(latest);
+        Assert.Equal(new[] { "+104", "-102" }, fixture.Writes);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task Delayed_promotion_rank_background_patch_cannot_finish_over_a_newer_action(bool lookup, bool confirm)
+    {
+        await using var db = CreateDbContext();
+        await using var fixture = new RankFixture(db);
+        await ApproveDiscordRankAsync(db, fixture, "automatic");
+        var first = fixture.Control("discord-rank");
+        var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task Pause()
+        {
+            reached.SetResult();
+            await release.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        var state = fixture.State;
+        if (lookup) state.GatedLookup = async () => { await Pause(); return (IMessage)state.Message!; };
+        else state.GatedEdit = Pause;
+
+        var pending = fixture.ProcessAsync();
+        try
+        {
+            await reached.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            if (confirm) await fixture.ClickAsync(first);
+            else await fixture.ChooseAsync(await fixture.OpenPickerAsync(), 202);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await pending;
+            state.GatedLookup = null;
+            state.GatedEdit = null;
+        }
+        Assert.Equal(lookup ? 0 : 1, state.ModifyCalls);
+        var approvals = db.LifecycleEvents.AsNoTracking().Where(x => x.EventType == "PROMOTION_DISCORD_ACTION_APPLIED");
+        Assert.Equal("OPEN", (await approvals.SingleAsync()).Status);
+        db.ChangeTracker.Clear();
+        await fixture.ProcessAsync();
+        Assert.Equal("DONE", (await approvals.SingleAsync()).Status);
+        var latest = ReadMessageButtons(state.Message!);
+        if (confirm)
+        {
+            Assert.Empty(latest);
+            Assert.Equal(new[] { "+104", "-102" }, fixture.Writes);
+        }
+        else
+        {
+            Assert.NotEqual(first, fixture.Control("discord-rank"));
+            Assert.Contains(latest, x => x.CustomId == fixture.Control("discord-rank"));
+            Assert.Empty(fixture.Writes);
+        }
     }
 
     [Theory]
@@ -422,6 +588,22 @@ public sealed partial class DiscordMissingActionBehaviorTests
             });
         }
 
+        public string Control(string name) => Assert.Single(Controls!.Components.SelectMany(FlattenComponentTree),
+            x => x.CustomId.StartsWith($"promo:{name}:")).CustomId;
+
+        public Task ClickAsync(string id) => InvokeHandlerAsync(Worker, "ProcessButtonActionAsync", CreateComponent(), id.Split(':'));
+
+        public async Task<string> OpenPickerAsync()
+        {
+            await ClickAsync(Control("discord-user-select"));
+            return Control("discord-user");
+        }
+
+        public Task ChooseAsync(string menu, ulong id) => InvokePrivateAsync(Worker, "HandlePromotionDiscordSelectionAsync",
+            CreateSelectedRankComponent(id.ToString(), messageId: 950), menu);
+
+        public Task ProcessAsync() => InvokePrivateAsync(Worker, "ProcessMessageActionUpdates", CancellationToken.None);
+
         public async Task SeedRankIdentityAsync(string change)
         {
             if (change is "normalized" or "collapsed-space")
@@ -481,6 +663,10 @@ public sealed partial class DiscordMissingActionBehaviorTests
             scenario = change;
             if (change == "already-correct") RoleIds = [104, 999];
             if (change == "higher-role") RoleIds = [105, 999];
+            if (change == "missing-prerequisite") RoleIds = [999];
+            if (change == "duplicate-mapping")
+                ((DiscordBotOptions)typeof(DiscordPromotionBotWorker).GetField("_options", BindingFlags.NonPublic | BindingFlags.Instance)!
+                    .GetValue(Worker)!).RankRoleIds["Captain"] = "102";
             if (change == "newer-rank" || change == "manual-stale") Player.CurrentRank = "General";
             if (change == "renamed") Player.Username = "Other";
             if (change == "removed") Player.Status = PlayerStatus.REMOVED_CONFIRMED;

@@ -1727,6 +1727,8 @@ public sealed partial class DiscordMissingActionBehaviorTests
         public object? ComponentCollection { get; set; }
         public bool ComponentsWereSupplied { get; set; }
         public int GetCalls { get; set; }
+        public Func<Task<Discord.IMessage>>? GatedLookup { get; set; }
+        public Func<Task>? GatedEdit { get; set; }
         public Discord.Embed? SourceEmbed { get; init; }
         public Discord.Embed? SentEmbed { get; set; }
         public Discord.Embed? ModifiedEmbed { get; set; }
@@ -1748,6 +1750,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
             if (targetMethod.Name == "GetMessageAsync")
             {
                 State.GetCalls++;
+                if (State.GatedLookup is { } lookup) return lookup();
                 return CreateTaskResult(targetMethod.ReturnType, State.Message);
             }
             if (targetMethod.Name == "SendMessageAsync")
@@ -1813,7 +1816,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
                     var componentValue = ReadOptionalValue(optionalComponents);
                     CaptureComponentCollection(State, componentValue, componentValue is not null);
                 }
-                return Task.CompletedTask;
+                return State.GatedEdit?.Invoke() ?? Task.CompletedTask;
             }
             if (targetMethod.Name == "DeleteAsync")
             {
