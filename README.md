@@ -198,7 +198,11 @@ relaunch themselves. Use distinct literal service names. Install supplies missin
 environment defaults and replaces only nonempty options you pass. Omitted settings
 (including custom bindings) and existing logon accounts are preserved; specify
 `-UseLocalSystem` explicitly to reset an existing account. New services default
-to LocalSystem. A failed start now fails the operation. Check both services after
+to LocalSystem. For a custom account, use
+`-UseLocalSystem:$false -ServiceCredential (Get-Credential)` within the elevated
+session. Avoid secrets in shell history or process arguments. Changing an
+existing service to a custom account requires local CIM access.
+A failed start now fails the operation. Check both services after
 a failure: configuration changes are not transactional. The check script expects
 two running services and an HTTP 401 or 200 response (reachability, not an auth test).
 

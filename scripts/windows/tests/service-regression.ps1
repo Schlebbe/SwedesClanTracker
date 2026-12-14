@@ -24,7 +24,7 @@ function Get-Service {
     foreach ($n in $Name) {
         $mock.Calls.Add("query $n")
         if ($n -notin $names) { throw 'Unexpected service' }
-        if ($scenario -eq 'missing' -and $n -eq $names[1]) { continue }
+        if ($scenario -in 'missing','custom' -and $n -eq $names[1]) { continue }
         $status = if ($scenario -eq 'stopped' -and $n -eq $names[1]) { 'Stopped' } else { 'Running' }
         [pscustomobject]@{ Name = $n; Status = $status; StartType = 'Automatic' }
     }
@@ -33,7 +33,26 @@ function Start-Service { param([string[]]$Name) $mock.Calls.Add("start $Name") }
 function Stop-Service { param([string[]]$Name) $mock.Calls.Add("stop $Name") }
 function Restart-Service { param([string]$Name) $mock.Calls.Add("restart $Name"); if ($scenario -eq 'start-fail') { throw 'fixture-private' } }
 function Get-WinEvent { throw 'Unexpected event log read' }
-function Get-CimInstance { return [pscustomobject]@{ StartMode = 'Auto' } }
+function New-Service {
+    param($Name, $DisplayName, $BinaryPathName, $StartupType, $Credential)
+    $mock.Calls.Add("create-as $Name")
+    if ($Credential.UserName -ne '.\Fixture' -or $Credential.GetNetworkCredential().Password -ne 'fixture-private' -or
+        $BinaryPathName -notmatch '^".*fixture output.*\.exe"$' -or $StartupType -ne 'Automatic') { throw 'Wrong account or command' }
+}
+function Get-CimInstance {
+    param($ClassName, $Filter)
+    if ($ClassName -ne 'Win32_Service' -or $Filter -notmatch "^Name='(Fixture API|Fixture Worker)'$") { throw 'Unexpected CIM query' }
+    return [pscustomobject]@{ Name = $Matches[1] }
+}
+function Invoke-CimMethod {
+    param($InputObject, $MethodName, $Arguments)
+    $mock.Calls.Add("change-as $($InputObject.Name)")
+    if ($MethodName -ne 'Change' -or $Arguments.StartName -ne '.\Fixture' -or $Arguments.StartPassword -ne 'fixture-private' -or
+        $Arguments.PathName -notmatch '^".*fixture output.*\.exe"$' -or $Arguments.StartMode -ne 'Automatic') { throw 'Wrong account or command' }
+    if ($scenario -eq 'cim-error') { throw 'fixture-private' }
+    $code = if ($scenario -eq 'cim-fail') { 2 } else { 0 }
+    return @{ ReturnValue = $code }
+}
 function Invoke-WebRequest {
     $mock.Calls.Add('probe')
     if ($scenario -eq 'offline') { throw 'fixture-private' }
@@ -70,7 +89,7 @@ function New-ItemProperty {
     $mock.Environment[(Split-Path $LiteralPath -Leaf)] = $Value
 }
 foreach ($cmd in 'Start-Process','Get-Service','Start-Service','Stop-Service','Restart-Service','sc.exe','Get-Item',
-    'Get-ItemProperty','New-ItemProperty','Set-ItemProperty','Remove-ItemProperty','Invoke-WebRequest','dotnet') {
+    'Get-ItemProperty','New-ItemProperty','Set-ItemProperty','Remove-ItemProperty','Invoke-WebRequest','dotnet','New-Service','Get-CimInstance','Invoke-CimMethod') {
     if ((Get-Command $cmd).CommandType -ne 'Function') { throw "Missing double: $cmd" }
 }
 
@@ -100,6 +119,14 @@ function Test-Entry([string]$script, [string]$scenario, [int]$expected, [hashtab
         Assert-True ($code -eq $expected) "wrong exit code: $code"
         if ($expected) { Assert-True ($report -match 'FAIL:') 'missing failure report' }
         $calls = $mock.Calls -join ';'
+        Assert-True ($calls -notmatch 'fixture-private|password=') 'credential forwarded to a process'
+        if ($scenario -eq 'custom') {
+            Assert-True ($calls -match 'change-as Fixture API' -and $calls -match 'create-as Fixture Worker' -and
+                $calls -notmatch 'LocalSystem') 'incorrect custom credential handling'
+        }
+        if ($scenario -like 'cim-*') {
+            Assert-True ($calls -match 'change-as Fixture API' -and $calls -notmatch 'Fixture Worker|sc |restart|start |read HKLM') 'did not stop after CIM failure'
+        }
         if ($scenario -in 'preview','denied','wildcard') {
             Assert-True (-not $calls -and $mock.Environment.Count -eq 0) 'unexpected action'
             if ($scenario -eq 'denied') { Assert-True ($report -match 'Administrator') 'no elevation instructions' }
@@ -142,7 +169,13 @@ Test-Entry install preserve 0 @{ StartAfterInstall = $false; PublishFirst = $fal
 Test-Entry install missing 0 @{ StartAfterInstall = $false }
 Test-Entry install read-fail 1
 Test-Entry install start-fail 1
-Test-Entry install sc-fail 1 @{ UseLocalSystem = $false; ServiceAccount = 'Fixture'; ServicePassword = 'fixture-private' }
+$custom = @{ StartAfterInstall = $false; UseLocalSystem = $false; ServiceAccount = '.\Fixture'; ServicePassword = 'fixture-private' }
+Test-Entry install sc-fail 1 $custom
+Test-Entry install custom 0 $custom
+$credential = [PSCredential]::new('.\Fixture', (ConvertTo-SecureString 'fixture-private' -AsPlainText -Force))
+Test-Entry install custom 0 @{ StartAfterInstall = $false; UseLocalSystem = $false; ServiceCredential = $credential }
+Test-Entry install cim-fail 1 $custom
+Test-Entry install cim-error 1 $custom
 Test-Entry update ok 0 @{ Configuration = 'Debug' }
 Test-Entry update stopped 1
 Test-Entry uninstall ok 0

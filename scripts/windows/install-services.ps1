@@ -30,18 +30,6 @@ function Set-ServiceRecovery {
     Invoke-Sc -Arguments @("failureflag", $Name, "1")
 }
 
-function Convert-SecureStringToPlainText {
-    param([Parameter(Mandatory = $true)][Security.SecureString]$SecureString)
-
-    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($SecureString)
-    try {
-        return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
-    }
-    finally {
-        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
-    }
-}
-
 function Set-ServiceEnvironment {
     param([string]$Name, [hashtable]$Defaults, [hashtable]$Overrides)
 
@@ -81,29 +69,40 @@ function Install-Or-UpdateService {
         [hashtable]$EnvironmentVariables,
         [Parameter(Mandatory = $true)][bool]$UseLocalSystem,
         [bool]$SetAccount,
-        [string]$RunAsAccount,
-        [string]$RunAsPassword
+        [PSCredential]$RunAsCredential
     )
 
     $service = Get-Service -Name $Name -ErrorAction SilentlyContinue
     $binPath = "`"$ExecutablePath`""
 
-    $baseCreateOrConfigArgs = @("binPath=", $binPath, "start=", "auto", "displayname=", $DisplayName)
-    if ($UseLocalSystem -and ($SetAccount -or $null -eq $service)) {
-        $baseCreateOrConfigArgs += @("obj=", "LocalSystem")
-    }
-    elseif (-not [string]::IsNullOrWhiteSpace($RunAsAccount)) {
-        if ([string]::IsNullOrWhiteSpace($RunAsPassword)) {
-            throw "ServicePassword is required when ServiceAccount is provided."
-        }
-        $baseCreateOrConfigArgs += @("obj=", $RunAsAccount, "password=", $RunAsPassword)
-    }
-
-    if ($null -eq $service) {
-        Invoke-Sc -Arguments (@("create", $Name) + $baseCreateOrConfigArgs)
+    if ($UseLocalSystem) {
+        $serviceArgs = @("binPath=", $binPath, "start=", "auto", "displayname=", $DisplayName)
+        if ($SetAccount -or $null -eq $service) { $serviceArgs += @("obj=", "LocalSystem") }
+        $operation = if ($null -eq $service) { 'create' } else { 'config' }
+        Invoke-Sc -Arguments (@($operation, $Name) + $serviceArgs)
     }
     else {
-        Invoke-Sc -Arguments (@("config", $Name) + $baseCreateOrConfigArgs)
+        # Never pass a logon password to a child process. Set-Service in
+        # Windows PowerShell 5.1 lacks -Credential; use the local CIM method.
+        try {
+            if ($null -eq $service) {
+                New-Service -Name $Name -DisplayName $DisplayName -BinaryPathName $binPath -StartupType Automatic -Credential $RunAsCredential -ErrorAction Stop | Out-Null
+            }
+            else {
+                $escapedName = $Name.Replace("'", "\'")
+                $target = @(Get-CimInstance -ClassName Win32_Service -Filter "Name='$escapedName'" -ErrorAction Stop)
+                if ($target.Count -ne 1 -or $target[0].Name -ne $Name) { throw "Service lookup failed." }
+                $result = Invoke-CimMethod -InputObject $target[0] -MethodName Change -ErrorAction Stop -Arguments @{
+                    DisplayName = $DisplayName
+                    PathName = $binPath
+                    StartMode = 'Automatic'
+                    StartName = $RunAsCredential.UserName
+                    StartPassword = $RunAsCredential.GetNetworkCredential().Password
+                }
+                if ($result.ReturnValue -ne 0) { throw "Service change failed." }
+            }
+        }
+        catch { throw "Could not configure service '$Name' with the requested logon account." }
     }
 
     Invoke-Sc -Arguments @("config", $Name, "start=", "delayed-auto")
@@ -172,24 +171,21 @@ try {
         throw "When -UseLocalSystem is disabled, provide either -ServiceCredential or -ServiceAccount."
     }
 
-    $resolvedServiceAccount = $null
-    $resolvedServicePassword = $null
-    if (-not $UseLocalSystem -and $hasServiceCredential) {
-        $resolvedServiceAccount = $ServiceCredential.UserName
-        $resolvedServicePassword = Convert-SecureStringToPlainText -SecureString $ServiceCredential.Password
+    if ($hasServiceCredential -and ($hasServiceAccount -or $hasServicePassword)) {
+        throw "Provide either -ServiceCredential or -ServiceAccount, not both."
     }
-    elseif (-not $UseLocalSystem -and $hasServiceAccount) {
-        if ([string]::IsNullOrWhiteSpace($ServicePassword)) {
-            $prompt = Get-Credential -UserName $ServiceAccount -Message "Enter Windows account password for service logon (PIN does not work for services)."
-            if ($null -eq $prompt) {
-                throw "Service credential prompt was cancelled."
+    if (-not $UseLocalSystem) {
+        if (-not $hasServiceCredential) {
+            if ($hasServicePassword) {
+                $ServiceCredential = [PSCredential]::new($ServiceAccount, (ConvertTo-SecureString $ServicePassword -AsPlainText -Force))
             }
-            $resolvedServiceAccount = $prompt.UserName
-            $resolvedServicePassword = Convert-SecureStringToPlainText -SecureString $prompt.Password
+            else {
+                $ServiceCredential = Get-Credential -UserName $ServiceAccount -Message "Enter the Windows service logon password (not a PIN)."
+            }
         }
-        else {
-            $resolvedServiceAccount = $ServiceAccount
-            $resolvedServicePassword = $ServicePassword
+        if ($null -eq $ServiceCredential -or [string]::IsNullOrWhiteSpace($ServiceCredential.UserName) -or
+            $null -eq $ServiceCredential.Password -or $ServiceCredential.Password.Length -eq 0) {
+            throw "A Windows service logon account and password are required."
         }
     }
 
@@ -232,8 +228,7 @@ try {
         -Defaults $apiDefaults -SetAccount $setAccount `
         -EnvironmentVariables $apiEnv `
         -UseLocalSystem:$UseLocalSystem `
-        -RunAsAccount $resolvedServiceAccount `
-        -RunAsPassword $resolvedServicePassword
+        -RunAsCredential $ServiceCredential
 
     Install-Or-UpdateService `
         -Name $WorkerServiceName `
@@ -243,8 +238,7 @@ try {
         -Defaults $workerDefaults -SetAccount $setAccount `
         -EnvironmentVariables $workerEnv `
         -UseLocalSystem:$UseLocalSystem `
-        -RunAsAccount $resolvedServiceAccount `
-        -RunAsPassword $resolvedServicePassword
+        -RunAsCredential $ServiceCredential
 
     Write-Host ""
     Write-Host "Services installed/updated:"
