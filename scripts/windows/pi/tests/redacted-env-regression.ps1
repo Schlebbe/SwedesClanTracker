@@ -11,11 +11,20 @@ function ssh {
     switch ($scenario) {
         'transport' { throw 'CANARY_transport' }
         'failed'    { $global:LASTEXITCODE = 1; return 'CANARY_stderr' }
-        'nonzero'   { $global:LASTEXITCODE = 1; return $validResponse }
+        'nonzero'   { $global:LASTEXITCODE = 1; return $fixture.Response }
+        'stderr-api' {
+            Write-Error -Message $fixture.Response[0] -ErrorAction Continue
+            return $fixture.Response[1]
+        }
+        'stderr-worker' {
+            $fixture.Response[0]
+            Write-Error -Message $fixture.Response[1] -ErrorAction Continue
+            return
+        }
         'empty'     { return }
-        'truncated' { return $validResponse[0] }
-        'extra'     { return @($validResponse + 'CANARY_banner') }
-        'malformed' { return @($validResponse[0], 'CANARY_malformed') }
+        'truncated' { return $fixture.Response[0] }
+        'extra'     { return @($fixture.Response + 'CANARY_banner') }
+        'malformed' { return @($fixture.Response[0], 'CANARY_malformed') }
     }
 
     $command = $args[-1]
@@ -29,9 +38,9 @@ function ssh {
     $pattern = "^printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d \| sudo -n awk -v keys=([A-Za-z0-9_,]+) -f - /etc/swedesclantracker/api\.env /etc/swedesclantracker/worker\.env$"
     if ($command -cnotmatch $pattern) { throw 'Unexpected probe command.' }
     $probe = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Matches[1]))
-    $script:validResponse = @($probe | & awk.exe -v "keys=$($Matches[2])" -f - $api.FullName $worker.FullName)
+    $fixture.Response = @($probe | & awk.exe -v "keys=$($Matches[2])" -f - $api.FullName $worker.FullName)
     if ($LASTEXITCODE -ne 0) { throw 'Fixture probe failed.' }
-    return $script:validResponse
+    return $fixture.Response
 }
 
 $api = New-TemporaryFile
@@ -52,17 +61,17 @@ try {
         'TempleOsrs__ApiKey='
     )
 
-    $validResponse = @()
-    foreach ($scenario in 'success', 'transport', 'failed', 'nonzero', 'empty', 'truncated', 'extra', 'malformed') {
+    $fixture = @{ Response = @() }
+    foreach ($scenario in 'success', 'transport', 'failed', 'nonzero', 'empty', 'truncated', 'extra', 'malformed', 'stderr-api', 'stderr-worker') {
         $output = & $entryPoint -HostOrIp 'mock.invalid' -User 'fixture' -KeyPath $PSCommandPath -KnownHostsPath $PSCommandPath -NoPause *>&1
         $code = $LASTEXITCODE
         $text = $output -join "`n"
-        if ($text -match 'CANARY' -or ($validResponse -join '') -match 'CANARY') {
+        if ($text -match 'CANARY' -or ($fixture.Response -join '') -match 'CANARY') {
             throw "$scenario leaked fixture data."
         }
         if ($scenario -eq 'success') {
             $reports = $text -split '### (?:api|worker)\.env\n'
-            if ($code -ne 0 -or $text -notmatch 'OK:' -or $reports.Count -ne 3) {
+            if ($code -ne 0 -or $text -notmatch 'OK:' -or $reports.Count -ne 3 -or $fixture.Response.Count -ne 2) {
                 throw 'Expected separate API and Worker key-presence reports.'
             }
             $apiKeys = ($reports[1] -split "`n" -cmatch '=present$') -join ','

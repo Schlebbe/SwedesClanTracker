@@ -54,9 +54,10 @@ END {
     $remoteCommand = "printf '%s' '$payload' | base64 -d | sudo -n awk -v keys=$($keys -join ',') -f - /etc/swedesclantracker/api.env /etc/swedesclantracker/worker.env"
     $result = Invoke-Ssh -HostOrIp $HostOrIp -User $User -KeyPath $KeyPath -KnownHostsPath $KnownHostsPath -RemoteCommand $remoteCommand
 
-    # Reject partial responses or unexpected diagnostics before printing anything.
+    # Invoke-Ssh merges stderr into stdout. Reject ErrorRecords before regex coercion.
     $lines = @($result.Output)
     if ($result.ExitCode -ne 0 -or $lines.Count -ne 2 -or
+        $lines[0] -isnot [string] -or $lines[1] -isnot [string] -or
         $lines[0] -cnotmatch "^api:[01]{$($keys.Count)}$" -or
         $lines[1] -cnotmatch "^worker:[01]{$($keys.Count)}$") {
         throw 'Invalid presence response.'
