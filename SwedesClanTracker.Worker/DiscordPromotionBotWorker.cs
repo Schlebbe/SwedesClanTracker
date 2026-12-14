@@ -1095,11 +1095,12 @@ public class DiscordPromotionBotWorker(
 
         // A send may be in flight or awaiting cleanup after a transfer. Its
         // candidate ID alone must not approve or dismiss the replacement card.
+        var displayedName = player.Username;
         var decisionCard = await FindPromotionPostedEventAsync(
-            db.LifecycleEvents, player.Id, player.Username, candidate.Id, component.Message.Id, CancellationToken.None);
+            db.LifecycleEvents, player.Id, displayedName, candidate.Id, component.Message.Id, CancellationToken.None);
         if ((action is "approve" or "dismiss") &&
             (decisionCard is null || IsPromotionPostedSupersededByMerge(decisionCard) ||
-             !MatchesPromotionCard(decisionCard, component, player.Username, allowLegacyChannel: true)))
+             !MatchesPromotionCard(decisionCard, component, displayedName, allowLegacyChannel: true)))
         {
             await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
             return;
@@ -1109,8 +1110,12 @@ public class DiscordPromotionBotWorker(
         // receipt under the decision lock, not the pre-lock tracked instance.
         async Task<bool> IsCurrentDeliveryAsync(CancellationToken ct)
         {
+            // Temple can rename one player in place without a merge event.
+            var liveName = await db.Players.AsNoTracking().Where(x => x.Id == player.Id)
+                .Select(x => x.Username).SingleOrDefaultAsync(ct);
+            if (liveName is null || liveName != displayedName) return false;
             var current = await FindPromotionPostedEventAsync(
-                db.LifecycleEvents.AsNoTracking(), player.Id, player.Username, candidate.Id, component.Message.Id, ct);
+                db.LifecycleEvents.AsNoTracking(), player.Id, liveName, candidate.Id, component.Message.Id, ct);
             return current is not null && decisionCard is not null && current.Id == decisionCard.Id &&
                 current.MetadataJson == decisionCard.MetadataJson;
         }

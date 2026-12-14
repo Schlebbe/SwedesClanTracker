@@ -26,7 +26,14 @@ public sealed partial class DiscordMissingActionBehaviorTests
     }
 
     [PostgresFact]
-    public async Task Postgres_registered_promotion_dismissal_waiting_for_a_rename_rechecks_the_delivery()
+    public Task Postgres_registered_promotion_dismissal_waiting_for_a_rename_rechecks_the_delivery() =>
+        CheckDismissalWaitingForRenameAsync(singleRow: false);
+
+    [PostgresFact]
+    public Task Postgres_registered_promotion_dismissal_waiting_for_a_single_row_rename_rechecks_the_name() =>
+        CheckDismissalWaitingForRenameAsync(singleRow: true);
+
+    private static async Task CheckDismissalWaitingForRenameAsync(bool singleRow)
     {
         await using var cluster = new DisposablePostgres();
         await cluster.StartAsync();
@@ -37,7 +44,8 @@ public sealed partial class DiscordMissingActionBehaviorTests
         var next = new Player { Username = "Next", Status = PlayerStatus.ACTIVE };
         var current = new Player { Username = "Old", Status = PlayerStatus.ACTIVE, EligibleRank = "Commander" };
         var candidate = new PromotionCandidate { Player = current, OldRank = "Brassican", NewRank = "Commander" };
-        writer.AddRange(next, candidate);
+        if (!singleRow) writer.Add(next);
+        writer.Add(candidate);
         await writer.SaveChangesAsync();
         writer.Add(new LifecycleEvent
         {
@@ -69,8 +77,26 @@ public sealed partial class DiscordMissingActionBehaviorTests
         });
         var writerPid = ((Npgsql.NpgsqlConnection)writer.Database.GetDbConnection()).ProcessID;
         var workerPid = ((Npgsql.NpgsqlConnection)workerDb.Database.GetDbConnection()).ProcessID;
-        var merge = new MergeReviewService(writer, wom).ManualReassignAsync(
-            next.Id, current.Username, "tester", "web-manual", timeout.Token, await VersionAsync(writer, next.Id));
+        async Task RenameAsync()
+        {
+            if (!singleRow)
+            {
+                var merge = await new MergeReviewService(writer, wom).ManualReassignAsync(
+                    next.Id, current.Username, "tester", "web-manual", timeout.Token, await VersionAsync(writer, next.Id));
+                Assert.True(merge.Success, merge.Message);
+                return;
+            }
+
+            // The one-row Temple handoff changes the name in place. There is
+            // no MERGE_ACTION_APPLIED boundary to invalidate the old receipt.
+            await using var tx = await ReviewCases.LockAsync(writer, timeout.Token, current.Id);
+            current.Username = next.Username;
+            await writer.SaveChangesAsync(timeout.Token);
+            entered.TrySetResult();
+            await release.Task.WaitAsync(timeout.Token);
+            await tx!.CommitAsync(timeout.Token);
+        }
+        var rename = RenameAsync();
         Task? click = null;
         try
         {
@@ -80,18 +106,18 @@ public sealed partial class DiscordMissingActionBehaviorTests
             while (!await observer.Database.SqlQuery<bool>(
                        $"SELECT {writerPid} = ANY(pg_blocking_pids({workerPid})) AS \"Value\"").SingleAsync(timeout.Token))
             {
-                Assert.False(click.IsCompleted, "Discord did not wait for the merge lock.");
+                Assert.False(click.IsCompleted, "Discord did not wait for the rename lock.");
                 await Task.Delay(25, timeout.Token);
             }
         }
         finally
         {
             release.TrySetResult();
-            if (click is null) await merge;
-            else await Task.WhenAll(merge, click);
+            if (click is null) await rename;
+            else await Task.WhenAll(rename, click);
         }
 
-        Assert.True((await merge).Success);
+        Assert.Equal(!singleRow, await observer.LifecycleEvents.AnyAsync(x => x.EventType == "MERGE_ACTION_APPLIED"));
         Assert.Equal("Next", (await observer.Players.SingleAsync()).Username);
         var stillPending = await observer.PromotionCandidates.SingleAsync();
         Assert.Equal(current.Id, stillPending.PlayerId);
@@ -123,12 +149,16 @@ public sealed partial class DiscordMissingActionBehaviorTests
         var candidate = new PromotionCandidate
         {
             Player = owner, OldRank = "Brassican", NewRank = "Commander", CreatedAt = DateTimeOffset.UtcNow,
-            Reason = "2200 total", WomRoleAtEvaluation = "Member", CandidateType = PromotionCandidateType.needs_wom_rank_update
+            Reason = "2200 total", WomRoleAtEvaluation = "Brassican", CandidateType = PromotionCandidateType.needs_wom_rank_update
         };
         writer.AddRange(incoming, previous, candidate);
         await writer.SaveChangesAsync();
 
-        var wom = new FakeWiseOldManClient(new Dictionary<string, string?> { [previous.Username] = null });
+        var wom = new FakeWiseOldManClient(new Dictionary<string, string?>
+        {
+            [previous.Username] = null,
+            [incoming.Username] = "Brassican"
+        });
         var http = new RecordingHttpClientFactory();
         var responses = new List<string>();
         var deliveries = new List<FakeMessageState>();
