@@ -59,24 +59,48 @@ public static class MergeReviewPolicy
     }
 
     public static async Task<bool> BlocksPromotionAsync(
-        TrackerDbContext db, int playerId, string username, CancellationToken ct)
+        TrackerDbContext db, int playerId, string username, CancellationToken ct) =>
+        (await GetPromotionReservationsAsync(db, [(playerId, username)], ct)).ContainsKey(playerId);
+
+    // Reuse the decision guard for a whole read-only projection without querying
+    // per candidate. A null requirement ID means a suggestion has no card yet.
+    public static async Task<IReadOnlyDictionary<int, int?>> GetPromotionReservationsAsync(
+        TrackerDbContext db, IEnumerable<(int PlayerId, string Username)> players, CancellationToken ct)
     {
+        var reserved = new Dictionary<int, int?>();
+        var subjects = players.Distinct().ToArray();
+        if (subjects.Length == 0) return reserved;
+
         // A preflight or a prior bulk decision may have tracked a different pair.
         // Re-read under the decision lock, including the legacy posted fallback.
         var events = db.LifecycleEvents.AsNoTracking();
         var openMerges = await events.Where(x => x.Status == "OPEN" &&
-            (x.EventType == "MERGE_ACTION_REQUIRED" || x.EventType == "MERGE_SUGGESTED")).ToListAsync(ct);
-        if (openMerges.Count == 0) return false;
+            (x.EventType == "MERGE_ACTION_REQUIRED" || x.EventType == "MERGE_SUGGESTED"))
+            .OrderBy(x => x.EventType == "MERGE_ACTION_REQUIRED" ? 0 : 1)
+            .ThenByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id).ToListAsync(ct);
+        if (openMerges.Count == 0) return reserved;
         // A suggestion still reserves its owner and named previous identity
         // while sync repairs the missing requirement. It has no card of its own.
-        if (openMerges.Any(x => x.PlayerId == playerId ||
-            (x.EventType == "MERGE_ACTION_REQUIRED" && RelatesToPromotion(x, playerId, username)))) return true;
+        foreach (var (playerId, username) in subjects)
+        {
+            var direct = openMerges.FirstOrDefault(x => x.PlayerId == playerId ||
+                (x.EventType == "MERGE_ACTION_REQUIRED" && RelatesToPromotion(x, playerId, username)));
+            if (direct != null) reserved[playerId] = direct.EventType == "MERGE_ACTION_REQUIRED" ? direct.Id : null;
+        }
+        if (reserved.Count == subjects.Length) return reserved;
+
         var owners = openMerges.Where(x => x.EventType == "MERGE_ACTION_REQUIRED").Select(x => x.PlayerId).ToArray();
         var posts = owners.Length == 0 ? [] : await events
             .Where(x => x.EventType == "MERGE_DISCORD_POSTED" && owners.Contains(x.PlayerId))
             .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id).ToListAsync(ct);
-        var references = ResolvePrevious(openMerges, merge => FindPromotionPost(merge, posts));
-        return ControlsPreviousIdentity(references, playerId, username);
+        foreach (var merge in openMerges)
+        {
+            var references = ResolvePrevious([merge], row => FindPromotionPost(row, posts));
+            foreach (var (playerId, username) in subjects)
+                if (!reserved.ContainsKey(playerId) && ControlsPreviousIdentity(references, playerId, username))
+                    reserved[playerId] = merge.EventType == "MERGE_ACTION_REQUIRED" ? merge.Id : null;
+        }
+        return reserved;
     }
 
     private static LifecycleEvent? FindPromotionPost(LifecycleEvent merge, IEnumerable<LifecycleEvent> posts)

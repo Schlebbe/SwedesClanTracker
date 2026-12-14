@@ -101,6 +101,77 @@ public sealed class ReadOnlyConsoleQueryServiceTests
         Assert.Contains(detail.Case.Evidence, evidence => evidence.Label == "Temple membership" && evidence.Value == "False");
     }
 
+    [Theory]
+    [InlineData("MERGE_ACTION_REQUIRED", """{"SuggestedPrevious":"old_name","CandidatePreviousPlayers":["Other"]}""")]
+    [InlineData("MERGE_ACTION_REQUIRED", """{"SuggestedPreviousPlayerId":1}""")]
+    [InlineData("MERGE_ACTION_REQUIRED", "{}")]
+    [InlineData("MERGE_SUGGESTED", """{"PreviousPlayer":"Old Name"}""")]
+    public async Task Rename_reservations_pause_both_promotions_but_not_an_unrelated_candidate(string eventType, string metadata)
+    {
+        await using var db = CreateDatabase();
+        var now = DateTimeOffset.UtcNow;
+        foreach (var (id, name) in new[] { (1, "Old Name"), (2, "New Name"), (3, "Other") })
+            db.PromotionCandidates.Add(new PromotionCandidate
+            {
+                Id = id, Player = new Player { Id = id, Username = name, LastSeen = now, Status = PlayerStatus.ACTIVE },
+                OldRank = "Brassican", NewRank = "Commander", CreatedAt = now, Status = PromotionStatus.PENDING
+            });
+        var merge = new LifecycleEvent
+        {
+            Id = 20, PlayerId = 2, EventType = eventType, Status = "OPEN", CreatedAt = now, MetadataJson = metadata
+        };
+        db.LifecycleEvents.Add(merge);
+        if (metadata == "{}")
+        {
+            // Only the card for this requirement reserves a previous identity.
+            db.LifecycleEvents.AddRange(
+                new LifecycleEvent { Id = 21, PlayerId = 2, EventType = "MERGE_DISCORD_POSTED", CreatedAt = now,
+                    MetadataJson = """{"RequiredEventId":20,"PreviousPlayer":"Old Name"}""" },
+                new LifecycleEvent { Id = 22, PlayerId = 2, EventType = "MERGE_DISCORD_POSTED", CreatedAt = now.AddSeconds(1),
+                    MetadataJson = """{"RequiredEventId":19,"PreviousPlayer":"Other"}""" });
+        }
+        await db.SaveChangesAsync();
+
+        var console = new ReadOnlyConsoleController(CreateService(db));
+        var queue = await console.GetReviews("promotion", null, null);
+        Assert.Equal(3, queue.TotalCount);
+        Assert.Equal(1, Assert.Single(queue.Lanes).Count);
+        Assert.Equal("Other", Assert.Single(queue.Items, x => x.State == "open").Subject);
+        var overview = await console.GetOverview(default);
+        Assert.Equal(1, overview.RosterAttention.Single(x => x.Kind == "promotion").Count);
+        Assert.Equal(1, overview.OpenWork.Single(x => x.Lane == "promotion").Count);
+        var roster = await console.GetRoster(null, null, null, "promotion", null);
+        Assert.Equal("Other", Assert.Single(roster.Items).Username);
+
+        var app = new AppController(db, new ConfigurationBuilder().Build());
+        var legacy = Assert.IsAssignableFrom<IEnumerable<AdminQueueCaseListItemDto>>(
+            Assert.IsType<OkObjectResult>(await app.GetAdminQueue(default)).Value);
+        Assert.Equal("Other", Assert.Single(legacy, x => x.RecommendedAction == "Approve promotion").Player);
+        foreach (var id in new[] { 1, 2 })
+        {
+            var item = Assert.Single(queue.Items, x => x.PlayerId == id);
+            Assert.Equal("superseded", item.State);
+            Assert.Contains("paused", item.Summary, StringComparison.OrdinalIgnoreCase);
+            Assert.Empty(item.Actions);
+            if (eventType == "MERGE_ACTION_REQUIRED")
+                Assert.Equal("rename-merge:20", Assert.Single(item.RelatedCases).CaseId);
+            else
+                Assert.Empty(item.RelatedCases);
+            var profile = await CreateService(db).GetProfileAsync(id, null, default);
+            Assert.DoesNotContain(profile!.OpenCases, x => x.Family == "promotion");
+            var detail = Assert.IsType<AdminQueueCaseDetailDto>(
+                Assert.IsType<OkObjectResult>(await app.GetAdminQueueCase(item.CaseId, default)).Value);
+            Assert.Contains("rename", detail.RecommendedAction, StringComparison.OrdinalIgnoreCase);
+            Assert.Empty(detail.Alternatives);
+        }
+        Assert.False(db.ChangeTracker.HasChanges());
+
+        merge.Status = "DONE";
+        await db.SaveChangesAsync();
+        Assert.Equal(3, (await console.GetReviews("promotion", "open", null)).TotalCount);
+        Assert.All(await db.PromotionCandidates.AsNoTracking().ToListAsync(), x => Assert.Equal(PromotionStatus.PENDING, x.Status));
+    }
+
     [Fact]
     public async Task Review_projection_derives_merge_precedence_and_suppression()
     {

@@ -122,6 +122,7 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
                 .Select(x => new
                 {
                     x.Id,
+                    x.PlayerId,
                     Player = x.Player.Username,
                     x.OldRank,
                     x.NewRank,
@@ -132,7 +133,8 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
 
             if (candidate is null) return NotFound();
 
-            var risk = ClassifyPromotionRisk(candidate.Reason);
+            var paused = await MergeReviewPolicy.BlocksPromotionAsync(db, candidate.PlayerId, candidate.Player, ct);
+            var risk = paused ? "medium" : ClassifyPromotionRisk(candidate.Reason);
             var detail = new AdminQueueCaseDetailDto(
                 $"promotion:{candidate.Id}",
                 "promotion",
@@ -141,13 +143,13 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
                 risk,
                 risk == "low" ? "high" : "medium",
                 HumanizeAge(now - candidate.CreatedAt),
-                "Approve promotion",
+                paused ? "Resolve the rename review first" : "Approve promotion",
                 [
-                    "Promotion candidate is still pending approval.",
+                    paused ? "Promotion paused while the rename review is open." : "Promotion candidate is still pending approval.",
                     $"Candidate reason: {candidate.Reason}",
                     $"Rank transition: {candidate.OldRank} -> {candidate.NewRank}"
                 ],
-                ["Dismiss candidate", "Mark rename suspect"],
+                paused ? [] : ["Dismiss candidate", "Mark rename suspect"],
                 "Dismiss without review can hide legitimate promotion opportunities.");
 
             return Ok(detail);
@@ -456,20 +458,28 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
 
     private async Task<IReadOnlyList<AdminQueueCaseListItemDto>> BuildAdminQueueCases(CancellationToken ct, DateTimeOffset now)
     {
-        var promotionCases = await db.PromotionCandidates
+        var pending = await db.PromotionCandidates
             .Where(x => x.Status == PromotionStatus.PENDING)
             .OrderByDescending(x => x.CreatedAt)
-            .Select(x => new AdminQueueCaseListItemDto(
+            .Select(x => new { x.Id, x.PlayerId, x.Player.Username, x.OldRank, x.NewRank, x.Reason, x.CreatedAt })
+            .ToListAsync(ct);
+        var reserved = await MergeReviewPolicy.GetPromotionReservationsAsync(
+            db, pending.Select(x => (x.PlayerId, x.Username)), ct);
+        var promotionCases = pending.Select(x =>
+        {
+            var paused = reserved.ContainsKey(x.PlayerId);
+            var risk = paused ? "medium" : ClassifyPromotionRisk(x.Reason);
+            return new AdminQueueCaseListItemDto(
                 $"promotion:{x.Id}",
                 "promotion",
-                ClassifyPromotionLane(x.Reason),
-                x.Player.Username,
-                $"{x.OldRank} -> {x.NewRank}",
-                ClassifyPromotionRisk(x.Reason),
-                ClassifyPromotionRisk(x.Reason) == "low" ? "high" : "medium",
+                risk == "low" ? "safe" : "inspect",
+                x.Username,
+                paused ? "Promotion paused for rename review" : $"{x.OldRank} -> {x.NewRank}",
+                risk,
+                risk == "low" ? "high" : "medium",
                 HumanizeAge(now - x.CreatedAt),
-                "Approve promotion"))
-            .ToListAsync(ct);
+                paused ? "Resolve the rename review first" : "Approve promotion");
+        });
 
         var reviewPlayers = await db.Players
             .Where(x => x.Status == PlayerStatus.NEW_PENDING_REVIEW || x.Status == PlayerStatus.MISSING_PENDING_REVIEW || x.Status == PlayerStatus.MERGE_SUGGESTED)
@@ -567,11 +577,6 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
         }
 
         return "low";
-    }
-
-    private static string ClassifyPromotionLane(string? reason)
-    {
-        return ClassifyPromotionRisk(reason) == "low" ? "safe" : "inspect";
     }
 
     private static string HumanizeEventType(string eventType)

@@ -82,12 +82,15 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             query = query.Where(x => x.CurrentRank == rankValue || x.EligibleRank == rankValue);
         }
 
-        var pendingPromotionIds = await db.PromotionCandidates
+        var pending = await db.PromotionCandidates
             .AsNoTracking()
             .Where(x => x.Status == PromotionStatus.PENDING)
-            .Select(x => x.PlayerId)
+            .Select(x => new { x.PlayerId, x.Player.Username })
             .Distinct()
             .ToListAsync(ct);
+        var reserved = await MergeReviewPolicy.GetPromotionReservationsAsync(
+            db, pending.Select(x => (x.PlayerId, x.Username)), ct);
+        var pendingPromotionIds = pending.Where(x => !reserved.ContainsKey(x.PlayerId)).Select(x => x.PlayerId).ToArray();
 
         var mismatchIds = await db.LifecycleEvents
             .AsNoTracking()
@@ -479,10 +482,13 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             .OrderByDescending(x => x.CreatedAt)
             .ToListAsync(ct);
 
+        var reservations = await MergeReviewPolicy.GetPromotionReservationsAsync(
+            db, candidates.Select(x => (x.PlayerId, x.Player.Username)), ct);
         var result = new List<ReviewCaseData>();
         foreach (var candidate in candidates)
         {
-            result.Add(CreatePromotionCase(candidate, now));
+            var paused = reservations.TryGetValue(candidate.PlayerId, out var requirementId);
+            result.Add(CreatePromotionCase(candidate, paused, requirementId));
         }
 
         foreach (var eventRow in CurrentReviewEvents(events))
@@ -509,14 +515,16 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         {
             var related = cases.Where(x =>
                 x != merge &&
-                ((x.PlayerId.HasValue && x.PlayerId == merge.PlayerId) ||
-                 IsCaseControlledByMerge(x, merge))).ToArray();
+                (x.Family == "promotion"
+                    ? x.BlockingMergeCaseId == merge.CaseId
+                    : (x.PlayerId.HasValue && x.PlayerId == merge.PlayerId) || IsCaseControlledByMerge(x, merge))).ToArray();
             foreach (var item in related)
             {
                 item.State = "superseded";
                 item.Precedence = "Rename/merge is the controlling identity signal for this player.";
                 item.Actions = [];
-                item.Warnings.Add("Independent missing-roster or WOM-only actions are suppressed while the rename review is open; the underlying evidence is retained.");
+                if (item.Family != "promotion")
+                    item.Warnings.Add("Independent missing-roster or WOM-only actions are suppressed while the rename review is open; the underlying evidence is retained.");
                 merge.SupersededCases.Add(new ConsoleRelatedCaseResponse(item.CaseId, item.Family, "superseded", item.Subject));
                 item.RelatedCases.Add(new ConsoleRelatedCaseResponse(merge.CaseId, merge.Family, "superseded", merge.Subject));
             }
@@ -561,7 +569,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
                string.Equals(previousName, MergeReviewPolicy.Normalize(item.Subject), StringComparison.OrdinalIgnoreCase);
     }
 
-    private static ReviewCaseData CreatePromotionCase(PromotionCandidate candidate, DateTimeOffset now)
+    private static ReviewCaseData CreatePromotionCase(PromotionCandidate candidate, bool paused, int? requirementId)
     {
         var evidence = new List<ConsoleEvidenceResponse>
         {
@@ -579,19 +587,23 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         return new ReviewCaseData(
             $"promotion:{candidate.Id.ToString(CultureInfo.InvariantCulture)}",
             "promotion",
-            "open",
+            paused ? "superseded" : "open",
             candidate.Player.Username,
             candidate.PlayerId,
             candidate.CreatedAt,
             candidate.CreatedAt,
-            "Promotion candidate is still pending.",
+            paused ? "Promotion paused while the rename review is open." : "Promotion candidate is still pending.",
             "OPEN",
             "promotion-candidate",
             evidence,
             observations,
             warnings,
-            actions,
-            "No durable case version or execution idempotency key exists in the current schema.");
+            paused ? [] : actions,
+            paused ? "Resolve the rename before reviewing this promotion." :
+                "No durable case version or execution idempotency key exists in the current schema.")
+        {
+            BlockingMergeCaseId = requirementId is int id ? $"rename-merge:{id.ToString(CultureInfo.InvariantCulture)}" : null
+        };
     }
 
     private static ReviewCaseData CreateProcessingCase(Player player, DateTimeOffset openedAt, DateTimeOffset now)
@@ -1102,6 +1114,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         public List<ConsoleRelatedCaseResponse> RelatedCases { get; } = [];
         public List<ConsoleRelatedCaseResponse> SupersededCases { get; } = [];
         public string Precedence { get; set; } = precedence;
+        public string? BlockingMergeCaseId { get; init; }
         public int? SuggestedPreviousPlayerId { get; } = suggestedPreviousPlayerId;
         public string? SuggestedPreviousUsername { get; } = suggestedPreviousUsername;
     }
