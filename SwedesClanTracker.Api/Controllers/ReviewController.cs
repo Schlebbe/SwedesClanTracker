@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Security.Claims;
 using System.Text;
 using SwedesClanTracker.Api.Services;
@@ -481,7 +482,25 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
     }
 }
 
-public record SetStatusRequest(PlayerStatus Status);
+public record SetStatusRequest(
+    [property: JsonRequired, JsonConverter(typeof(SinglePlayerStatusConverter))] PlayerStatus Status);
+
+internal sealed class SinglePlayerStatusConverter : JsonConverter<PlayerStatus>
+{
+    public override PlayerStatus Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        // The global enum converter can combine comma-separated names into a different, valid status.
+        if (reader.TokenType == JsonTokenType.String && reader.GetString()!.Contains(','))
+            throw new JsonException("Specify a single player status.");
+
+        var status = JsonSerializer.Deserialize<PlayerStatus>(ref reader, options);
+        return Enum.IsDefined(status) ? status : throw new JsonException("Unknown player status.");
+    }
+
+    public override void Write(Utf8JsonWriter writer, PlayerStatus value, JsonSerializerOptions options) =>
+        JsonSerializer.Serialize(writer, value, options);
+}
+
 public record ReviewQueueRowDto(
     int Id,
     string Username,

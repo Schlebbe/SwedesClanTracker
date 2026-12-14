@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -85,4 +86,4 @@ public class TrackerController(TrackerDbContext db, ITrackerSyncService syncServ
     }
 }
 
-public record SetManualPetRequest(int? Count);
+public record SetManualPetRequest([property: JsonRequired] int? Count);

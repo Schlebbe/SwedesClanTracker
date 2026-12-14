@@ -165,8 +165,9 @@ restores the stored count; neither approval nor clearing rewrites history.
   without advancing the provider refresh time. With no snapshot it only sets
   the override. The [legacy API](../SwedesClanTracker.Api/Controllers/TrackerController.cs)
   `POST /api/players/{id}/manual-pets` saves a nonnegative `count` (including
-  zero) or clears the override with `null`, without recalculating eligibility.
-  Negative counts return HTTP 400 without changing the player.
+  zero) or clears the override with `{"count":null}`, without recalculating
+  eligibility. An omitted `count` or a negative count returns HTTP 400 without
+  changing the player.
 - Approval rechecks the exact proposed rank from the latest accepted snapshot
   with the current effective pet count. A change to a different eligible rank
   still requires a new proposal.

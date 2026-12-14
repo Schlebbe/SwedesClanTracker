@@ -10,8 +10,10 @@ actually saw**. Never fetch a fresh version just to retry an old confirmation.
 * Append `?reviewVersion=<value>` to `POST /api/review/players/{id}/` routes
   `status`, `temple-missing/add`, `temple-missing/remove-db`, `merge/confirm`,
   `merge/reassign`, `merge/abort`, `merge/manual` and `requeue-discord-card`.
-  Existing request bodies are unchanged except
-  `merge/reassign`: include both `previousUsername` and the selected player's
+  `status` requires one explicit player status, e.g. `{"status":"ACTIVE"}`.
+  Missing, null, combined or undefined statuses return **400 Bad Request**.
+  Defined numeric values remain accepted.
+* For `merge/reassign`, include both `previousUsername` and the selected player's
   `previousVersion` from when that option was shown.
 * `merge/manual` still takes a deliberate, freshly typed `previousUsername`.
   Even for an active subject with no open merge, first display the name, status
