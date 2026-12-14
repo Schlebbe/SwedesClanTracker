@@ -34,62 +34,7 @@ public class TrackerWorker(
                 if (clock.GetUtcNow() >= nextRosterSyncUtc)
                 {
                     await statusReporter.ReportAsync("Tracker", "Syncing roster", "Checking the Temple roster and queueing player updates.", stoppingToken);
-                    var priorityRequests = await db.LifecycleEvents
-                        .Where(x => x.EventType == "PRIORITY_UPDATE_REQUEST" && x.Status == "OPEN")
-                        .OrderBy(x => x.CreatedAt)
-                        .ToListAsync(stoppingToken);
-                    attemptedRequests.IntersectWith(priorityRequests.Select(x => x.Id));
-                    var openMergeReviews = await MergeReviewPolicy.GetOpenReferencesAsync(db, stoppingToken);
-                    HashSet<string>? rosterSet = null;
-                    foreach (var req in priorityRequests)
-                    {
-                        var player = await db.Players.FirstOrDefaultAsync(x => x.Id == req.PlayerId, stoppingToken);
-                        if (player is not null)
-                        {
-                            rosterSet ??= (await templeClient.GetRosterAsync(stoppingToken))
-                                .Select(UsernameRules.NormalizeUsername)
-                                .Where(x => !string.IsNullOrWhiteSpace(x))
-                                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-                            if (!rosterSet.Contains(UsernameRules.NormalizeUsername(player.Username)) &&
-                                player.Status != PlayerStatus.REMOVED_CONFIRMED)
-                            {
-                                player.Status = PlayerStatus.MISSING_PENDING_REVIEW;
-                                var previousIdentityIsControlledByMerge = MergeReviewPolicy.ControlsPreviousIdentity(
-                                    openMergeReviews,
-                                    player.Id,
-                                    player.Username);
-                                if (previousIdentityIsControlledByMerge)
-                                {
-                                    req.Status = "DONE";
-                                    continue;
-                                }
-
-                                await MissingReviewLifecycle.EnsureOpenPairAsync(
-                                    db,
-                                    player,
-                                    "PRIORITY_UPDATE_REQUEST",
-                                    stoppingToken);
-                            }
-                            else
-                            {
-                                // Recover interrupted /update work. Repeated failures must
-                                // share fair review turns rather than always jump the line.
-                                if (attemptedRequests.Contains(req.Id) ||
-                                    player.Status is PlayerStatus.MISSING_PENDING_REVIEW or PlayerStatus.NEW_PENDING_REVIEW)
-                                    queue.EnqueueMissingPriority(player.Id, req.Id);
-                                else
-                                    queue.EnqueueFront(player.Id, req.Id);
-                                continue;
-                            }
-                        }
-                        // A missing player or absent roster member has no stats job.
-                        req.Status = "DONE";
-                    }
-                    if (priorityRequests.Count > 0)
-                    {
-                        await db.SaveChangesAsync(stoppingToken);
-                    }
+                    await RecoverPriorityRequestsAsync(db, templeClient, attemptedRequests, stoppingToken);
 
                     var queued = await QueueRosterAsync(sync, db, queue, stoppingToken);
                     logger.LogInformation("Queued {Count} players for sync", queued);
@@ -172,6 +117,61 @@ public class TrackerWorker(
                 await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
             }
         }
+    }
+
+    private async Task RecoverPriorityRequestsAsync(TrackerDbContext db, ITempleClient templeClient,
+        HashSet<int> attempted, CancellationToken ct)
+    {
+        var pending = await db.LifecycleEvents.AsNoTracking()
+            .Where(e => e.EventType == "PRIORITY_UPDATE_REQUEST" && e.Status == "OPEN")
+            .OrderBy(e => e.CreatedAt).Select(e => new { e.Id, e.PlayerId }).ToListAsync(ct);
+        var ids = pending.Select(e => e.Id).ToArray();
+        attempted.IntersectWith(ids);
+        if (pending.Count == 0) return;
+
+        var before = await ReviewCases.ReadAsync(db, ct);
+        var roster = (await templeClient.GetRosterAsync(ct))
+            .Select(UsernameRules.NormalizeUsername).Where(name => name.Length > 0)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        // A transfer can keep the request ID, and a removal can keep the
+        // player ID. Check both ownership and the same episode after I/O.
+        var playerIds = pending.Select(e => e.PlayerId).Distinct().ToArray();
+        await using var decision = await ReviewCases.LockAsync(db, ct, playerIds);
+        var current = await ReviewCases.ReadAsync(db, ct);
+        var players = await db.Players.Where(p => playerIds.Contains(p.Id)).ToDictionaryAsync(p => p.Id, ct);
+        // Decide once per player, before an earlier request in this same
+        // batch can stage that player's transition to MISSING.
+        var owners = players.Values.Select(p => new ReviewIdentity(p.Id, p.Username, p.Status))
+            .Where(p => current.HasSameSyncEvidence(before, p)).ToDictionary(p => p.Id);
+        var requests = await db.LifecycleEvents.Where(e => ids.Contains(e.Id) &&
+            e.EventType == "PRIORITY_UPDATE_REQUEST" && e.Status == "OPEN").ToDictionaryAsync(e => e.Id, ct);
+        foreach (var item in pending)
+        {
+            if (!requests.TryGetValue(item.Id, out var req) || req.PlayerId != item.PlayerId) continue;
+            if (!players.TryGetValue(item.PlayerId, out var player))
+            {
+                if (before.Get(item.PlayerId) is null) req.Status = "DONE";
+                continue;
+            }
+            if (!owners.TryGetValue(item.PlayerId, out var owner)) continue;
+
+            if (!roster.Contains(UsernameRules.NormalizeUsername(player.Username)) &&
+                player.Status != PlayerStatus.REMOVED_CONFIRMED)
+            {
+                player.Status = PlayerStatus.MISSING_PENDING_REVIEW;
+                if (!current.IsControlledByMerge(owner))
+                    await MissingReviewLifecycle.EnsureOpenPairAsync(db, player, "PRIORITY_UPDATE_REQUEST", ct);
+                req.Status = "DONE";
+            }
+            else if (attempted.Contains(req.Id) ||
+                player.Status is PlayerStatus.MISSING_PENDING_REVIEW or PlayerStatus.NEW_PENDING_REVIEW)
+                queue.EnqueueMissingPriority(player.Id, req.Id);
+            else
+                queue.EnqueueFront(player.Id, req.Id);
+        }
+        await db.SaveChangesAsync(ct);
+        if (decision is not null) await decision.CommitAsync(ct);
     }
 
     public static async Task<int> QueueRosterAsync(

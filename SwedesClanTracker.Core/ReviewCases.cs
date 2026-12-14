@@ -85,7 +85,7 @@ public sealed class ReviewCases
 {
     public const string Stale = "This review changed or is no longer actionable. Refresh the queue or use the latest Discord card after the next scan. If no current review appears, check for conflicting evidence.";
     public const string ChangedDuringRequest = "The review changed during a provider request. No decision was saved. Check provider membership and reopen the review.";
-    private static readonly string[] DecisionTypes =
+    internal static readonly string[] DecisionTypes =
     [
         "NEW_PLAYER", "DISCORD_MARK_RENAME_SUSPECT", "MISSING_IN_ROSTER", "TEMPLE_MISSING_ACTION_REQUIRED",
         "WOM_MISSING_ACTION_REQUIRED", "MERGE_SUGGESTED", "MERGE_ACTION_REQUIRED",
@@ -178,6 +178,15 @@ public sealed class ReviewCases
     }
 
     public bool IsControlledByTemple(int playerId) => templeRenames.Contains(playerId);
+
+    // Priority recovery is not a manual decision. Even incomplete legacy
+    // cases may receive a stats turn, but only for the same owner and rows.
+    public bool HasSameSyncEvidence(ReviewCases before, ReviewIdentity player) =>
+        players.GetValueOrDefault(player.Id) == player && before.players.GetValueOrDefault(player.Id) == player &&
+        IsControlledByMerge(player) == before.IsControlledByMerge(player) &&
+        IsControlledByTemple(player.Id) == before.IsControlledByTemple(player.Id) &&
+        events[player.Id].Select(e => (e.Id, e.EventType, e.MetadataJson))
+            .SequenceEqual(before.events[player.Id].Select(e => (e.Id, e.EventType, e.MetadataJson)));
 
     public bool IsControlled(ReviewIdentity player, int? exceptMergeId = null) =>
         IsControlledByTemple(player.Id) || IsControlledByMerge(player, exceptMergeId);

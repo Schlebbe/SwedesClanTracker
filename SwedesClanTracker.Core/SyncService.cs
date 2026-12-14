@@ -14,6 +14,8 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
     public async Task<IReadOnlyList<int>> SyncRosterAndQueueAsync(CancellationToken ct, ISet<int>? newlyDiscovered = null)
     {
         var now = DateTimeOffset.UtcNow;
+        var observed = await db.Players.AsNoTracking().ToDictionaryAsync(p => p.Id, ct);
+        var evidence = await SyncEvidence.ReadAsync(db, ct);
         var roster = await templeClient.GetRosterAsync(ct);
         var rosterSet = roster
             .Select(NormalizeUsername)
@@ -25,10 +27,15 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
             .ThenBy(x => x.ManualPetOverride == null && x.StoredPetCount == 0 ? 0 : 1)
             .ThenBy(x => x.Username)
             .ToListAsync(ct);
-        var trackedDbUsernames = existing
+        // A rename during the Temple call must not rediscover its former name.
+        var trackedDbUsernames = existing.Concat(observed.Values)
             .Select(x => NormalizeUsername(x.Username))
             .Where(x => !string.IsNullOrWhiteSpace(x))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        // A previous queue pass can leave stale tracked entities in this scope.
+        // Do not discard other tracked rows or staged companion repairs.
+        existing.RemoveAll(p => !observed.TryGetValue(p.Id, out var prior) || !SyncEvidence.SamePlayer(prior, p));
 
         // Temple membership is the discovery source. Persist newly discovered
         // players and their NEW_PLAYER events before consulting WOM so a
@@ -209,13 +216,15 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
             womRoles,
             ct);
 
-        // Keep the roster's single final save. Lock only affected discoveries,
-        // in the same order as manual decisions, after every provider read.
-        await using var recovery = recoveries.Count == 0 ? null :
-            await ReviewCases.LockAsync(db, ct, recoveries.Select(x => x.Player.Id).Order().ToArray());
+        await using var commit = db.Database.IsNpgsql() ? await db.Database.BeginTransactionAsync(ct) : null;
+        var stale = await evidence.DiscardSupersededAsync(db, observed, discoveredPlayers, ct);
+        queue.RemoveAll(stale.Contains);
+        discoveredPlayers.RemoveAll(p => stale.Contains(p.Id));
+        if (recoveries.Any(x => stale.Contains(x.Player.Id)))
+            throw new DbUpdateConcurrencyException("WOM discovery changed during roster recovery. Retry the roster.");
         if (recoveries.Count > 0) await DeferredDiscovery.RestoreRosterAsync(db, recoveries, now, ct);
         await db.SaveChangesAsync(ct);
-        if (recovery is not null) await recovery.CommitAsync(ct);
+        if (commit is not null) await commit.CommitAsync(ct);
         // Only this successful pass can grant a first-discovery queue turn.
         // Existing NEW players may already have attempted a stats fetch.
         newlyDiscovered?.UnionWith(discoveredPlayers.Select(x => x.Id));
@@ -493,50 +502,58 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
         // A direct notification and roster recovery can refer to the same request.
         // Never repeat work for a completed or transferred request, or acknowledge
         // another /update that arrived while this job was running.
-        List<LifecycleEvent> requests = [];
-        if (priorityRequestIds is { Length: > 0 })
+        var requested = priorityRequestIds ?? [];
+        IQueryable<LifecycleEvent> OpenRequests() => db.LifecycleEvents.Where(e =>
+            requested.Contains(e.Id) && e.PlayerId == playerId &&
+            e.EventType == "PRIORITY_UPDATE_REQUEST" && e.Status == "OPEN");
+        if (requested.Length > 0)
         {
-            requests = await db.LifecycleEvents
-                .Where(x => priorityRequestIds.Contains(x.Id) && x.PlayerId == playerId &&
-                    x.EventType == "PRIORITY_UPDATE_REQUEST" && x.Status == "OPEN")
-                .ToListAsync(ct);
-            if (requests.Count == 0) return;
+            requested = await OpenRequests().Select(e => e.Id).ToArrayAsync(ct);
+            if (requested.Length == 0) return;
         }
 
-        var player = await db.Players.FirstOrDefaultAsync(x => x.Id == playerId, ct);
-        if (player is null) return;
-        Task<List<LifecycleEvent>> OpenRechecksAsync() =>
-            db.LifecycleEvents.Where(x => x.PlayerId == playerId &&
-                x.EventType == RenameReviewEventTypes.RecheckRequested && x.Status == "OPEN").ToListAsync(ct);
-        List<LifecycleEvent> rechecks = player.Status == PlayerStatus.ACTIVE ? await OpenRechecksAsync() : [];
-        var stats = await templeClient.GetPlayerStatsAsync(player.Username, ct);
+        // The worker can share this context with its preceding roster pass. Bind
+        // every observation to persisted values, not a cached entity instance.
+        var observed = await db.Players.AsNoTracking().FirstOrDefaultAsync(x => x.Id == playerId, ct);
+        if (observed is null) return;
+        IQueryable<LifecycleEvent> OpenRechecks() => db.LifecycleEvents.Where(e => e.PlayerId == playerId &&
+            e.EventType == RenameReviewEventTypes.RecheckRequested && e.Status == "OPEN");
+        int[] checks = observed.Status == PlayerStatus.ACTIVE ? await OpenRechecks().Select(e => e.Id).ToArrayAsync(ct) : [];
+        Task<PlayerSnapshot?> LatestAsync() => db.PlayerSnapshots.AsNoTracking().Where(s => s.PlayerId == playerId)
+            .OrderByDescending(s => s.Timestamp).ThenByDescending(s => s.Id).FirstOrDefaultAsync(ct);
+        var latestSnapshot = await LatestAsync();
+        var evidence = await SyncEvidence.ReadAsync(db, ct, playerId);
+        var pending = db.PromotionCandidates.Where(p => p.PlayerId == playerId && p.Status == PromotionStatus.PENDING)
+            .OrderBy(p => p.Id).Select(p => new { p.Id, p.OldRank, p.NewRank, p.CandidateType, p.WomRoleAtEvaluation });
+        var proposals = await pending.ToListAsync(ct);
+        var stats = await templeClient.GetPlayerStatsAsync(observed.Username, ct);
         if (stats is null) return;
-        var apiPets = await templeClient.GetPetsAsync(player.Username, ct);
+        var apiPets = await templeClient.GetPetsAsync(observed.Username, ct);
 
-        var candidateStoredPetCount = player.StoredPetCount;
+        var candidateStoredPetCount = observed.StoredPetCount;
         if (apiPets.HasValue && apiPets.Value > candidateStoredPetCount)
         {
             candidateStoredPetCount = apiPets.Value;
         }
 
         var updatedPets = candidateStoredPetCount;
-        int? updatedManualPetOverride = player.ManualPetOverride;
-        if (player.ManualPetOverride.HasValue)
+        int? updatedManualPetOverride = observed.ManualPetOverride;
+        if (observed.ManualPetOverride.HasValue)
         {
-            if (candidateStoredPetCount >= player.ManualPetOverride.Value)
+            if (candidateStoredPetCount >= observed.ManualPetOverride.Value)
             {
                 updatedManualPetOverride = null;
             }
             else
             {
-                updatedPets = player.ManualPetOverride.Value;
+                updatedPets = observed.ManualPetOverride.Value;
             }
         }
 
         var syncedAt = DateTimeOffset.UtcNow;
         var snapshot = new PlayerSnapshot
         {
-            PlayerId = player.Id,
+            PlayerId = observed.Id,
             Timestamp = syncedAt,
             TotalLevel = stats.TotalLevel,
             Ehb = stats.Ehb,
@@ -544,11 +561,38 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
             Collections = stats.Collections,
             PetCount = updatedPets
         };
-        var latestSnapshot = await db.PlayerSnapshots
-            .Where(x => x.PlayerId == player.Id)
-            .OrderByDescending(x => x.Timestamp)
-            .FirstOrDefaultAsync(ct);
         var contamination = PlayerSnapshotContaminationGuard.Evaluate(latestSnapshot, snapshot);
+        var womRole = contamination.IsContaminated || observed.Status == PlayerStatus.REMOVED_CONFIRMED
+            ? null
+            : await wiseOldManClient.GetMemberRoleAsync(observed.Username, ct);
+
+        // Finish every provider read before locking. Ownership, the version of
+        // the review and the input to the contamination guard must still match,
+        // even for rejected samples and removed-player history.
+        await using var decision = await ReviewCases.LockAsync(db, ct, playerId);
+        var player = await db.Players.FindAsync([playerId], ct);
+        if (player is null) return;
+        await db.Entry(player).ReloadAsync(ct);
+        if (db.Entry(player).State == EntityState.Detached ||
+            (player.Username, player.StoredPetCount, player.ManualPetOverride, player.LastSynced, player.CurrentRank, player.EligibleRank) !=
+            (observed.Username, observed.StoredPetCount, observed.ManualPetOverride, observed.LastSynced, observed.CurrentRank, observed.EligibleRank))
+            return;
+
+        if (!proposals.SequenceEqual(await pending.ToListAsync(ct))) return;
+        var latest = await LatestAsync();
+        if (latest?.Id != latestSnapshot?.Id || latest?.Timestamp != latestSnapshot?.Timestamp ||
+            latest is not null && !latest.HasSameStats(latestSnapshot!)) return;
+
+        // Only the original first MISSING observation can follow automatic
+        // recovery to ACTIVE. Do not consume a later manual /update or recheck.
+        var recovered = observed.Status == PlayerStatus.MISSING_PENDING_REVIEW &&
+            observed.LastSynced is null && latestSnapshot is null && player.Status == PlayerStatus.ACTIVE;
+        if (!recovered && (observed.Status != player.Status ||
+            !evidence.Matches(await SyncEvidence.ReadAsync(db, ct, playerId), playerId))) return;
+
+        List<LifecycleEvent> requests = requested.Length == 0 ? [] : await OpenRequests().ToListAsync(ct);
+        if (requests.Count != requested.Length) return;
+
         if (contamination.IsContaminated)
         {
             await UpsertOpenLifecycleEventAsync(player.Id, PlayerSnapshotContaminationGuard.EventType, new
@@ -574,35 +618,11 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
             return;
         }
 
-        // Finish network I/O before checking a deferred observation. A manual
-        // review can be selected and aborted even during this last role lookup.
-        var womRole = player.Status == PlayerStatus.REMOVED_CONFIRMED
-            ? null
-            : await wiseOldManClient.GetMemberRoleAsync(player.Username, ct);
-        // The first dequeue shares the roster's tracked MISSING row. Discord
-        // can recover it before that dequeue, or even during the fetch above.
-        var firstMissingSample = player.Status == PlayerStatus.MISSING_PENDING_REVIEW &&
-            player.LastSynced is null && latestSnapshot is null;
-        var verifyDiscovery = firstMissingSample || rechecks.Any(DeferredDiscovery.IsMarker);
-        await using var decision = verifyDiscovery ? await ReviewCases.LockAsync(db, ct, playerId) : null;
-        if (verifyDiscovery)
-        {
-            var priorStatus = player.Status;
-            var before = (player.Username, player.StoredPetCount, player.ManualPetOverride, player.LastSynced);
-            await db.Entry(player).ReloadAsync(ct);
-            // A transfer, another sync or an override supersedes the whole sample.
-            // A retired marker alone does not: still accept these stats and /update.
-            if (db.Entry(player).State == EntityState.Detached ||
-                (player.Status != priorStatus && player.Status != PlayerStatus.ACTIVE) ||
-                (player.Username, player.StoredPetCount, player.ManualPetOverride, player.LastSynced) != before)
-                return;
+        List<LifecycleEvent> rechecks = recovered
+            ? (await OpenRechecks().ToListAsync(ct)).Where(DeferredDiscovery.IsMarker).ToList()
+            : checks.Length == 0 ? [] : await OpenRechecks().Where(e => checks.Contains(e.Id)).ToListAsync(ct);
 
-            // Pick up automatic evidence only. A /update issued during this
-            // lookup still owns its own request and manual rename check.
-            if (firstMissingSample && player.Status == PlayerStatus.ACTIVE)
-                rechecks = (await OpenRechecksAsync()).Where(DeferredDiscovery.IsMarker).ToList();
-        }
-
+        if (recovered && !await DeferredDiscovery.IsPendingAsync(db, player, rechecks, ct)) return;
         player.StoredPetCount = candidateStoredPetCount;
         player.ManualPetOverride = updatedManualPetOverride;
         await CloseOpenLifecycleEventsAsync(player.Id, ct, PlayerSnapshotContaminationGuard.EventType);
@@ -613,7 +633,7 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
         var rankResult = RankEvaluator.Evaluate(snapshot);
         player.EligibleRank = rankResult.Rank;
         var renameRecheckRequested = rechecks.Any(e => !DeferredDiscovery.IsMarker(e));
-        var firstObservation = player.LastSynced is null && latestSnapshot is null &&
+        var firstObservation = recovered || player.LastSynced is null && latestSnapshot is null &&
             await DeferredDiscovery.IsPendingAsync(db, player, rechecks, ct);
         player.LastSynced = syncedAt;
         foreach (var recheck in rechecks) recheck.Status = "DONE";
@@ -737,7 +757,6 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
         }
 
         await SaveOutcomeAsync();
-        if (decision is not null) await decision.CommitAsync(ct);
 
         async Task SaveOutcomeAsync()
         {
@@ -745,6 +764,7 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
             // acknowledgement commit together. No stats or exceptions leave it OPEN.
             foreach (var request in requests) request.Status = "DONE";
             await db.SaveChangesAsync(ct);
+            if (decision is not null) await decision.CommitAsync(ct);
         }
     }
 
