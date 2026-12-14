@@ -3680,12 +3680,30 @@ public class DiscordPromotionBotWorker(
         // sides under the same locks used for other review decisions.
         await using var tx = importing && db.Database.IsNpgsql()
             ? await db.Database.BeginTransactionAsync() : null;
+        async Task RejectAsync(string message)
+        {
+            if (tx is not null) await tx.RollbackAsync();
+            await RespondToComponentAsync(component, message, ephemeral: true);
+        }
+
         if (tx is not null)
         {
-            await db.Database.ExecuteSqlInterpolatedAsync($"""
-                SELECT 1 FROM "Players" WHERE "Id" = {playerId} FOR UPDATE;
-                SELECT 1 FROM "LifecycleEvents" WHERE "PlayerId" = {playerId} AND "Id" = {requiredEventId} FOR UPDATE;
-                """);
+            // Roster sync can already hold the event when it updates LastSeen.
+            // Never wait on its event while we hold the player lock.
+            try
+            {
+                await db.Database.ExecuteSqlInterpolatedAsync($"""
+                    SELECT 1 FROM "Players" WHERE "Id" = {playerId} FOR UPDATE;
+                    SELECT 1 FROM "LifecycleEvents" WHERE "PlayerId" = {playerId} AND
+                        ("Id" = {requiredEventId} OR ("EventType" = 'WOM_RANK_MISMATCH_IGNORED' AND "Status" = 'OPEN'))
+                        FOR UPDATE NOWAIT;
+                    """);
+            }
+            catch (Npgsql.PostgresException ex) when (ex.SqlState == Npgsql.PostgresErrorCodes.LockNotAvailable)
+            {
+                await RejectAsync("This rank mismatch is being updated. Try again after the next scan.");
+                return;
+            }
         }
 
         var player = await db.Players.FirstOrDefaultAsync(x => x.Id == playerId);
@@ -3695,7 +3713,7 @@ public class DiscordPromotionBotWorker(
             .ToListAsync();
         var postedEvents = await db.LifecycleEvents
             .Where(x => x.PlayerId == playerId && x.EventType == "WOM_RANK_MISMATCH_DISCORD_POSTED")
-            .OrderByDescending(x => x.CreatedAt)
+            .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
             .ToListAsync();
         var clickedPostedEvent = FindLifecycleEventByDiscordMessageId(postedEvents, component.Message.Id);
         var latestPostedEvent = postedEvents.FirstOrDefault();
@@ -3709,7 +3727,7 @@ public class DiscordPromotionBotWorker(
 
         if (!DiscordPromotionInteractionRules.ShouldApplyWomRankMismatchAction(matchingOpenMismatches.Count > 0))
         {
-            await RespondToComponentAsync(component, "This rank mismatch is no longer active; no changes were made.", ephemeral: true);
+            await RejectAsync("This rank mismatch is no longer active; no changes were made.");
             return;
         }
 
@@ -3735,9 +3753,10 @@ public class DiscordPromotionBotWorker(
                 clickedPostedEvent is null || clickedPostedEvent != latestPostedEvent ||
                 ExtractInt(clickedPostedEvent.MetadataJson, "RequiredEventId") != id ||
                 ExtractUlong(clickedPostedEvent.MetadataJson, "ChannelId") != component.Channel.Id ||
+                WasRequeued(clickedPostedEvent) ||
                 GetWomRankImport(player, id, ReadLifecycleMetadata(clickedPostedEvent.MetadataJson)) != import)
             {
-                await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
+                await RejectAsync(ReviewCases.Stale);
                 return;
             }
 
@@ -3849,9 +3868,10 @@ public class DiscordPromotionBotWorker(
             });
         }
 
-        await wiseOldMan.InvalidateCacheAsync(CancellationToken.None);
+        if (!importing) await wiseOldMan.InvalidateCacheAsync(CancellationToken.None);
         await db.SaveChangesAsync();
         if (tx is not null) await tx.CommitAsync();
+        if (importing) await wiseOldMan.InvalidateCacheAsync(CancellationToken.None);
 
         var handled = (action, closedActiveMismatch) switch
         {
@@ -5119,7 +5139,7 @@ public class DiscordPromotionBotWorker(
             .ToListAsync(ct);
         var latestWomRankMismatchPostIds = womRankMismatchPosted
             .GroupBy(x => x.PlayerId)
-            .Select(x => x.OrderByDescending(ev => ev.CreatedAt).First().Id)
+            .Select(x => x.OrderByDescending(ev => ev.CreatedAt).ThenByDescending(ev => ev.Id).First().Id)
             .ToHashSet();
         foreach (var ev in womRankMismatchPosted)
         {
@@ -7098,6 +7118,9 @@ public class DiscordPromotionBotWorker(
         await db.SaveChangesAsync(ct);
     }
 
+    private static bool WasRequeued(LifecycleEvent post) =>
+        PickLifecycleValue(ReadLifecycleMetadata(post.MetadataJson), "RequeuedAt") is not null;
+
     private async Task PostWomRankMismatchMessages(CancellationToken ct)
     {
         if (_client is null) return;
@@ -7165,10 +7188,10 @@ public class DiscordPromotionBotWorker(
 
             var postedEvents = await db.LifecycleEvents
                 .Where(x => x.EventType == "WOM_RANK_MISMATCH_DISCORD_POSTED" && x.PlayerId == ev.PlayerId)
-                .OrderByDescending(x => x.CreatedAt)
+                .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
                 .ToListAsync(ct);
             var postedEvent = postedEvents.FirstOrDefault();
-            if (postedEvent is not null)
+            if (postedEvent is not null && !WasRequeued(postedEvent))
             {
                 var lookupKey = $"wom-rank-mismatch:{ev.Id}";
                 if (IsLookupBackoffActive(lookupKey)) continue;
@@ -7211,7 +7234,10 @@ public class DiscordPromotionBotWorker(
                         continue;
                     }
 
-                    if (ShouldSkipMessagePatch(liveDiscordMessage.Id, renderFingerprint))
+                    // Discord may have accepted the patch before our database save failed.
+                    // Retry until the stored evidence catches up with the clickable card.
+                    if (ShouldSkipMessagePatch(liveDiscordMessage.Id, renderFingerprint) &&
+                        MetadataStringEquals(postedEvent.MetadataJson, "RenderFingerprint", renderFingerprint))
                     {
                         continue;
                     }
@@ -7432,9 +7458,9 @@ public class DiscordPromotionBotWorker(
                 else if (lookup.State != PostedMessageLookupState.Missing)
                     continue;
 
-                // Retain the delivery history, but a deleted marker must not
-                // suppress the next post of the same (unchanged) merge review.
-                if (postedEvent.EventType == "MERGE_DISCORD_POSTED")
+                // Retain delivery history without treating a deleted card as
+                // current while its replacement is still pending.
+                if (postedEvent.EventType is "MERGE_DISCORD_POSTED" or "WOM_RANK_MISMATCH_DISCORD_POSTED")
                 {
                     var data = JsonNode.Parse(post.MetadataJson)!.AsObject();
                     data["RequeuedAt"] = DateTimeOffset.UtcNow;
@@ -8317,7 +8343,7 @@ public class DiscordPromotionBotWorker(
                 .ThenByDescending(x => x.Id)
                 .ToListAsync(ct);
             var posted = mergePostedEvents.FirstOrDefault(x => MetadataIntEquals(x.MetadataJson, "RequiredEventId", ev.Id));
-            if (posted is not null && PickLifecycleValue(ReadLifecycleMetadata(posted.MetadataJson), "RequeuedAt") is not null)
+            if (posted is not null && WasRequeued(posted))
                 posted = null; // Only the exact post deleted by the completed request is invalidated.
             IUserMessage? existing = null;
             if (posted is not null)

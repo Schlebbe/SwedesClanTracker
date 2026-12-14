@@ -1267,6 +1267,83 @@ public sealed class DiscordMissingActionBehaviorTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Wom_rank_card_recovery_rejects_retired_click_and_allows_current_card(bool requeue)
+    {
+        await using var db = CreateDbContext();
+        var (player, required) = await SeedMismatchAsync(db, "Brassican", "Captain");
+        var state = new FakeMessageState();
+        var channel = CreateFakeMessageChannel(state, 321UL, 900UL);
+        var responses = new List<string>();
+        var http = new RecordingHttpClientFactory();
+        var wom = new FakeWiseOldManClient();
+        await using var provider = BuildProvider(db, wom);
+        var worker = CreateWorker(provider, http, new DiscordPromotionBotWorkerTestHooks
+        {
+            ResolveMessageChannelAsync = _ => Task.FromResult<object?>(channel),
+            RespondToComponentAsync = (_, text, _) => { responses.Add(text); return Task.CompletedTask; },
+            UpdateComponentMessageAsync = (_, _) => Task.CompletedTask
+        });
+        SetWorkerDiscordState(worker, 321UL);
+        Task Post() => InvokePrivateAsync(worker, "PostWomRankMismatchMessages", CancellationToken.None);
+        string[] Button() => Assert.Single(ReadMessageButtons(state.Message!),
+            x => x.CustomId.StartsWith("womrank:sync_wom_to_db:")).CustomId.Split(':');
+        await Post();
+        var old = Button();
+        var posted = await db.LifecycleEvents.SingleAsync(x => x.EventType == "WOM_RANK_MISMATCH_DISCORD_POSTED");
+        if (requeue)
+        {
+            var review = (await ReviewCases.ReadAsync(db, default)).Get(player.Id)!;
+            db.Add(new LifecycleEvent
+            {
+                PlayerId = player.Id, EventType = "DISCORD_REVIEW_REQUEUE_REQUESTED",
+                MetadataJson = JsonUtil.Serialize(new { PostsVersion = (await review.CapturePostsAsync(db, default)).Version })
+            });
+            await db.SaveChangesAsync();
+            await InvokePrivateAsync(worker, "ProcessReviewCardRequeueRequests", CancellationToken.None);
+            Assert.Equal(1, state.DeleteCalls);
+            await InvokeHandlerAsync(worker, "ProcessButtonActionAsync", CreateComponent(), old);
+            Assert.Single(responses);
+            Assert.Equal(0, wom.Invalidations);
+            Assert.Equal("OPEN", required.Status);
+            state = new FakeMessageState();
+            channel = CreateFakeMessageChannel(state, 321UL, 901UL);
+            await Post();
+            Assert.Equal(1, state.SendCalls);
+            // Equal timestamps must still select the newer post, as CapturePostsAsync does.
+            var replacement = await db.LifecycleEvents.SingleAsync(x =>
+                x.EventType == posted.EventType && x.Id != posted.Id);
+            replacement.CreatedAt = posted.CreatedAt;
+            await db.SaveChangesAsync();
+        }
+        else
+        {
+            required.MetadataJson = JsonUtil.Serialize(new { player.Username, ExpectedRank = "Brassican", ActualWomRole = "General" });
+            await db.SaveChangesAsync();
+            // Start the patch with a cold cache, then retry with the same worker after a failed save.
+            typeof(DiscordPromotionBotWorker).GetMethod("InvalidateMessagePatchFingerprint",
+                BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(worker, [900UL]);
+            void FailOnce(object? _, SavingChangesEventArgs args) => throw new DbUpdateException("Synthetic write failure");
+            db.SavingChanges += FailOnce;
+            await Assert.ThrowsAsync<DbUpdateException>(Post);
+            db.SavingChanges -= FailOnce;
+            Assert.Equal(1, state.ModifyCalls);
+            db.ChangeTracker.Clear();
+            await Post();
+            var durable = await db.LifecycleEvents.AsNoTracking().SingleAsync(x => x.Id == posted.Id);
+            Assert.True(LifecycleMetadataMatcher.HasStringProperty(durable.MetadataJson, "ActualWomRole", "General"));
+        }
+        db.ChangeTracker.Clear();
+        await InvokeHandlerAsync(worker, "ProcessButtonActionAsync", CreateComponent(requeue ? 901UL : 900UL), Button());
+        db.ChangeTracker.Clear();
+        Assert.Equal(requeue ? "Captain" : "General", (await db.Players.SingleAsync()).CurrentRank);
+        Assert.Equal("DONE", (await db.LifecycleEvents.SingleAsync(x => x.Id == required.Id)).Status);
+        Assert.Equal(1, wom.Invalidations);
+        Assert.Equal(0, http.RequestCount);
+    }
+
     private static async Task<(Player, LifecycleEvent)> SeedMismatchAsync(TrackerDbContext db, string rank, string? role)
     {
         var player = new Player { Username = "Test Player", CurrentRank = rank, Status = PlayerStatus.ACTIVE };
@@ -1465,7 +1542,7 @@ public sealed class DiscordMissingActionBehaviorTests
         }
     }
 
-    private static object CreateComponent()
+    private static object CreateComponent(ulong messageId = 900UL)
     {
         var userType = Type.GetType("Discord.WebSocket.SocketGlobalUser, Discord.Net.WebSocket")!;
         var messageType = Type.GetType("Discord.WebSocket.SocketUserMessage, Discord.Net.WebSocket")!;
@@ -1477,7 +1554,7 @@ public sealed class DiscordMissingActionBehaviorTests
 
         var channel = DispatchProxy.Create(channelType, typeof(SocketMessageChannelProxy));
         var message = RuntimeHelpers.GetUninitializedObject(messageType);
-        SetField(message, "<Id>k__BackingField", 900UL);
+        SetField(message, "<Id>k__BackingField", messageId);
         SetField(message, "<Channel>k__BackingField", channel);
         SetField(message, "<Author>k__BackingField", user);
         var embedType = Type.GetType("Discord.Embed, Discord.Net.Core")!;
