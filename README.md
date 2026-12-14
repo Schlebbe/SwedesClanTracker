@@ -255,8 +255,8 @@ Discord only needs outbound internet access from the Pi. No inbound Discord fire
   - manual override always wins
   - API pet count only increases stored value
   - HTTP 402 from pets endpoint is ignored
-- Queue priority order:
-  - manual priority (`/update`)
-  - `MISSING_PENDING_REVIEW`
-  - normal sync queue
+- Player refresh scheduling:
+  - Manual-front requests run first. `/update` for missing or new players uses the review queue instead.
+  - While normal syncs are waiting, at most two missing/new review attempts run before the next normal sync. Roster refills and manual interruptions do not restart that count.
+  - Reviews and normal syncs each run oldest queued first. Neither waits for the other when only one queue has work.
 - Frontend calls backend endpoints only; no direct Temple/WiseOldMan calls from the browser.

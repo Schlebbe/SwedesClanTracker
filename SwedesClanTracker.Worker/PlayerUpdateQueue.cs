@@ -13,6 +13,8 @@ public interface IPlayerUpdateQueue
 
 public class PlayerUpdateQueue : IPlayerUpdateQueue
 {
+    private const int MaxReviewsWhileNormalWaiting = 2;
+    private int _reviewsWhileNormalWaiting;
     private readonly LinkedList<int> _manualQueue = new();
     private readonly LinkedList<int> _missingQueue = new();
     private readonly LinkedList<int> _normalQueue = new();
@@ -56,6 +58,8 @@ public class PlayerUpdateQueue : IPlayerUpdateQueue
                 if (node is not null)
                 {
                     GetQueue(existingTier).Remove(node);
+                    if (existingTier == QueueTier.Normal && _normalQueue.Count == 0)
+                        _reviewsWhileNormalWaiting = 0;
                 }
             }
 
@@ -73,11 +77,18 @@ public class PlayerUpdateQueue : IPlayerUpdateQueue
         lock (_lock)
         {
             if (TryDequeueFrom(_manualQueue, out playerId)) return true;
-            if (TryDequeueFrom(_missingQueue, out playerId)) return true;
-            if (TryDequeueFrom(_normalQueue, out playerId)) return true;
+            if (_normalQueue.Count == 0) return TryDequeueFrom(_missingQueue, out playerId);
 
-            playerId = 0;
-            return false;
+            // Count attempts across roster refills, even if a provider fails after dequeue.
+            if (_reviewsWhileNormalWaiting < MaxReviewsWhileNormalWaiting &&
+                TryDequeueFrom(_missingQueue, out playerId))
+            {
+                _reviewsWhileNormalWaiting++;
+                return true;
+            }
+
+            _reviewsWhileNormalWaiting = 0;
+            return TryDequeueFrom(_normalQueue, out playerId);
         }
     }
 
