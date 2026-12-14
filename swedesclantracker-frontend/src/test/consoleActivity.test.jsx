@@ -34,6 +34,18 @@ it.each([
   expect(onNavigate).toHaveBeenCalledWith(`/activity?to=${day}&status=DONE&player=Test`);
 });
 
+it("shows an untracked subject without inventing a member link", async () => {
+  fetch.mockResolvedValueOnce(Response.json({ items: [
+    { eventId: "2", label: "WOM only", playerName: "Other", playerId: null, caseId: "wom-only:2" },
+    { eventId: "1", label: "New player", playerName: "Tracked", playerId: 32 },
+  ] }));
+  renderActivity("");
+  expect(await screen.findByText("Other")).toBeVisible();
+  expect(screen.queryByRole("link", { name: "Other" })).not.toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Tracked" })).toHaveAttribute("href", "/members/32");
+  expect(screen.getByRole("link", { name: "Open related review case" })).toHaveAttribute("href", "/reviews/wom-only%3A2");
+});
+
 it("leaves explicit inclusive timestamps unchanged", async () => {
   const query = new URLSearchParams({ from: "2026-06-03T08:00:00Z", to: "2026-06-03T20:00:00+02:00" });
   renderActivity(query);

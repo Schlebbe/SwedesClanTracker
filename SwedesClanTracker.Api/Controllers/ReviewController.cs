@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using System.Text.Json;
 using System.Security.Claims;
 using System.Text;
+using SwedesClanTracker.Api.Services;
 using SwedesClanTracker.Core;
 
 namespace SwedesClanTracker.Api.Controllers;
@@ -42,14 +43,14 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
                     !suppressedByMerge && eventsForPlayer.Any(x => x.Status == "OPEN" &&
                         (x.EventType == "TEMPLE_MISSING_ACTION_REQUIRED" ||
                          x.EventType == "WOM_MISSING_ACTION_REQUIRED" ||
-                         x.EventType == "WOM_ONLY_ACTION_REQUIRED" ||
                          x.EventType == "MERGE_ACTION_REQUIRED"));
                 var latestPosted = eventsForPlayer.FirstOrDefault(x =>
                     x.EventType == "TEMPLE_MISSING_DISCORD_POSTED" ||
                     x.EventType == "WOM_MISSING_DISCORD_POSTED" ||
-                    x.EventType == "WOM_ONLY_DISCORD_POSTED" ||
                     x.EventType == "MERGE_DISCORD_POSTED");
-                var latestMissingSignal = eventsForPlayer.FirstOrDefault(x => x.EventType == "DISCORD_POSTED_MESSAGE_MISSING");
+                var latestMissingSignal = eventsForPlayer.FirstOrDefault(x =>
+                    x.EventType == "DISCORD_POSTED_MESSAGE_MISSING" &&
+                    !WomOnlySubject.TryRead(x.EventType, x.MetadataJson, out _));
 
                 cardState = suppressedByMerge
                     ? "Suppressed by rename review"

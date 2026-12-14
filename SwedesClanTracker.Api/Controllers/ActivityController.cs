@@ -3,6 +3,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using SwedesClanTracker.Api.Services;
 using SwedesClanTracker.Core;
 
 namespace SwedesClanTracker.Api.Controllers;
@@ -76,10 +77,12 @@ public class ActivityController(TrackerDbContext db) : ControllerBase
                 ? found
                 : null;
 
+            var womOnly = WomOnlySubject.TryRead(x.EventType, x.MetadataJson, out var subject);
             return ToActivityEvent(
                 x.Id,
                 x.PlayerId,
-                x.Player,
+                womOnly,
+                womOnly ? subject : x.Player,
                 x.EventType,
                 metadata,
                 candidate,
@@ -91,6 +94,7 @@ public class ActivityController(TrackerDbContext db) : ControllerBase
     private static ActivityEventDto ToActivityEvent(
         int id,
         int playerId,
+        bool womOnly,
         string? player,
         string eventType,
         Dictionary<string, string> metadata,
@@ -98,12 +102,10 @@ public class ActivityController(TrackerDbContext db) : ControllerBase
         string status,
         DateTimeOffset createdAt)
     {
-        var metadataPlayerName = Pick(metadata, "Username", "Player", "NewPlayer");
-        var playerName = eventType.StartsWith("WOM_ONLY_", StringComparison.OrdinalIgnoreCase)
-            ? metadataPlayerName ?? player ?? "Player"
-            : candidate?.Player ?? player ?? metadataPlayerName ?? "Player";
+        var displayName = womOnly ? player : candidate?.Player ?? player ?? Pick(metadata, "Username", "Player", "NewPlayer");
+        var playerName = displayName ?? "Player";
         var title = HumanizeEventType(eventType);
-        var description = playerName == "Player"
+        var description = displayName is null
             ? "Lifecycle event recorded by the app."
             : $"Related to {playerName}.";
 
@@ -366,7 +368,7 @@ public class ActivityController(TrackerDbContext db) : ControllerBase
         return new ActivityEventDto(
             id,
             playerId,
-            playerName == "Player" ? null : playerName,
+            displayName,
             eventType,
             title,
             description,
@@ -375,7 +377,10 @@ public class ActivityController(TrackerDbContext db) : ControllerBase
             status,
             createdAt,
             actor,
-            BuildDetails(metadata, candidate, eventType));
+            BuildDetails(metadata, candidate, eventType))
+        {
+            SubjectPlayerId = womOnly ? null : playerId
+        };
     }
 
     private static string ByActor(string? actor) => string.IsNullOrWhiteSpace(actor) ? "" : $" by {actor}";
@@ -628,7 +633,12 @@ public record ActivityEventDto(
     string Status,
     DateTimeOffset CreatedAt,
     string? Actor,
-    IReadOnlyList<ActivityDetailDto> Details);
+    IReadOnlyList<ActivityDetailDto> Details)
+{
+    // PlayerId is the persisted owner FK retained for legacy wire compatibility.
+    // Only SubjectPlayerId identifies a player profile for the displayed subject.
+    public int? SubjectPlayerId { get; init; }
+}
 
 public record ActivityDetailDto(string Label, string Value);
 

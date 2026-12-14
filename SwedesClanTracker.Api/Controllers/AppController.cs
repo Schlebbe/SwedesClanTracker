@@ -1,8 +1,9 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using SwedesClanTracker.Api.Services;
 using SwedesClanTracker.Core;
 
 namespace SwedesClanTracker.Api.Controllers;
@@ -88,12 +89,14 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
                 x.Id,
                 x.EventType,
                 x.CreatedAt,
+                x.MetadataJson,
                 Player = db.Players.Where(p => p.Id == x.PlayerId).Select(p => p.Username).FirstOrDefault()
             })
             .ToListAsync(ct);
 
         var meaningful = meaningfulChanges
-            .Select(x => ToMeaningfulChange(x.Id, x.EventType, x.Player, x.CreatedAt, now))
+            .Select(x => ToMeaningfulChange(x.Id, x.EventType,
+                WomOnlySubject.TryRead(x.EventType, x.MetadataJson, out var name) ? name : x.Player, x.CreatedAt, now))
             .Where(x => x is not null)
             .Take(6)
             .Cast<HomeMeaningfulChangeDto>()
@@ -331,16 +334,12 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
         var hasRankMismatch = await db.LifecycleEvents
             .AnyAsync(x => x.PlayerId == id && x.EventType == "WOM_RANK_MISMATCH_REQUIRED" && x.Status == "OPEN", ct);
 
-        var recentEvents = await db.LifecycleEvents
-            .Where(x => x.PlayerId == id && x.EventType != AppStatusConstants.EventType)
-            .OrderByDescending(x => x.CreatedAt)
-            .Take(8)
-            .Select(x => new PlayerProfileRecentEventDto(
-                x.Id,
-                HumanizeEventType(x.EventType),
-                x.CreatedAt,
-                HumanizeAge(DateTimeOffset.UtcNow - x.CreatedAt)))
-            .ToArrayAsync(ct);
+        var history = await WomOnlySubject.PlayerHistoryAsync(db, id, 8, ct);
+        var recentEvents = history.Select(x => new PlayerProfileRecentEventDto(
+            x.Id,
+            HumanizeEventType(x.EventType),
+            x.CreatedAt,
+            HumanizeAge(DateTimeOffset.UtcNow - x.CreatedAt))).ToArray();
 
         var openCases = new List<PlayerProfileOpenCaseDto>();
         if (player.Status is "NEW_PENDING_REVIEW" or "MISSING_PENDING_REVIEW" or "MERGE_SUGGESTED")
@@ -403,7 +402,10 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
         foreach (var item in events)
         {
             var metadata = ReadMetadata(item.MetadataJson);
-            var projection = ToClanLogProjection(item.EventType, item.Player, metadata);
+            var player = WomOnlySubject.TryRead(item.EventType, item.MetadataJson, out var name)
+                ? name ?? "Unknown subject"
+                : item.Player;
+            var projection = ToClanLogProjection(item.EventType, player, metadata);
             if (projection is null)
             {
                 continue;

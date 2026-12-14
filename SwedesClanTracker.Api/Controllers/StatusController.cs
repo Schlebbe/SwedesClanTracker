@@ -2,6 +2,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using SwedesClanTracker.Api.Services;
 using SwedesClanTracker.Core;
 
 namespace SwedesClanTracker.Api.Controllers;
@@ -134,7 +135,9 @@ public class StatusController(TrackerDbContext db) : ControllerBase
         DateTimeOffset now)
     {
         var metadata = ReadMetadata(metadataJson);
-        var currentPlayer = player ?? Pick(metadata, "Username", "Player", "NewPlayer");
+        var currentPlayer = WomOnlySubject.TryRead(eventType, metadataJson, out var name)
+            ? name
+            : player ?? Pick(metadata, "Username", "Player", "NewPlayer");
         var age = Math.Max(0, (int)(now - createdAt).TotalSeconds);
         return new LiveStatusDto(
             "Recent Event",

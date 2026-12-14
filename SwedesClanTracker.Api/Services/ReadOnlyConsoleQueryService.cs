@@ -207,13 +207,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             .Select(x => new ConsoleOpenCaseResponse(x.CaseId, x.Family, x.State, x.Summary, x.OpenedAt))
             .ToArray();
 
-        var events = await db.LifecycleEvents
-            .AsNoTracking()
-            .Where(x => x.PlayerId == playerId && x.EventType != AppStatusConstants.EventType)
-            .OrderByDescending(x => x.CreatedAt)
-            .ThenByDescending(x => x.Id)
-            .Take(40)
-            .ToListAsync(ct);
+        var events = await WomOnlySubject.PlayerHistoryAsync(db, playerId, 40, ct);
 
         var lifecycle = events.Select(x => ToLifecycleEvent(x, player.Username, cases)).ToArray();
         return new ConsoleProfileResponse(
@@ -317,7 +311,9 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         {
             var metadata = ReadMetadata(x.MetadataJson);
             var family = x.EventType == "WOM_ONLY_IGNORED" ? "wom-only" : "wom-rank-mismatch";
-            var subject = Pick(metadata, "Username", "Player") ?? "Unknown subject";
+            var subject = WomOnlySubject.TryRead(x.EventType, x.MetadataJson, out var name)
+                ? name ?? "Unknown subject"
+                : Pick(metadata, "Username", "Player") ?? "Unknown subject";
             var action = new ConsoleActionDescriptorResponse(
                 "resume",
                 "Resume tracking",
@@ -586,7 +582,8 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         var byId = players.ToDictionary(x => x.Id);
         var byUsername = players
             .GroupBy(x => UsernameRules.NormalizeUsername(x.Username), StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase);
+            .Where(group => group.Key.Length > 0 && group.Count() == 1)
+            .ToDictionary(group => group.Key, group => group.Single(), StringComparer.OrdinalIgnoreCase);
         var events = await db.LifecycleEvents
             .AsNoTracking()
             .Where(x => x.Status == "OPEN" && (ReviewEventTypes.Contains(x.EventType) || x.EventType == "NEW_PLAYER"))
@@ -745,12 +742,16 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
     {
         var metadata = ReadMetadata(lifecycle.MetadataJson);
         var family = FamilyForEvent(lifecycle.EventType);
-        var subjectName = Pick(metadata, "NewUsername", "Username", "Player", "NewPlayer") ??
-            (byId.TryGetValue(lifecycle.PlayerId, out var player) ? player.Username : "Unknown subject");
+        var womOnly = WomOnlySubject.TryRead(lifecycle.EventType, lifecycle.MetadataJson, out var name);
+        var subjectName = womOnly ? name ?? "Unknown subject"
+            : Pick(metadata, "NewUsername", "Username", "Player", "NewPlayer") ??
+              (byId.TryGetValue(lifecycle.PlayerId, out var player) ? player.Username : "Unknown subject");
         int? subjectPlayerId = null;
-        if (lifecycle.EventType == "WOM_ONLY_ACTION_REQUIRED")
+        if (womOnly)
         {
-            if (byUsername.TryGetValue(UsernameRules.NormalizeUsername(subjectName), out var womPlayer))
+            // Preserve a unique current match for review precedence only. History
+            // cannot be attributed retroactively because a name can be reused.
+            if (name != null && byUsername.TryGetValue(UsernameRules.NormalizeUsername(name), out var womPlayer))
             {
                 subjectPlayerId = womPlayer.Id;
             }
@@ -971,7 +972,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
     private static IEnumerable<LifecycleEvent> CurrentReviewEvents(IEnumerable<LifecycleEvent> newestFirst) =>
         newestFirst.Where(x => x.Status == "OPEN" && ReviewEventTypes.Contains(x.EventType))
             .GroupBy(x => x.EventType)
-            .SelectMany(group => group.DistinctBy(ResolveSubjectKey));
+            .SelectMany(group => group.DistinctBy(ResolveSubjectKey, StringComparer.OrdinalIgnoreCase));
 
     private async Task<ConsoleActivityEventResponse[]> ProjectActivityAsync(
         List<LifecycleEvent> events, bool hasUpperBound, CancellationToken ct)
@@ -1012,7 +1013,9 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         var family = FamilyForEvent(lifecycle.EventType);
         var caseId = hasLiveCase ? CaseIdForEvent(lifecycle, family) : null;
         var actor = Pick(metadata, "HandledBy", "RequestedBy", "User", "IgnoredBy");
-        var observation = ObservationForEvent(lifecycle.EventType, username, metadata, candidate);
+        var womOnly = WomOnlySubject.TryRead(lifecycle.EventType, lifecycle.MetadataJson, out var subject);
+        if (womOnly) username = subject;
+        var observation = ObservationForEvent(lifecycle.EventType, womOnly ? subject ?? "Unknown subject" : username, metadata, candidate);
         var evidence = new List<ConsoleEvidenceResponse>
         {
             new("Observation", observation, "observed", lifecycle.CreatedAt),
@@ -1025,7 +1028,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             HumanizeEventType(lifecycle.EventType),
             lifecycle.Status,
             lifecycle.CreatedAt,
-            lifecycle.PlayerId > 0 ? lifecycle.PlayerId : null,
+            !womOnly && lifecycle.PlayerId > 0 ? lifecycle.PlayerId : null,
             username,
             Pick(metadata, "Source", "Channel"),
             Pick(metadata, "CorrelationId", "CorrelationID", "TraceId"),
@@ -1038,8 +1041,9 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
     {
         if (lifecycle.EventType == "WOM_ONLY_ACTION_REQUIRED")
         {
-            var metadata = ReadMetadata(lifecycle.MetadataJson);
-            return UsernameRules.NormalizeUsername(Pick(metadata, "Username", "Player") ?? $"anchor:{lifecycle.PlayerId}");
+            WomOnlySubject.TryRead(lifecycle.EventType, lifecycle.MetadataJson, out var name);
+            var key = UsernameRules.NormalizeUsername(name ?? "");
+            return key.Length == 0 ? $"event:{lifecycle.Id}" : $"name:{key}";
         }
         return $"player:{lifecycle.PlayerId}";
     }
