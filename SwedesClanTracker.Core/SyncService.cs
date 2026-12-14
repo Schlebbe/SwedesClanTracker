@@ -6,7 +6,7 @@ namespace SwedesClanTracker.Core;
 public interface ITrackerSyncService
 {
     Task<IReadOnlyList<int>> SyncRosterAndQueueAsync(CancellationToken ct, ISet<int>? newlyDiscovered = null);
-    Task ProcessPlayerAsync(int playerId, CancellationToken ct);
+    Task ProcessPlayerAsync(int playerId, CancellationToken ct, int[]? priorityRequestIds = null);
 }
 
 public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient, IWiseOldManClient wiseOldManClient) : ITrackerSyncService
@@ -470,15 +470,28 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
         });
     }
 
-    public async Task ProcessPlayerAsync(int playerId, CancellationToken ct)
+    public async Task ProcessPlayerAsync(int playerId, CancellationToken ct, int[]? priorityRequestIds = null)
     {
+        // A direct notification and roster recovery can refer to the same request.
+        // Never repeat work for a completed or transferred request, or acknowledge
+        // another /update that arrived while this job was running.
+        List<LifecycleEvent> requests = [];
+        if (priorityRequestIds is { Length: > 0 })
+        {
+            requests = await db.LifecycleEvents
+                .Where(x => priorityRequestIds.Contains(x.Id) && x.PlayerId == playerId &&
+                    x.EventType == "PRIORITY_UPDATE_REQUEST" && x.Status == "OPEN")
+                .ToListAsync(ct);
+            if (requests.Count == 0) return;
+        }
+
         var player = await db.Players.FirstOrDefaultAsync(x => x.Id == playerId, ct);
         if (player is null) return;
-        var renameRecheckRequested = player.Status == PlayerStatus.ACTIVE &&
-            await db.LifecycleEvents.AnyAsync(x =>
-                x.PlayerId == player.Id &&
-                x.EventType == RenameReviewEventTypes.RecheckRequested &&
-                x.Status == "OPEN", ct);
+        List<LifecycleEvent> rechecks = player.Status == PlayerStatus.ACTIVE
+            ? await db.LifecycleEvents.Where(x => x.PlayerId == player.Id &&
+                x.EventType == RenameReviewEventTypes.RecheckRequested && x.Status == "OPEN").ToListAsync(ct)
+            : [];
+        var renameRecheckRequested = rechecks.Count != 0;
         var stats = await templeClient.GetPlayerStatsAsync(player.Username, ct);
         if (stats is null) return;
         var apiPets = await templeClient.GetPetsAsync(player.Username, ct);
@@ -540,7 +553,7 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
                 DetectedAt = syncedAt
             }, ct);
             // Save the warning before returning; candidate stats and pets are still local.
-            await db.SaveChangesAsync(ct);
+            await SaveOutcomeAsync();
             return;
         }
 
@@ -618,16 +631,13 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
                 await CloseOpenLifecycleEventsAsync(player.Id, ct, "NEW_PLAYER", "MERGE_SUGGESTED", "MERGE_ACTION_REQUIRED");
             }
 
-            if (renameRecheckRequested)
-            {
-                await CloseOpenLifecycleEventsAsync(player.Id, ct, RenameReviewEventTypes.RecheckRequested);
-            }
+            foreach (var recheck in rechecks) recheck.Status = "DONE";
         }
 
         // Removed identities can still supply recovery history, but not new promotions.
         if (player.Status == PlayerStatus.REMOVED_CONFIRMED)
         {
-            await db.SaveChangesAsync(ct);
+            await SaveOutcomeAsync();
             return;
         }
 
@@ -679,7 +689,15 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
             });
         }
 
-        await db.SaveChangesAsync(ct);
+        await SaveOutcomeAsync();
+
+        async Task SaveOutcomeAsync()
+        {
+            // Accepted stats (or a rejected sample's warning) and the request
+            // acknowledgement commit together. No stats or exceptions leave it OPEN.
+            foreach (var request in requests) request.Status = "DONE";
+            await db.SaveChangesAsync(ct);
+        }
     }
 
     private static string? NormalizeObservedWomRole(string? womRole) =>

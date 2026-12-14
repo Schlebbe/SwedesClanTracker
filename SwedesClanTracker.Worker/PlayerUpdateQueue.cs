@@ -4,11 +4,11 @@ namespace SwedesClanTracker.Worker;
 
 public interface IPlayerUpdateQueue
 {
-    void EnqueueFront(int playerId);
-    void EnqueueMissingPriority(int playerId);
+    void EnqueueFront(int playerId, int? requestId = null);
+    void EnqueueMissingPriority(int playerId, int? requestId = null);
     void EnqueueBack(int playerId);
     void SetRosterDiscoveries(IReadOnlyCollection<int> playerIds);
-    bool TryDequeue(out int playerId);
+    bool TryDequeue(out int playerId, out int[] priorityRequestIds);
     Task WaitForItemAsync(TimeSpan timeout, CancellationToken ct);
 }
 
@@ -21,6 +21,7 @@ public class PlayerUpdateQueue : IPlayerUpdateQueue
     private readonly LinkedList<int> _missingQueue = new();
     private readonly LinkedList<int> _normalQueue = new();
     private readonly Dictionary<int, QueueTier> _set = [];
+    private readonly Dictionary<int, HashSet<int>> _priorityRequests = [];
     private readonly object _lock = new();
     // Readiness belongs to the queue, not to individual inserts or priority upgrades.
     private TaskCompletionSource _notEmpty = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -32,14 +33,14 @@ public class PlayerUpdateQueue : IPlayerUpdateQueue
         Normal
     }
 
-    public void EnqueueFront(int playerId)
+    public void EnqueueFront(int playerId, int? requestId = null)
     {
-        Enqueue(playerId, QueueTier.Manual);
+        Enqueue(playerId, QueueTier.Manual, requestId);
     }
 
-    public void EnqueueMissingPriority(int playerId)
+    public void EnqueueMissingPriority(int playerId, int? requestId = null)
     {
-        Enqueue(playerId, QueueTier.Missing);
+        Enqueue(playerId, QueueTier.Missing, requestId);
     }
 
     public void EnqueueBack(int playerId)
@@ -56,10 +57,18 @@ public class PlayerUpdateQueue : IPlayerUpdateQueue
         }
     }
 
-    private void Enqueue(int playerId, QueueTier tier)
+    private void Enqueue(int playerId, QueueTier tier, int? requestId = null)
     {
         lock (_lock)
         {
+            // Coalesce duplicate notifications, not the durable requests they represent.
+            if (requestId.HasValue)
+            {
+                if (!_priorityRequests.TryGetValue(playerId, out var ids))
+                    _priorityRequests[playerId] = ids = [];
+                ids.Add(requestId.Value);
+            }
+
             if (_set.TryGetValue(playerId, out var existingTier))
             {
                 if (existingTier == tier) return;
@@ -83,29 +92,38 @@ public class PlayerUpdateQueue : IPlayerUpdateQueue
         }
     }
 
-    public bool TryDequeue(out int playerId)
+    public bool TryDequeue(out int playerId) => TryDequeue(out playerId, out _);
+
+    public bool TryDequeue(out int playerId, out int[] priorityRequestIds)
     {
         lock (_lock)
         {
-            if (TryDequeueFrom(_manualQueue, out playerId)) return true;
-            if (_normalQueue.Count == 0) return TryDequeueFrom(_missingQueue, out playerId);
-
-            // Count attempts across roster refills, even if a provider fails after dequeue.
-            if (_reviewsWhileNormalWaiting < MaxReviewsWhileNormalWaiting &&
-                TryDequeueFrom(_missingQueue, out playerId))
-            {
-                _reviewsWhileNormalWaiting++;
-                return true;
-            }
-
-            // A new name may lose rename eligibility on the next roster. Give only
-            // this pass's discoveries their first attempt, without forgiving the normal turn.
-            if (_rosterDiscoveries.Count != 0 && TryDequeueFrom(_missingQueue, out playerId, discoveryOnly: true))
-                return true;
-
-            _reviewsWhileNormalWaiting = 0;
-            return TryDequeueFrom(_normalQueue, out playerId);
+            var dequeued = TryDequeuePlayer(out playerId);
+            priorityRequestIds = dequeued && _priorityRequests.Remove(playerId, out var ids) ? ids.ToArray() : [];
+            return dequeued;
         }
+    }
+
+    private bool TryDequeuePlayer(out int playerId)
+    {
+        if (TryDequeueFrom(_manualQueue, out playerId)) return true;
+        if (_normalQueue.Count == 0) return TryDequeueFrom(_missingQueue, out playerId);
+
+        // Count attempts across roster refills, even if a provider fails after dequeue.
+        if (_reviewsWhileNormalWaiting < MaxReviewsWhileNormalWaiting &&
+            TryDequeueFrom(_missingQueue, out playerId))
+        {
+            _reviewsWhileNormalWaiting++;
+            return true;
+        }
+
+        // A new name may lose rename eligibility on the next roster. Give only
+        // this pass's discoveries their first attempt, without forgiving the normal turn.
+        if (_rosterDiscoveries.Count != 0 && TryDequeueFrom(_missingQueue, out playerId, discoveryOnly: true))
+            return true;
+
+        _reviewsWhileNormalWaiting = 0;
+        return TryDequeueFrom(_normalQueue, out playerId);
     }
 
     private bool TryDequeueFrom(LinkedList<int> queue, out int playerId, bool discoveryOnly = false)

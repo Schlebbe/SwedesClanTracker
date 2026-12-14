@@ -14,7 +14,7 @@ using SwedesClanTracker.Worker;
 
 namespace SwedesClanTracker.Core.Tests;
 
-public sealed class DiscordMissingActionBehaviorTests
+public sealed partial class DiscordMissingActionBehaviorTests
 {
     [Theory]
     [InlineData("temple", "add")]
@@ -1763,7 +1763,8 @@ public sealed class DiscordMissingActionBehaviorTests
         Assert.Equal(present ? status : PlayerStatus.MISSING_PENDING_REVIEW, persisted.Status);
         Assert.Equal(present ? 2 : 3, await db.Players.CountAsync());
         var events = await db.LifecycleEvents.Where(x => x.PlayerId == player.Id).ToListAsync();
-        Assert.Equal(2, events.Count(x => x.EventType == "PRIORITY_UPDATE_REQUEST" && x.Status == "DONE"));
+        // The fake returns no stats: a present player still needs a retry.
+        Assert.Equal(2, events.Count(x => x.EventType == "PRIORITY_UPDATE_REQUEST" && x.Status == (present ? "OPEN" : "DONE")));
         Assert.All(originalReviews, id => Assert.Equal("OPEN", events.Single(x => x.Id == id).Status));
         foreach (var type in new[] { "MISSING_IN_ROSTER", "TEMPLE_MISSING_ACTION_REQUIRED" })
         {
@@ -1821,8 +1822,9 @@ public sealed class DiscordMissingActionBehaviorTests
         var target = await db.Players.SingleAsync(x => x.Username == expected);
         Assert.Contains(expected, response);
         Assert.Equal(1, http.RequestCount);
-        Assert.True(queue.TryDequeue(out var queuedId));
+        Assert.True(queue.TryDequeue(out var queuedId, out var requestIds));
         Assert.Equal(target.Id, queuedId);
+        Assert.Equal(Assert.Single(rows, x => x.EventType == "PRIORITY_UPDATE_REQUEST").Id, Assert.Single(requestIds));
         Assert.Equal(2, rows.Count);
         foreach (var type in new[] { "PRIORITY_UPDATE_REQUEST", RenameReviewEventTypes.RecheckRequested })
         {
@@ -1855,7 +1857,7 @@ public sealed class DiscordMissingActionBehaviorTests
             // The first player lookup occurs after processing the priority batch
             // and the subsequent regular roster sync. Don't depend on a sleep.
             var firstLookup = await roster.FirstLookup.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            Assert.Equal("DONE", request.Status);
+            Assert.Equal(firstLookup == old.Username ? "OPEN" : "DONE", request.Status);
             return firstLookup;
         }
         finally

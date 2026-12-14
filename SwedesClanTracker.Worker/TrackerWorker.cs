@@ -7,11 +7,14 @@ public class TrackerWorker(
     IServiceScopeFactory scopeFactory,
     IPlayerUpdateQueue queue,
     AppStatusReporter statusReporter,
-    ILogger<TrackerWorker> logger) : BackgroundService
+    ILogger<TrackerWorker> logger,
+    TimeProvider? timeProvider = null) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var nextRosterSyncUtc = DateTimeOffset.UtcNow;
+        var clock = timeProvider ?? TimeProvider.System;
+        var nextRosterSyncUtc = clock.GetUtcNow();
+        var attemptedRequests = new HashSet<int>();
         await statusReporter.ReportAsync("Tracker", "Starting", "Tracker worker is starting.", stoppingToken);
 
         while (!stoppingToken.IsCancellationRequested)
@@ -28,13 +31,14 @@ public class TrackerWorker(
                 var callsPerMinute = Math.Max(1, config.GetValue<int?>("Tracker:TempleApiCallsPerMinute") ?? 5);
                 var playerDelay = TimeSpan.FromSeconds((60d / callsPerMinute) * 2d);
 
-                if (DateTimeOffset.UtcNow >= nextRosterSyncUtc)
+                if (clock.GetUtcNow() >= nextRosterSyncUtc)
                 {
                     await statusReporter.ReportAsync("Tracker", "Syncing roster", "Checking the Temple roster and queueing player updates.", stoppingToken);
                     var priorityRequests = await db.LifecycleEvents
                         .Where(x => x.EventType == "PRIORITY_UPDATE_REQUEST" && x.Status == "OPEN")
                         .OrderBy(x => x.CreatedAt)
                         .ToListAsync(stoppingToken);
+                    attemptedRequests.IntersectWith(priorityRequests.Select(x => x.Id));
                     var openMergeReviews = await MergeReviewPolicy.GetOpenReferencesAsync(db, stoppingToken);
                     HashSet<string>? rosterSet = null;
                     foreach (var req in priorityRequests)
@@ -67,15 +71,19 @@ public class TrackerWorker(
                                     "PRIORITY_UPDATE_REQUEST",
                                     stoppingToken);
                             }
-                            else if (player.Status is PlayerStatus.MISSING_PENDING_REVIEW or PlayerStatus.NEW_PENDING_REVIEW)
-                            {
-                                queue.EnqueueMissingPriority(player.Id);
-                            }
                             else
                             {
-                                queue.EnqueueFront(player.Id);
+                                // Recover interrupted /update work. Repeated failures must
+                                // share fair review turns rather than always jump the line.
+                                if (attemptedRequests.Contains(req.Id) ||
+                                    player.Status is PlayerStatus.MISSING_PENDING_REVIEW or PlayerStatus.NEW_PENDING_REVIEW)
+                                    queue.EnqueueMissingPriority(player.Id, req.Id);
+                                else
+                                    queue.EnqueueFront(player.Id, req.Id);
+                                continue;
                             }
                         }
+                        // A missing player or absent roster member has no stats job.
                         req.Status = "DONE";
                     }
                     if (priorityRequests.Count > 0)
@@ -86,10 +94,10 @@ public class TrackerWorker(
                     var queued = await QueueRosterAsync(sync, db, queue, stoppingToken);
                     logger.LogInformation("Queued {Count} players for sync", queued);
                     await statusReporter.ReportAsync("Tracker", "Roster synced", $"Queued {queued} players for sync.", stoppingToken, new { QueuedPlayers = queued });
-                    nextRosterSyncUtc = DateTimeOffset.UtcNow.AddMinutes(1);
+                    nextRosterSyncUtc = clock.GetUtcNow().AddMinutes(1);
                 }
 
-                if (queue.TryDequeue(out var playerId))
+                if (queue.TryDequeue(out var playerId, out var requestIds))
                 {
                     var username = await db.Players
                         .Where(x => x.Id == playerId)
@@ -103,18 +111,19 @@ public class TrackerWorker(
                         string.IsNullOrWhiteSpace(username) ? $"Syncing player #{playerId}." : $"Syncing {username}.",
                         stoppingToken,
                         new { PlayerId = playerId, Username = username });
-                    await sync.ProcessPlayerAsync(playerId, stoppingToken);
+                    attemptedRequests.UnionWith(requestIds);
+                    await sync.ProcessPlayerAsync(playerId, stoppingToken, requestIds);
                     await Task.Delay(playerDelay, stoppingToken);
                     continue;
                 }
 
-                var wait = nextRosterSyncUtc - DateTimeOffset.UtcNow;
+                var wait = nextRosterSyncUtc - clock.GetUtcNow();
                 await statusReporter.ReportAsync("Tracker", "Waiting", "Waiting for the next roster sync or queued player.", stoppingToken, new { NextRosterSyncUtc = nextRosterSyncUtc });
                 await queue.WaitForItemAsync(wait, stoppingToken);
             }
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {
-                var failureNow = DateTimeOffset.UtcNow;
+                var failureNow = clock.GetUtcNow();
                 if (ex is WiseOldManRateLimitException rateLimit)
                 {
                     var retryDelay = rateLimit.RetryAfterUtc - failureNow;

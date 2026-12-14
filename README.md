@@ -257,6 +257,8 @@ Discord only needs outbound internet access from the Pi. No inbound Discord fire
   - HTTP 402 from pets endpoint is ignored
 - Player refresh scheduling:
   - Manual-front requests run first. `/update` for missing or new players uses the review queue instead.
+  - Discord saves each accepted request before signaling the queue. The single tracker worker recovers OPEN requests on its next roster pass; notifications for the same player can share a fetch. Only the requests picked up for that attempt are acknowledged with its saved stats or contamination warning. Missing members finish with missing-review handling instead.
+  - No stats, cancellation or a failed save leave the request OPEN. After its first attempt a retry uses a review turn, not manual priority. A restart can repeat a provider read; remote calls are not exactly-once.
   - While normal syncs are waiting, give them a turn after two review attempts. Roster refills and manual interruptions do not restart that count.
   - Exception: a newly discovered name can lose rename eligibility at the next roster check. When a normal turn is due, first try this pass's remaining discoveries in order, then take the owed normal turn. A retry or repeated NEW status does not renew the exception.
   - Otherwise each queue runs oldest queued first, without waiting for the other. The queue is process-local; sustained manual requests or new discoveries can still delay normal refreshes.

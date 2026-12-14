@@ -9187,29 +9187,24 @@ public class DiscordPromotionBotWorker(
 
         if (wasActive && inTemple is true)
         {
-            var hasOpenRenameRecheck = await updateDb.LifecycleEvents.AnyAsync(x =>
-                x.PlayerId == foundPlayer.Id &&
-                x.EventType == RenameReviewEventTypes.RecheckRequested &&
-                x.Status == "OPEN");
-            if (!hasOpenRenameRecheck)
+            // One marker per accepted command. A request accepted while an
+            // earlier lookup is running must retain its own rename recheck.
+            updateDb.LifecycleEvents.Add(new LifecycleEvent
             {
-                updateDb.LifecycleEvents.Add(new LifecycleEvent
+                PlayerId = foundPlayer.Id,
+                EventType = RenameReviewEventTypes.RecheckRequested,
+                MetadataJson = JsonUtil.Serialize(new
                 {
-                    PlayerId = foundPlayer.Id,
-                    EventType = RenameReviewEventTypes.RecheckRequested,
-                    MetadataJson = JsonUtil.Serialize(new
-                    {
-                        Player = foundPlayer.Username,
-                        RequestedBy = requestedBy,
-                        Source = "discord-slash-update"
-                    }),
-                    Status = "OPEN",
-                    CreatedAt = DateTimeOffset.UtcNow
-                });
-            }
+                    Player = foundPlayer.Username,
+                    RequestedBy = requestedBy,
+                    Source = "discord-slash-update"
+                }),
+                Status = "OPEN",
+                CreatedAt = DateTimeOffset.UtcNow
+            });
         }
 
-        updateDb.LifecycleEvents.Add(new LifecycleEvent
+        var request = new LifecycleEvent
         {
             PlayerId = foundPlayer.Id,
             EventType = "PRIORITY_UPDATE_REQUEST",
@@ -9221,10 +9216,13 @@ public class DiscordPromotionBotWorker(
             }),
             Status = "OPEN",
             CreatedAt = DateTimeOffset.UtcNow
-        });
+        };
+        updateDb.LifecycleEvents.Add(request);
         await updateDb.SaveChangesAsync();
-        if (foundPlayer.Status is PlayerStatus.MISSING_PENDING_REVIEW or PlayerStatus.NEW_PENDING_REVIEW) queue.EnqueueMissingPriority(foundPlayer.Id);
-        else queue.EnqueueFront(foundPlayer.Id);
+        if (foundPlayer.Status is PlayerStatus.MISSING_PENDING_REVIEW or PlayerStatus.NEW_PENDING_REVIEW)
+            queue.EnqueueMissingPriority(foundPlayer.Id, request.Id);
+        else
+            queue.EnqueueFront(foundPlayer.Id, request.Id);
 
         return foundPlayer.Status is PlayerStatus.MISSING_PENDING_REVIEW or PlayerStatus.NEW_PENDING_REVIEW
             ? $"`{foundPlayer.Username}` was queued as high-priority review."
