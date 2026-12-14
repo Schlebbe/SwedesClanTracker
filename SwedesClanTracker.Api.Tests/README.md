@@ -1,7 +1,9 @@
 # HTTP contract checks
 
-The normal API suite checks startup authentication validation and that the isolated
-host has no default database or outbound client. The real HTTP case is opt-in.
+The normal API suite checks that missing, blank or example credentials stop
+startup before database resolution and that custom values are preserved.
+The isolated host has no default database or outbound client. The real HTTP
+case is opt-in.
 Use the [disposable PostgreSQL 18 prerequisites](../SwedesClanTracker.Core.Tests/Postgres/README.md)
 and a non-elevated Windows PowerShell session at the repository root:
 
@@ -15,7 +17,7 @@ try {
 }
 ```
 
-Expect **three passes and no skips**. Kestrel listens on an ephemeral IPv4 loopback
+Expect **24 passes and no skips**. Kestrel listens on an ephemeral IPv4 loopback
 port. The test uses the API's actual service setup, startup migration, cookie
 middleware, routes and controllers. It checks signed-out 401s, login and session,
 dashboard, the legacy run-once `queued` count, filtered console roster and logout.

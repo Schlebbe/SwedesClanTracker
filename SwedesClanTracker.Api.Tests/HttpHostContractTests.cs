@@ -38,16 +38,63 @@ public sealed class HttpHostContractTests
         Assert.Throws<InvalidOperationException>(() => factory.CreateClient());
     }
 
-    [Fact]
-    public async Task Startup_requires_both_auth_settings_even_when_the_environment_might_supply_them()
+    [Theory]
+    [InlineData("", "")]
+    [InlineData("CHANGE_ME", "CHANGE_ME")]
+    [InlineData("YOUR_ADMIN_USER", "YOUR_ADMIN_PASS")]
+    public async Task Startup_rejects_both_invalid_auth_settings(string username, string password)
     {
-        await using var app = IsolatedBuilder(new LoginRequest("", "")).Build();
+        await using var app = IsolatedBuilder(new LoginRequest(username, password)).Build();
         var validator = app.Services.GetRequiredService<IStartupValidator>();
         var error = Assert.Throws<OptionsValidationException>(validator.Validate);
 
         Assert.Equal(typeof(AuthOptions), error.OptionsType);
         Assert.Contains(error.Failures, failure => failure.Contains("Auth:Username"));
         Assert.Contains(error.Failures, failure => failure.Contains("Auth:Password"));
+    }
+
+    public static TheoryData<string, string?> InvalidAuthSettings()
+    {
+        string?[] invalidValues =
+        [
+            null, "", " \t ",
+            "CHANGE_ME", "YOUR_ADMIN_USER", "YOUR_ADMIN_PASS",
+            " Change_Me\t", " your_Admin_User ", "\tYOUR_admin_Pass "
+        ];
+        var cases = new TheoryData<string, string?>();
+        foreach (var value in invalidValues)
+        {
+            cases.Add("Auth:Username", value);
+            cases.Add("Auth:Password", value);
+        }
+        return cases;
+    }
+
+    [Theory]
+    [MemberData(nameof(InvalidAuthSettings))]
+    public async Task ConfigureApp_rejects_invalid_auth_before_resolving_the_database(string key, string? value)
+    {
+        var settings = AuthSettings(Credentials());
+        if (value is null) settings.Remove(key);
+        else settings[key] = value;
+
+        // No TrackerDbContext is registered: reaching the migration would throw a service resolution error.
+        await using var app = IsolatedBuilder(settings).Build();
+        var error = Assert.Throws<OptionsValidationException>(() => Program.ConfigureApp(app));
+
+        Assert.Equal(typeof(AuthOptions), error.OptionsType);
+        Assert.Equal($"{key} must be set to a non-placeholder value.", Assert.Single(error.Failures));
+    }
+
+    [Fact]
+    public async Task Custom_credentials_are_preserved_verbatim_even_when_they_contain_example_text()
+    {
+        var credentials = new LoginRequest("  Change_Me-User ", $" Your_Admin_Pass:{Credentials().Password} ");
+        await using var app = IsolatedBuilder(credentials).Build();
+
+        var auth = app.Services.GetRequiredService<IOptions<AuthOptions>>().Value;
+        Assert.Equal(credentials.Username, auth.Username);
+        Assert.Equal(credentials.Password, auth.Password);
     }
 
     [PostgresFact]
@@ -144,7 +191,15 @@ public sealed class HttpHostContractTests
     private static LoginRequest Credentials() =>
         new("contract-user", Convert.ToHexString(RandomNumberGenerator.GetBytes(32)));
 
-    private static WebApplicationBuilder IsolatedBuilder(LoginRequest credentials)
+    private static Dictionary<string, string?> AuthSettings(LoginRequest credentials) => new()
+    {
+        ["Auth:Username"] = credentials.Username, ["Auth:Password"] = credentials.Password
+    };
+
+    private static WebApplicationBuilder IsolatedBuilder(LoginRequest credentials) =>
+        IsolatedBuilder(AuthSettings(credentials));
+
+    private static WebApplicationBuilder IsolatedBuilder(Dictionary<string, string?> settings)
     {
         // No appsettings, user secrets, host-supplied URLs, connection strings or provider settings.
         var builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions
@@ -153,10 +208,7 @@ public sealed class HttpHostContractTests
             EnvironmentName = "ContractTest"
         });
         builder.Configuration.Sources.Clear();
-        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
-        {
-            ["Auth:Username"] = credentials.Username, ["Auth:Password"] = credentials.Password
-        });
+        builder.Configuration.AddInMemoryCollection(settings);
         builder.WebHost.UseKestrelCore().ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
         builder.Services.AddRouting();
         builder.Services.AddDataProtection().AddKeyManagementOptions(options => options.XmlRepository = new MemoryKeys());

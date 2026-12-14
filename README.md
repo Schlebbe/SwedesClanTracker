@@ -25,6 +25,13 @@ do not commit it. The public guide is not a substitute for the brief.
 - Production API bind URL: `http://127.0.0.1:5166`
 - Production dashboard: `nginx` on port `80`, intended for LAN-only access.
 
+## API credentials
+Set both `Auth:Username` and `Auth:Password` before starting the API. On Windows
+and the Pi, the API stops before database migration if either setting is blank
+or matches `CHANGE_ME`, `YOUR_ADMIN_USER` or `YOUR_ADMIN_PASS`. All three examples
+are reserved in both fields so swapping them does not bypass the check. Only
+this check ignores case and surrounding whitespace. Login requires an exact match.
+
 ## Database
 The app uses PostgreSQL everywhere.
 

@@ -50,13 +50,26 @@ public partial class Program
         });
         builder.Services.AddOptions<AuthOptions>()
             .Bind(builder.Configuration.GetSection("Auth"))
-            .Validate(static o => !string.IsNullOrWhiteSpace(o.Username), "Auth:Username must be configured.")
-            .Validate(static o => !string.IsNullOrWhiteSpace(o.Password), "Auth:Password must be configured.")
+            .Validate(static o => IsConfiguredCredential(o.Username), "Auth:Username must be set to a non-placeholder value.")
+            .Validate(static o => IsConfiguredCredential(o.Password), "Auth:Password must be set to a non-placeholder value.")
             .ValidateOnStart();
+    }
+
+    private static bool IsConfiguredCredential(string? value)
+    {
+        // Reject copied or swapped examples in either field without changing the value used at login.
+        var candidate = value?.Trim();
+        return !string.IsNullOrEmpty(candidate)
+            && !candidate.Equals("CHANGE_ME", StringComparison.OrdinalIgnoreCase)
+            && !candidate.Equals("YOUR_ADMIN_USER", StringComparison.OrdinalIgnoreCase)
+            && !candidate.Equals("YOUR_ADMIN_PASS", StringComparison.OrdinalIgnoreCase);
     }
 
     internal static void ConfigureApp(WebApplication app)
     {
+        // ValidateOnStart runs after ConfigureApp. Validate the login options before touching the database.
+        _ = app.Services.GetRequiredService<IOptions<AuthOptions>>().Value;
+
         using (var scope = app.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
