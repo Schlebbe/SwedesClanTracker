@@ -21,6 +21,9 @@ public sealed partial class DiscordMissingActionBehaviorTests
     [InlineData("temple-missing", "successor")]
     [InlineData("wom-missing", "successor")]
     [InlineData("wom-rank", "successor")]
+    [InlineData("temple-missing", "reused")]
+    [InlineData("wom-missing", "reused")]
+    [InlineData("wom-rank", "reused")]
     [InlineData("wom-only", "forbidden")]
     [InlineData("temple-missing", "forbidden")]
     [InlineData("wom-missing", "unknown-channel")]
@@ -36,7 +39,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
             await db.SaveChangesAsync();
             required.PlayerId = next.Id;
         }
-        if (state == "successor")
+        if (state is "successor" or "reused")
         {
             required.Status = "DONE";
             required = new LifecycleEvent
@@ -48,7 +51,6 @@ public sealed partial class DiscordMissingActionBehaviorTests
         if (state == "sdk-null-here")
             post.MetadataJson = JsonUtil.Serialize(new { RequiredEventId = required.Id, ChannelId = 321, DiscordMessageId = 900 });
         await db.SaveChangesAsync();
-        var before = (await ReviewCases.ReadAsync(db, default)).Get(owner.Id)!;
         var discord = new RecoveryDiscord { State = state };
         var wom = new FakeWiseOldManClient(new Dictionary<string, string?>
         {
@@ -57,6 +59,32 @@ public sealed partial class DiscordMissingActionBehaviorTests
         var http = new RecordingHttpClientFactory(kind == "wom-missing" ? [subject] : []);
         await using var provider = BuildProvider(db, wom);
         using var gateway = DiscordRankAuditPrivacyTests.CreateOfflineClient();
+        if (state == "reused")
+        {
+            // A -> B edits A's receipt in place while it is still reachable.
+            var live = new RecoveryDiscord { State = "live" };
+            using var earlier = live.Worker(provider, gateway, http);
+            await InvokePrivateAsync(earlier, poster, CancellationToken.None);
+            Assert.Equal(1, live.OldEdits);
+            Assert.Equal(0, live.Sends);
+            var edited = await db.LifecycleEvents.AsNoTracking().SingleAsync(x => x.EventType == post.EventType);
+            Assert.Equal(post.Id, edited.Id);
+            Assert.True(edited.Id < required.Id);
+            Assert.True(LifecycleMetadataMatcher.HasIntProperty(edited.MetadataJson, "RequiredEventId", required.Id));
+            var prefix = action[..action.LastIndexOf(':')];
+            action = Assert.Single(live.Controls, id => id.StartsWith(prefix));
+
+            // B closes and C opens after access to that old channel is lost.
+            required.Status = "DONE";
+            required = new LifecycleEvent
+            {
+                PlayerId = owner.Id, EventType = required.EventType, MetadataJson = required.MetadataJson
+            };
+            db.Add(required);
+            await db.SaveChangesAsync();
+            db.ChangeTracker.Clear();
+        }
+        var before = (await ReviewCases.ReadAsync(db, default)).Get(owner.Id)!;
         using var worker = discord.Worker(provider, gateway, http);
         var registered = (SlashCommandBuilder)RankWorkerMethod("BuildRequeueCommand").Invoke(null, null)!;
         Assert.Equal("requeue-review-card", registered.Name);
@@ -69,7 +97,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         Assert.Equal(0, discord.Lookups);
         if (kind == "wom-only")
             Assert.Contains("No matching", await DiscordRankAuditPrivacyTests.DispatchRequeueAsync(worker, owner.Username));
-        if (state is "successor" or "moved-anchor" or "sdk-null" or "sdk-null-here")
+        if (state is "successor" or "reused" or "moved-anchor" or "sdk-null" or "sdk-null-here")
         {
             await InvokePrivateAsync(worker, poster, CancellationToken.None);
             Assert.True(discord.Lookups > 0);
@@ -290,6 +318,36 @@ public sealed partial class DiscordMissingActionBehaviorTests
         Assert.NotEmpty(discord.Controls);
         Assert.Equal(1, discord.Sends);
         Assert.Single(await db.LifecycleEvents.Where(e => e.EventType == ReviewCases.ReplacedCard).ToListAsync());
+    }
+
+    [Theory]
+    [InlineData("temple-missing")]
+    [InlineData("wom-missing")]
+    [InlineData("wom-rank")]
+    [InlineData("wom-only")]
+    [InlineData("merge")]
+    public async Task Automatic_requeue_cannot_send_a_replacement_to_a_foreign_guild(string kind)
+    {
+        await using var db = CreateDbContext();
+        var (_, _, original, subject, _, poster) = await SeedRecoveryAsync(db, kind);
+        var data = System.Text.Json.Nodes.JsonNode.Parse(original.MetadataJson)!;
+        data["RequeuedAt"] = DateTimeOffset.UtcNow; // A prior web requeue explicitly retired the receipt.
+        original.MetadataJson = data.ToJsonString();
+        await db.SaveChangesAsync();
+        var discord = new RecoveryDiscord { State = "wrong-destination-guild" };
+        var wom = new FakeWiseOldManClient(new Dictionary<string, string?> { [subject] = kind == "wom-missing" ? null : "Captain" });
+        var http = new RecordingHttpClientFactory(kind == "wom-missing" ? [subject] : []);
+        await using var provider = BuildProvider(db, wom);
+        using var gateway = DiscordRankAuditPrivacyTests.CreateOfflineClient();
+        using var worker = discord.Worker(provider, gateway, http);
+        await InvokePrivateAsync(worker, poster, CancellationToken.None);
+        Assert.Equal(0, discord.Sends);
+        Assert.Equal(original.Id, (await db.LifecycleEvents.AsNoTracking().SingleAsync(x => x.EventType == original.EventType)).Id);
+        // Same pending case, same channel ID, now resolved in the configured guild.
+        discord.State = "live";
+        await InvokePrivateAsync(worker, poster, CancellationToken.None);
+        Assert.Equal(1, discord.Sends);
+        Assert.NotEmpty(discord.Controls);
     }
 
     [Theory]

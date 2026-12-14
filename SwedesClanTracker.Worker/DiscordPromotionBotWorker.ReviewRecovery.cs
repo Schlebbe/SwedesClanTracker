@@ -139,7 +139,9 @@ public partial class DiscordPromotionBotWorker
             if (previousId != required.Id)
             {
                 if (type is not ("TEMPLE_MISSING_DISCORD_POSTED" or "WOM_MISSING_DISCORD_POSTED" or "WOM_RANK_MISMATCH_DISCORD_POSTED") ||
-                    rendered is null || previousId >= post.Id || post.Id >= required.Id ||
+                    // A live edit can reuse an even older receipt row. Both IDs
+                    // must predate the new case, not necessarily each other.
+                    rendered is null || previousId >= required.Id || post.Id >= required.Id ||
                     open.Count(x => x.EventType == required.EventType && x.PlayerId == required.PlayerId) != 1) return;
                 previous = await db.LifecycleEvents.AsNoTracking().SingleOrDefaultAsync(x => x.Id == previousId &&
                     x.PlayerId == required.PlayerId && x.EventType == required.EventType && x.Status == "DONE", ct);
@@ -205,7 +207,8 @@ public partial class DiscordPromotionBotWorker
     }
 
     private bool IsRecoveryChannel(IMessageChannel? channel, ulong id) =>
-        id > 0 && channel is IGuildChannel guild && guild.GuildId == _options.GuildId && channel.Id == id;
+        id > 0 && _options.GuildId > 0 && channel is IGuildChannel guild &&
+        guild.GuildId == _options.GuildId && channel.Id == id;
 
     private static bool IsOwnCard(IMessage? message, ulong id, ulong channel, ulong author) =>
         message is IUserMessage && id > 0 && message.Id == id && message.Channel.Id == channel &&

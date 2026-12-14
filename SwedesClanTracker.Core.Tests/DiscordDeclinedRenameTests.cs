@@ -70,7 +70,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         await db.SaveChangesAsync();
         db.ChangeTracker.Clear();
 
-        var channel = (RenameChannel)DispatchProxy.Create(typeof(Discord.IMessageChannel), typeof(RenameChannel));
+        var channel = (RenameChannel)DispatchProxy.Create(typeof(Discord.ITextChannel), typeof(RenameChannel));
         var clock = new PromotionClock();
         var handled = 0;
         var worker = CreateWorker(provider, http, new DiscordPromotionBotWorkerTestHooks
@@ -79,7 +79,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
             RespondToComponentAsync = (_, text, _) => throw new InvalidOperationException(text),
             UpdateComponentMessageAsync = (_, _) => { handled++; return Task.CompletedTask; }
         });
-        SetWorkerDiscordState(worker, 321);
+        using var gateway = SetOfflineGuild(worker, 321);
         SetField(worker, "_cleanupClock", clock);
 
         Task Step(string name) => InvokePrivateAsync(worker, name, CancellationToken.None);
@@ -228,11 +228,13 @@ public sealed partial class DiscordMissingActionBehaviorTests
             {
                 case "get_Id":
                     return 321UL;
+                case "get_GuildId":
+                    return 123UL;
                 case "SendMessageAsync":
                     var state = new FakeMessageState();
                     var id = nextId++;
                     Live.Add(id, state);
-                    return method.Invoke(CreateFakeMessageChannel(state, 321, id), args);
+                    return method.Invoke(CreateFakeMessageChannel(state, 321, id, guildId: 123), args);
                 case "GetMessageAsync":
                     var lookup = (ulong)args![0]!;
                     if (lookup == FailNextLookup)

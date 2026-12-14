@@ -1155,13 +1155,13 @@ public sealed partial class DiscordMissingActionBehaviorTests
         if (scenario == "replaced") posted.MetadataJson = Metadata(901);
         await db.SaveChangesAsync();
         var state = new FakeMessageState();
-        var channel = CreateFakeMessageChannel(state, 321UL, 900UL);
+        var channel = CreateFakeMessageChannel(state, 321UL, 900UL, guildId: 123);
         await using var provider = BuildProvider(db, new FakeWiseOldManClient());
         var worker = CreateWorker(provider, new RecordingHttpClientFactory(), new DiscordPromotionBotWorkerTestHooks
         {
             ResolveMessageChannelAsync = _ => Task.FromResult<object?>(channel)
         });
-        SetWorkerDiscordState(worker, 321UL);
+        using var gateway = SetOfflineGuild(worker, 321);
         await InvokePrivateAsync(worker, "ProcessReviewCardRequeueRequests", CancellationToken.None);
         Assert.Equal("DONE", request.Status);
         Assert.Equal(scenario == "fresh" ? 1 : 0, state.DeleteCalls);
@@ -1369,7 +1369,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         await using var db = CreateDbContext();
         var (player, required) = await SeedMismatchAsync(db, "Brassican", "Captain");
         var state = new FakeMessageState();
-        var channel = CreateFakeMessageChannel(state, 321UL, 900UL);
+        var channel = CreateFakeMessageChannel(state, 321UL, 900UL, guildId: 123);
         var responses = new List<string>();
         var http = new RecordingHttpClientFactory();
         var wom = new FakeWiseOldManClient();
@@ -1380,7 +1380,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
             RespondToComponentAsync = (_, text, _) => { responses.Add(text); return Task.CompletedTask; },
             UpdateComponentMessageAsync = (_, _) => Task.CompletedTask
         });
-        SetWorkerDiscordState(worker, 321UL);
+        using var gateway = SetOfflineGuild(worker, 321);
         Task Post() => InvokePrivateAsync(worker, "PostWomRankMismatchMessages", CancellationToken.None);
         string[] Button() => Assert.Single(ReadMessageButtons(state.Message!),
             x => x.CustomId.StartsWith("womrank:sync_wom_to_db:")).CustomId.Split(':');
@@ -1403,7 +1403,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
             Assert.Equal(0, wom.Invalidations);
             Assert.Equal("OPEN", required.Status);
             state = new FakeMessageState();
-            channel = CreateFakeMessageChannel(state, 321UL, 901UL);
+            channel = CreateFakeMessageChannel(state, 321UL, 901UL, guildId: 123);
             await Post();
             Assert.Equal(1, state.SendCalls);
             // Equal timestamps must still select the newer post, as CapturePostsAsync does.
@@ -1520,6 +1520,14 @@ public sealed partial class DiscordMissingActionBehaviorTests
         await Assert.IsAssignableFrom<Task>(task);
     }
 
+    private static Discord.WebSocket.DiscordSocketClient SetOfflineGuild(DiscordPromotionBotWorker worker, ulong channelId)
+    {
+        var client = DiscordRankAuditPrivacyTests.CreateOfflineClient();
+        SetField(worker, "_client", client);
+        SetField(worker, "_options", new DiscordBotOptions { ChannelId = channelId, GuildId = 123 });
+        return client;
+    }
+
     private static void SetWorkerDiscordState(DiscordPromotionBotWorker worker, ulong channelId)
     {
         var clientType = Type.GetType("Discord.WebSocket.DiscordSocketClient, Discord.Net.WebSocket")!;
@@ -1528,9 +1536,9 @@ public sealed partial class DiscordMissingActionBehaviorTests
         SetField(worker, "_options", new DiscordBotOptions { ChannelId = channelId });
     }
 
-    private static object CreateFakeMessageChannel(FakeMessageState state, ulong channelId, ulong messageId)
+    private static object CreateFakeMessageChannel(FakeMessageState state, ulong channelId, ulong messageId, ulong guildId = 0)
     {
-        var channelType = Type.GetType("Discord.IMessageChannel, Discord.Net.Core")!;
+        var channelType = guildId == 0 ? typeof(Discord.IMessageChannel) : typeof(Discord.ITextChannel);
         var userMessageType = Type.GetType("Discord.IUserMessage, Discord.Net.Core")!;
         var channel = (FakeMessageChannelProxy)DispatchProxy.Create(channelType, typeof(FakeMessageChannelProxy));
         var message = (FakeUserMessageProxy)DispatchProxy.Create(userMessageType, typeof(FakeUserMessageProxy));
@@ -1538,6 +1546,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         state.Message = message;
         channel.State = state;
         channel.ChannelId = channelId;
+        channel.GuildId = guildId;
         message.State = state;
         message.Channel = channel;
         message.MessageId = messageId;
@@ -1742,11 +1751,13 @@ public sealed partial class DiscordMissingActionBehaviorTests
     {
         public FakeMessageState State { get; set; } = null!;
         public ulong ChannelId { get; set; }
+        public ulong GuildId { get; set; }
 
         protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
         {
             if (targetMethod is null) return null;
             if (targetMethod.Name == "get_Id") return ChannelId;
+            if (targetMethod.Name == "get_GuildId") return GuildId;
             if (targetMethod.Name == "GetMessageAsync")
             {
                 State.GetCalls++;

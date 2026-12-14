@@ -177,7 +177,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         var old = new FakeMessageState();
         var destination = new FakeMessageState();
         var oldChannel = CreateFakeMessageChannel(old, 321, 900);
-        var writableChannel = CreateFakeMessageChannel(destination, 322, 901);
+        var writableChannel = CreateFakeMessageChannel(destination, 322, 901, guildId: 123);
         var denied = DispatchProxy.Create<IMessageChannel, InaccessibleChannel>();
         var blocked = (InaccessibleChannel)denied;
         blocked.Failure = new Discord.Net.HttpException(status, null!, code);
@@ -204,7 +204,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         var original = await db.LifecycleEvents.AsNoTracking().SingleAsync(x => x.EventType == "WOM_RANK_MISMATCH_DISCORD_POSTED");
         var request = await QueueRepostAsync(db, player.Id);
         inaccessible = true;
-        SetWorkerDiscordState(worker, 322);
+        using var gateway = SetOfflineGuild(worker, 322);
         await Tick();
         Assert.Equal(0, destination.SendCalls);
         Assert.Equal(new ulong[] { 900, 900 }, blocked.MessageIds);

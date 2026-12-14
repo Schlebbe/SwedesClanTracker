@@ -6636,6 +6636,7 @@ public partial class DiscordPromotionBotWorker(
                 }
             }
 
+            if (postedEvent is not null && !IsRecoveryChannel(channel, _options.ChannelId)) continue;
             var lease = await TryAcquirePostLeaseAsync(db, ev.PlayerId, $"temple-missing:{ev.Id}", ct);
             if (lease is null) continue;
             var finalizing = false;
@@ -6903,6 +6904,7 @@ public partial class DiscordPromotionBotWorker(
                 }
             }
 
+            if (postedEvent is not null && !IsRecoveryChannel(channel, _options.ChannelId)) continue;
             var lease = await TryAcquirePostLeaseAsync(db, ev.PlayerId, $"wom-missing:{ev.Id}", ct);
             if (lease is null) continue;
             var finalizing = false;
@@ -7197,6 +7199,7 @@ public partial class DiscordPromotionBotWorker(
                 }
             }
 
+            if (latestPostedEvent is not null && !IsRecoveryChannel(channel, _options.ChannelId)) continue;
             var lease = await TryAcquirePostLeaseAsync(db, ev.PlayerId, $"wom-only:{ev.Id}", ct);
             if (lease is null) continue;
             var finalizing = false;
@@ -7454,6 +7457,7 @@ public partial class DiscordPromotionBotWorker(
                 }
             }
 
+            if (postedEvent is not null && !IsRecoveryChannel(channel, _options.ChannelId)) continue;
             var lease = await TryAcquirePostLeaseAsync(db, ev.PlayerId, $"wom-rank-mismatch:{ev.Id}", ct);
             if (lease is null) continue;
             var finalizing = false;
@@ -8595,6 +8599,7 @@ public partial class DiscordPromotionBotWorker(
             await using var tx = transaction;
             if (!current || !await review.IsCurrentAsync(db, ct)) continue;
             var replacement = existing is null && observedPost is not null;
+            if (replacement && !IsRecoveryChannel(channel, _options.ChannelId)) continue;
             if (existing is not null)
             {
                 if (!await CanActivateAsync(db, ev, posted!, existing, newPlayer, ct, review)) continue;
