@@ -6042,12 +6042,6 @@ public class DiscordPromotionBotWorker(
         };
     }
 
-    private static string TrimMessage(string content)
-    {
-        if (content.Length <= 1900) return content;
-        return content[..1900];
-    }
-
     private static bool TryReadDateTimeOffset(JsonElement root, string property, out DateTimeOffset value)
     {
         value = default;
@@ -11784,29 +11778,6 @@ Shows all currently ignored players in:
         }
 
         await command.RespondAsync(text: message, ephemeral: true);
-    }
-
-    private async Task SchedulePublicOriginalResponseDeleteAsync(SocketSlashCommand command, string reason)
-    {
-        try
-        {
-            if (!command.ChannelId.HasValue)
-            {
-                await ScheduleInteractionResponseDeleteAsync(command);
-                return;
-            }
-
-            var original = await command.GetOriginalResponseAsync();
-            var messageDescription = BuildSlashCleanupDescription(
-                command,
-                string.IsNullOrWhiteSpace(original.Content) ? BuildEmbedCleanupSummary(original.Embeds.FirstOrDefault()) : original.Content,
-                reason);
-            await ScheduleChannelResponseDeleteAsync(command.ChannelId.Value, original.Id, reason, messageDescription);
-        }
-        catch
-        {
-            await ScheduleInteractionResponseDeleteAsync(command);
-        }
     }
 
     private string FormatSwedishTime(DateTimeOffset? value)
