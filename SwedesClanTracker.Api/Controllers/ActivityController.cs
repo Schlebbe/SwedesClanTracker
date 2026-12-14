@@ -387,6 +387,9 @@ public class ActivityController(TrackerDbContext db) : ControllerBase
     private static Dictionary<string, string> ReadMetadata(string eventType, string metadataJson)
     {
         var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        // Only the allowlisted history facts belong to a write attempt. Never
+        // flatten provider responses or merge in a candidate's later status.
+        if (eventType == LifecycleActionHistory.PromotionWriteAttempt) return values;
         try
         {
             using var doc = JsonDocument.Parse(metadataJson);

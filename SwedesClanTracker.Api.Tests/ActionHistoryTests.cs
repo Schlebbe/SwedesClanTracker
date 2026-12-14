@@ -136,6 +136,86 @@ public sealed class ActionHistoryTests
         Assert.Equal(expected, legacy.Description);
     }
 
+    private const string Attempt = "PROMOTION_WOM_WRITE_ATTEMPT";
+
+    [Theory]
+    [InlineData("Rejected", 403, "DONE", "rejected")]
+    [InlineData("NotSent", null, "DONE", "not sent")]
+    [InlineData("NotSent", 0, "DONE", "not sent")]
+    [InlineData("Unknown", 503, "OPEN", "unknown")]
+    [InlineData("Unknown", null, "DONE", "unknown")]
+    [InlineData("Acknowledged", 200, "OPEN", "acknowledged")]
+    [InlineData("Acknowledged", 204, "DONE", "acknowledged")]
+    [InlineData("Acknowledged", 500, "DONE", "unknown")]
+    [InlineData("private response", 200, "DONE", "unknown")]
+    public async Task Promotion_write_attempt_reports_only_the_original_request(
+        string outcome, int? httpStatus, string status, string expected)
+    {
+        // The linked candidate has since been approved for General. Neither that
+        // nor closing the record establishes that the original request succeeded.
+        await using var db = await HistoryAsync(Attempt, JsonUtil.Serialize(new
+        {
+            CandidateId = 7, PlayerId = 1, Player = "Stone", RequestedRole = "Captain",
+            Outcome = outcome, HttpStatus = httpStatus, Source = "web", HandledBy = "First",
+            Details = new { Body = "private response", AcceptedRank = "General" }
+        }), status);
+        var console = new ReadOnlyConsoleController(new(db, Config));
+        var item = Assert.Single((await console.GetActivity(Attempt, status, "Stone", null, null, null, null)).Items);
+        Assert.Equal(status, item.Status);
+        Assert.Equal(1, item.PlayerId);
+        Assert.Equal("First", item.Actor);
+        Assert.Contains("Wise Old Man", item.Label);
+        Assert.Contains(expected, item.Label, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(item.Evidence, x => x.Label == "Action" && x.Value == "Role write attempt");
+        Assert.Contains(item.Evidence, x => x.Label == "Requested role" && x.Value == "Captain");
+        Assert.DoesNotContain(item.Evidence, x => IsResult(x.Label));
+        var observation = item.Evidence.Single(x => x.Label == "Observation").Value;
+        Assert.DoesNotContain("approved", observation, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("General", observation);
+        Assert.DoesNotContain("private response", observation);
+        var recent = Assert.Single((await console.GetOverview(default)).RecentChanges);
+        Assert.Equal(item.Label, recent.Label);
+        Assert.Equal(observation, recent.Detail);
+
+        var profile = await new ReadOnlyConsoleQueryService(db, Config).GetProfileAsync(1, null, default);
+        var entry = Assert.Single(profile!.LifecycleEvents);
+        Assert.Equal(item.Label, entry.Label);
+        Assert.Contains(entry.Evidence, x => x.Label == "Action");
+        var legacy = Assert.Single(Value<IEnumerable<ActivityEventDto>>(await new ActivityController(db).Get(null, null, default)));
+        Assert.Equal(item.Label, legacy.Title);
+        Assert.Equal(observation, legacy.Description);
+        Assert.DoesNotContain(legacy.Details, x => x.Value.Contains("private response") || x.Value == "General" || x.Value == "APPROVED");
+        var app = new AppController(db, Config);
+        var change = Assert.Single(Value<HomeResponseDto>(await app.GetHome(default)).MeaningfulChanges);
+        Assert.Contains(item.Label, change.Title);
+        Assert.NotEqual("success", change.Tone);
+        Assert.Equal(item.Label, Assert.Single(Value<ClanLogResponseDto>(await app.GetClanLog(default)).Important).Title);
+        Assert.False(db.ChangeTracker.HasChanges());
+    }
+
+    [Theory]
+    [InlineData("""{"Player":"Original","PlayerId":1,"CandidateId":7,"Outcome":"Unknown"}""", "Original")]
+    [InlineData("""{"Player":"Stone","PlayerId":2,"CandidateId":7,"Outcome":"Unknown"}""", "Stone")]
+    [InlineData("""{"CandidateId":7,"Details":{"Player":"Wrong","Outcome":"Acknowledged"}}""", null)]
+    [InlineData("""{"Outcome":"Rejected","Outcome":"Acknowledged"}""", null)]
+    [InlineData("{", null)]
+    public async Task Promotion_write_attempt_does_not_follow_the_current_owner(string json, string? target)
+    {
+        await using var db = await HistoryAsync(Attempt, json);
+        var service = new ReadOnlyConsoleQueryService(db, Config);
+        var entry = Assert.Single((await service.GetActivityAsync(null, null, null, null, null, null, null, 10, default)).Items);
+        Assert.Equal(target, entry.PlayerName);
+        Assert.Null(entry.PlayerId);
+        Assert.Contains("unknown", entry.Label);
+        Assert.Empty((await service.GetProfileAsync(1, null, default))!.LifecycleEvents);
+        var legacy = Assert.Single(Value<IEnumerable<ActivityEventDto>>(await new ActivityController(db).Get(null, null, default)));
+        Assert.Null(legacy.SubjectPlayerId);
+        Assert.Equal(target, legacy.Player);
+        Assert.Equal(target, Assert.Single((await service.GetOverviewAsync(default)).RecentChanges).PlayerName);
+        Assert.DoesNotContain("Wrong", legacy.Description);
+        Assert.False(db.ChangeTracker.HasChanges());
+    }
+
     private static bool IsResult(string label) => label.Replace(" ", "").ToLowerInvariant() is
         "acceptedrank" or "recordedrole" or "acceptedrole" or "updatedrole" or "databaserankafter" or "wiseoldmanrankafter" or "dbrankafter" or "womrankafter";
 
@@ -143,7 +223,7 @@ public sealed class ActionHistoryTests
     private static readonly IConfiguration Config = new ConfigurationBuilder().Build();
     private static T Value<T>(IActionResult result) => Assert.IsAssignableFrom<T>(Assert.IsType<OkObjectResult>(result).Value);
 
-    private static async Task<TrackerDbContext> HistoryAsync(string type, string json)
+    private static async Task<TrackerDbContext> HistoryAsync(string type, string json, string status = "DONE")
     {
         var db = new TrackerDbContext(new DbContextOptionsBuilder<TrackerDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
@@ -155,7 +235,7 @@ public sealed class ActionHistoryTests
         });
         db.LifecycleEvents.Add(new LifecycleEvent
         {
-            Id = 1, PlayerId = player.Id, EventType = type, MetadataJson = json, Status = "DONE", CreatedAt = When
+            Id = 1, PlayerId = player.Id, EventType = type, MetadataJson = json, Status = status, CreatedAt = When
         });
         await db.SaveChangesAsync();
         db.ChangeTracker.Clear();

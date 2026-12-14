@@ -29,6 +29,19 @@ public sealed class DiscordHistoryTests
     }
 
     [Fact]
+    public void History_embed_keeps_the_original_target_of_a_rejected_role_request()
+    {
+        var field = Render("PROMOTION_WOM_WRITE_ATTEMPT",
+            """{"Player":"Target","RequestedRole":"Captain","Outcome":"Rejected","HttpStatus":403,"HandledBy":"First"}""");
+        Assert.Contains("rejected", field.Name, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Target", field.Value);
+        Assert.Contains("Requested role: Captain", field.Value);
+        Assert.Contains("First", field.Value);
+        Assert.DoesNotContain("Carrier", field.Value);
+        Assert.DoesNotContain("General", field.Value);
+    }
+
+    [Fact]
     public void History_embed_separates_recorded_result_from_proposed_rank()
     {
         var field = Render("PROMOTION_DISCORD_RANK_ACTION_APPLIED",

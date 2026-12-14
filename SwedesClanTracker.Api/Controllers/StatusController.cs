@@ -40,6 +40,7 @@ public class StatusController(TrackerDbContext db) : ControllerBase
         "WOM_RANK_MISMATCH_IGNORED",
         "WOM_ROLE_UPDATE_APPLIED",
         "PROMOTION_CANDIDATE_CREATED",
+        LifecycleActionHistory.PromotionWriteAttempt,
         "PROMOTION_DISCORD_POSTED",
         "PROMOTION_SUPERSEDED_BY_MERGE",
         "PROMOTION_DISCORD_ACTION_APPLIED",

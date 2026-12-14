@@ -91,6 +91,7 @@ public class DiscordPromotionBotWorker(
     private static readonly string[] AdminHistoryEventTypes =
     [
         "PROMOTION_CANDIDATE_CREATED",
+        LifecycleActionHistory.PromotionWriteAttempt,
         "PROMOTION_DISCORD_ACTION_APPLIED",
         "PROMOTION_DISCORD_RANK_ACTION_APPLIED",
         "NEW_PLAYER",
@@ -11174,7 +11175,8 @@ public class DiscordPromotionBotWorker(
     private static string? GetHistoryPlayerName(HistoryEventRow row)
     {
         // A slash command or WOM-only event may use an unrelated player as its storage FK.
-        if (row.EventType is "WOM_ROLE_UPDATE_APPLIED" or "WOM_RANK_MISMATCH_ACTION_APPLIED" or "WOM_ONLY_ACTION_APPLIED")
+        if (row.EventType is LifecycleActionHistory.PromotionWriteAttempt or
+            "WOM_ROLE_UPDATE_APPLIED" or "WOM_RANK_MISMATCH_ACTION_APPLIED" or "WOM_ONLY_ACTION_APPLIED")
             return row.History?.Target;
 
         if (string.Equals(row.EventType, "MISSING_IN_ROSTER", StringComparison.OrdinalIgnoreCase))
@@ -11222,7 +11224,7 @@ public class DiscordPromotionBotWorker(
     private static bool IsDiscordActionHistoryEvent(string eventType)
     {
         return eventType.EndsWith("_ACTION_APPLIED", StringComparison.OrdinalIgnoreCase) ||
-            eventType is "WOM_ROLE_UPDATE_APPLIED" or "DISCORD_MARK_RENAME_SUSPECT";
+            eventType is LifecycleActionHistory.PromotionWriteAttempt or "WOM_ROLE_UPDATE_APPLIED" or "DISCORD_MARK_RENAME_SUSPECT";
     }
 
     private static string FormatHistoryEventName(string eventType)

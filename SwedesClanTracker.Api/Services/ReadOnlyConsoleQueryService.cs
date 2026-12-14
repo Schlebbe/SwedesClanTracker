@@ -804,7 +804,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
 
     private static ConsoleLifecycleEventResponse ToLifecycleEvent(LifecycleEvent lifecycle, string username, IReadOnlyList<ReviewCaseData> cases)
     {
-        var metadata = ReadMetadata(lifecycle.MetadataJson);
+        var metadata = ReadActivityMetadata(lifecycle);
         var family = FamilyForEvent(lifecycle.EventType);
         var caseId = cases.FirstOrDefault(x => x.CaseId == CaseIdForEvent(lifecycle, family))?.CaseId;
         var evidence = new List<ConsoleEvidenceResponse>();
@@ -864,7 +864,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
     private static ConsoleActivityEventResponse ToActivityEvent(
         LifecycleEvent lifecycle, ActivitySubject subject, bool hasLiveCase)
     {
-        var metadata = ReadMetadata(lifecycle.MetadataJson);
+        var metadata = ReadActivityMetadata(lifecycle);
         var family = FamilyForEvent(lifecycle.EventType);
         var caseId = hasLiveCase ? CaseIdForEvent(lifecycle, family) : null;
         var history = LifecycleActionHistory.Read(lifecycle.EventType, lifecycle.MetadataJson);
@@ -1002,6 +1002,16 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             if (metadata.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value)) return TrimValue(value);
         }
         return null;
+    }
+
+    private static Dictionary<string, string> ReadActivityMetadata(LifecycleEvent row)
+    {
+        if (row.EventType != LifecycleActionHistory.PromotionWriteAttempt) return ReadMetadata(row.MetadataJson);
+        // Action facts come from the journal projection, not free-form response data.
+        return LifecycleMetadataMatcher.TryGetStringProperty(row.MetadataJson, "Source", out var source) &&
+               source is "web" or "web-approve-all" or "discord"
+            ? new() { ["Source"] = source }
+            : [];
     }
 
     private static Dictionary<string, string> ReadMetadata(string? json)

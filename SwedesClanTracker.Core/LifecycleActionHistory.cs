@@ -15,6 +15,7 @@ public sealed record LifecycleActionHistory(
     string? Target,
     IReadOnlyList<(string Label, string Value)> Facts)
 {
+    public const string PromotionWriteAttempt = PromotionWomAttempt.EventType;
     private bool IsConfirmedMerge { get; init; }
 
     public string Summary => Title + (Facts.Count == 0 ? "" : ": " +
@@ -29,6 +30,7 @@ public sealed record LifecycleActionHistory(
     {
         var category = eventType switch
         {
+            PromotionWriteAttempt => "Wise Old Man role request",
             "PROMOTION_DISCORD_ACTION_APPLIED" => "Promotion",
             "PROMOTION_DISCORD_RANK_ACTION_APPLIED" => "Discord rank update",
             "WOM_ROLE_UPDATE_APPLIED" => "Wise Old Man role update",
@@ -56,6 +58,25 @@ public sealed record LifecycleActionHistory(
         }
         LifecycleActionHistory Result(string title) => new(title, action, actor, target, facts);
         LifecycleActionHistory Unknown() => Result($"{category} outcome unknown");
+
+        if (eventType == PromotionWriteAttempt)
+        {
+            // The journal can close after a later reconciliation. Neither DONE nor
+            // the candidate's eventual rank proves what happened to this request.
+            if (Text("RequestedRole") is { } role && RankRules.IsKnownClanRank(role))
+                Fact("Requested role", role);
+            var code = int.TryParse(Text("HttpStatus"), CultureInfo.InvariantCulture, out var parsed) ? parsed : (int?)null;
+            if (code is >= 100 and <= 599) Fact("HTTP status", code.Value.ToString(CultureInfo.InvariantCulture));
+            var outcome = Text("Outcome") switch
+            {
+                "NotSent" when code is null or 0 => "not sent",
+                "Rejected" when code is null or (>= 400 and < 500 and not 408) => "rejected",
+                "Acknowledged" when code is >= 200 and < 300 && Flag("Success") != false =>
+                    "acknowledged (not a tracker approval)",
+                _ => "outcome unknown"
+            };
+            return new($"{category} {outcome}", "Role write attempt", Text("HandledBy"), target, facts);
+        }
 
         if (eventType is "PROMOTION_DISCORD_ACTION_APPLIED" or "PROMOTION_DISCORD_RANK_ACTION_APPLIED")
         {
