@@ -361,7 +361,7 @@ public class DiscordPromotionBotWorker(
             }
 
             var isMergePending = c.PlayerStatus == PlayerStatus.MERGE_SUGGESTED ||
-                openMergeEvents.Any(x => IsMergeEventRelatedToPlayer(x, c.PlayerId, c.PlayerName));
+                openMergeEvents.Any(x => MergeReviewPolicy.RelatesToPromotion(x, c.PlayerId, c.PlayerName));
             if (isMergePending)
             {
                 if (postedEvent is not null)
@@ -1027,7 +1027,7 @@ public class DiscordPromotionBotWorker(
         {
             if (!await promotionApprovalService.DismissAsync(candidate, () => RecordAction(null), CancellationToken.None))
             {
-                await RespondToComponentAsync(component, "This promotion changed or was already handled.", ephemeral: true);
+                await RespondToComponentAsync(component, "This promotion changed, was already handled, or is paused for rename review.", ephemeral: true);
                 return;
             }
         }
@@ -5938,27 +5938,6 @@ public class DiscordPromotionBotWorker(
             StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool IsMergeEventRelatedToPlayer(LifecycleEvent mergeEvent, int playerId, string username)
-    {
-        if (mergeEvent.PlayerId == playerId ||
-            ExtractInt(mergeEvent.MetadataJson, "PreviousPlayerId") == playerId ||
-            ExtractInt(mergeEvent.MetadataJson, "NewPlayerId") == playerId)
-        {
-            return true;
-        }
-
-        var metadata = ReadLifecycleMetadata(mergeEvent.MetadataJson);
-        var normalizedUsername = NormalizeUsername(username);
-        return string.Equals(
-                   NormalizeUsername(PickLifecycleValue(metadata, "SuggestedPrevious") ?? ""),
-                   normalizedUsername,
-                   StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(
-                   NormalizeUsername(PickLifecycleValue(metadata, "NewPlayer", "Username", "Player") ?? ""),
-                   normalizedUsername,
-                   StringComparison.OrdinalIgnoreCase);
-    }
-
     private static bool IsTempleNameChangeConfirmed(Dictionary<string, string> metadata)
     {
         return !string.IsNullOrWhiteSpace(PickLifecycleValue(metadata, "ConfirmedAt"));
@@ -8523,7 +8502,7 @@ public class DiscordPromotionBotWorker(
             .OrderBy(x => x.CreatedAt)
             .ToListAsync(ct);
 
-        return openMergeEvents.FirstOrDefault(x => IsMergeEventRelatedToPlayer(x, playerId, username));
+        return openMergeEvents.FirstOrDefault(x => MergeReviewPolicy.RelatesToPromotion(x, playerId, username));
     }
 
     private async Task CloseOpenTempleNameChangeForMergeAsync(

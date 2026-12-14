@@ -60,6 +60,13 @@ public sealed class PromotionApprovalService(
         {
             if (!await IsStillPendingAsync(candidate, ct)) return false;
 
+            // Stale proposals can still be cleaned up without rechecking stats or WOM.
+            // A live rename, however, owns both identities until its decision closes.
+            var username = await db.Players.AsNoTracking().Where(x => x.Id == candidate.PlayerId)
+                .Select(x => x.Username).SingleOrDefaultAsync(ct);
+            if (username is null || await MergeReviewPolicy.BlocksPromotionAsync(db, candidate.PlayerId, username, ct))
+                return false;
+
             candidate.Status = PromotionStatus.DISMISSED;
             recordDismissal();
             await db.SaveChangesAsync(ct);
@@ -121,15 +128,8 @@ public sealed class PromotionApprovalService(
         if (!RankRules.IsExactKnownClanRankMatch(RankEvaluator.Evaluate(latest).Rank, candidate.NewRank))
             return "The latest stats no longer support this promotion. Refresh the player.";
 
-        if (await db.LifecycleEvents.AnyAsync(x =>
-                x.Status == "OPEN" && x.EventType == "MERGE_ACTION_REQUIRED", ct))
-        {
-            var references = await MergeReviewPolicy.GetOpenReferencesAsync(db, ct);
-            if (MergeReviewPolicy.ControlsPreviousIdentity(references, player.Id, player.Username) ||
-                await db.LifecycleEvents.AnyAsync(x => x.PlayerId == player.Id &&
-                    x.Status == "OPEN" && x.EventType == "MERGE_ACTION_REQUIRED", ct))
-                return "Promotion paused while the rename review is open.";
-        }
+        if (await MergeReviewPolicy.BlocksPromotionAsync(db, player.Id, player.Username, ct))
+            return "Promotion paused while the rename review is open.";
 
         return null;
     }

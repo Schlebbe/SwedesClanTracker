@@ -103,6 +103,98 @@ public sealed class PromotionsControllerTests
         Assert.Equal("dismiss", metadata.RootElement.GetProperty("Action").GetString());
     }
 
+    [Theory]
+    [InlineData("owner")]
+    [InlineData("previous-id")]
+    [InlineData("suggested-id")]
+    [InlineData("previous-name")]
+    [InlineData("posted")]
+    [InlineData("new-id")]
+    [InlineData("new-name")]
+    public async Task Related_open_merge_pauses_dismiss_and_approval_until_closed(string relation)
+    {
+        await using var db = CreateDbContext();
+        var (controller, player, lower, higher, wom) = await SeedCompetingPromotionsAsync(db, higherFirst: true);
+        player.Username = "Synthetic One";
+        var merge = new LifecycleEvent
+        {
+            PlayerId = relation == "owner" ? player.Id : 90,
+            EventType = "MERGE_ACTION_REQUIRED",
+            MetadataJson = relation switch
+            {
+                "previous-id" => JsonUtil.Serialize(new { PreviousPlayerId = player.Id }),
+                "suggested-id" => JsonUtil.Serialize(new { SuggestedPreviousPlayerId = player.Id }),
+                "previous-name" => JsonUtil.Serialize(new { SuggestedPrevious = "synthetic_one" }),
+                "new-id" => JsonUtil.Serialize(new { NewPlayerId = player.Id }),
+                "new-name" => JsonUtil.Serialize(new { NewPlayer = "synthetic_one" }),
+                _ => "{}"
+            }
+        };
+        if (relation == "posted")
+            db.Add(new LifecycleEvent
+            {
+                PlayerId = merge.PlayerId, EventType = "MERGE_DISCORD_POSTED", Status = "DONE",
+                MetadataJson = JsonUtil.Serialize(new { PreviousPlayer = player.Username })
+            });
+        db.AddRange(merge, new LifecycleEvent
+        {
+            PlayerId = 91, EventType = "MERGE_ACTION_REQUIRED",
+            MetadataJson = JsonUtil.Serialize(new
+            {
+                SuggestedPrevious = "Synthetic Other",
+                CandidatePreviousPlayers = new[] { new { PreviousPlayer = player.Username } }
+            })
+        });
+        await db.SaveChangesAsync();
+
+        Assert.IsType<ConflictObjectResult>(await controller.Dismiss(lower.Id, default));
+        Assert.Equal(409, Assert.IsAssignableFrom<ObjectResult>(await controller.Approve(higher.Id, default)).StatusCode);
+        var bulk = Assert.IsType<OkObjectResult>(await controller.ApproveAll(default));
+        Assert.Equal(0, JsonSerializer.SerializeToElement(bulk.Value).GetProperty("approved").GetInt32());
+        Assert.All(await db.PromotionCandidates.AsNoTracking().ToListAsync(), x => Assert.Equal(PromotionStatus.PENDING, x.Status));
+        Assert.False(await db.LifecycleEvents.AnyAsync(x => x.EventType == "PROMOTION_DISCORD_ACTION_APPLIED"));
+        Assert.Equal(0, wom.Reads);
+        Assert.Empty(wom.Updates);
+
+        merge.Status = "DONE";
+        await db.SaveChangesAsync();
+        Assert.IsType<OkResult>(await controller.Dismiss(lower.Id, default));
+        Assert.Equal(0, wom.Reads);
+        Assert.IsType<OkObjectResult>(await controller.Approve(higher.Id, default));
+        Assert.Equal(["Captain"], wom.Updates);
+        Assert.Equal(PromotionStatus.DISMISSED, lower.Status);
+        Assert.Equal(PromotionStatus.APPROVED, higher.Status);
+        Assert.Equal(2, await db.LifecycleEvents.CountAsync(x => x.EventType == "PROMOTION_DISCORD_ACTION_APPLIED"));
+    }
+
+    [Fact]
+    public async Task Dismiss_rechecks_persisted_name_and_merge_pair_not_the_tracked_preflight()
+    {
+        var options = new DbContextOptionsBuilder<TrackerDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new TrackerDbContext(options);
+        var (controller, player, lower, _, wom) = await SeedCompetingPromotionsAsync(db, higherFirst: true);
+        db.Add(new LifecycleEvent { PlayerId = 90, EventType = "MERGE_ACTION_REQUIRED", MetadataJson = "{}" });
+        await db.SaveChangesAsync();
+
+        await using var other = new TrackerDbContext(options);
+        (await other.Players.SingleAsync()).Username = "New Name";
+        var merge = await other.LifecycleEvents.SingleAsync();
+        merge.MetadataJson = JsonUtil.Serialize(new { SuggestedPrevious = "new_name" });
+        await other.SaveChangesAsync();
+
+        Assert.Equal("Synthetic", player.Username);
+        Assert.IsType<ConflictObjectResult>(await controller.Dismiss(lower.Id, default));
+        Assert.Equal(PromotionStatus.PENDING, lower.Status);
+        Assert.False(db.ChangeTracker.HasChanges());
+
+        merge.MetadataJson = JsonUtil.Serialize(new { SuggestedPrevious = "Unrelated" });
+        await other.SaveChangesAsync();
+        Assert.IsType<OkResult>(await controller.Dismiss(lower.Id, default));
+        Assert.Equal(PromotionStatus.DISMISSED, lower.Status);
+        Assert.Equal(0, wom.Reads);
+        Assert.Empty(wom.Updates);
+    }
+
     [Fact]
     public async Task Removed_player_is_a_conflict_but_provider_timeout_remains_retryable()
     {
@@ -198,8 +290,12 @@ public sealed class PromotionsControllerTests
         public bool Timeout { get; set; }
         public string Role { get; set; } = "Member";
         public bool ReadUnavailable { get; set; }
-        public Task<string?> GetMemberRoleFreshAsync(string username, CancellationToken ct) =>
-            ReadUnavailable ? throw new HttpRequestException() : Task.FromResult<string?>(Role);
+        public int Reads { get; private set; }
+        public Task<string?> GetMemberRoleFreshAsync(string username, CancellationToken ct)
+        {
+            Reads++;
+            return ReadUnavailable ? throw new HttpRequestException() : Task.FromResult<string?>(Role);
+        }
 
         public Task<WomRoleUpdateResult> UpdateMemberRoleAsync(string username, string role, CancellationToken ct, bool invalidateCache = true)
         {

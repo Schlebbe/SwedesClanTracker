@@ -77,7 +77,7 @@ public class PromotionsController(
         if (c is null) return NotFound();
         var dismissed = await promotionApprovalService.DismissAsync(
             c, () => QueueDiscordMessageUpdate(c.PlayerId, c.Id, "dismiss"), ct);
-        return dismissed ? Ok() : Conflict("This promotion changed or was already handled.");
+        return dismissed ? Ok() : Conflict("This promotion changed, was already handled, or is paused for rename review.");
     }
 
     [HttpPost("approve-all")]

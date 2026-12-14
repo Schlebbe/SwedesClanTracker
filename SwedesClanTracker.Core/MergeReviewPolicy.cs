@@ -37,7 +37,41 @@ public static class MergeReviewPolicy
                     x.Entity.Status == "OPEN")
                 .Select(x => x.Entity));
         }
-        var postedMerges = await db.LifecycleEvents
+        return await ResolvePreviousAsync(db.LifecycleEvents, openMerges, ct);
+    }
+
+    // Existing Discord card guard: both sides of the active pair are reserved,
+    // not every historical alternative in CandidatePreviousPlayers.
+    public static bool RelatesToPromotion(LifecycleEvent merge, int playerId, string username)
+    {
+        if (merge.PlayerId == playerId) return true;
+        var metadata = ReadMetadata(merge.MetadataJson);
+        var normalized = Normalize(username);
+        return ParseInt(Pick(metadata, "PreviousPlayerId")) == playerId ||
+            ParseInt(Pick(metadata, "NewPlayerId")) == playerId ||
+            (normalized.Length > 0 &&
+             (string.Equals(Normalize(Pick(metadata, "SuggestedPrevious")), normalized, StringComparison.OrdinalIgnoreCase) ||
+              string.Equals(Normalize(Pick(metadata, "NewPlayer", "Username", "Player")), normalized, StringComparison.OrdinalIgnoreCase)));
+    }
+
+    internal static async Task<bool> BlocksPromotionAsync(
+        TrackerDbContext db, int playerId, string username, CancellationToken ct)
+    {
+        // A preflight or a prior bulk decision may have tracked a different pair.
+        // Re-read under the decision lock, including the legacy posted fallback.
+        var events = db.LifecycleEvents.AsNoTracking();
+        var openMerges = await events.Where(x => x.EventType == "MERGE_ACTION_REQUIRED" && x.Status == "OPEN")
+            .ToListAsync(ct);
+        if (openMerges.Count == 0) return false;
+        if (openMerges.Any(x => RelatesToPromotion(x, playerId, username))) return true;
+        var references = await ResolvePreviousAsync(events, openMerges, ct);
+        return ControlsPreviousIdentity(references, playerId, username);
+    }
+
+    private static async Task<IReadOnlyList<OpenMergeReviewReference>> ResolvePreviousAsync(
+        IQueryable<LifecycleEvent> events, List<LifecycleEvent> openMerges, CancellationToken ct)
+    {
+        var postedMerges = await events
             .Where(x => x.EventType == "MERGE_DISCORD_POSTED")
             .OrderByDescending(x => x.CreatedAt)
             .ToListAsync(ct);
