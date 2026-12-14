@@ -65,7 +65,20 @@ public sealed partial class DiscordMissingActionBehaviorTests
         });
         await db.SaveChangesAsync();
         await InvokePrivateAsync(fixture.Worker, "ProcessMessageActionUpdates", CancellationToken.None);
-        var button = Assert.Single(ReadMessageButtons(fixture.State.Message!), x => x.CustomId.StartsWith("promo:discord-rank:")).CustomId;
+        var buttons = ReadMessageButtons(fixture.State.Message!);
+        if (change is "aborted-alias" or "unchosen-alias" or "collapsed-space")
+        {
+            var manual = Assert.Single(buttons).CustomId;
+            Assert.StartsWith("promo:discord-user-select:", manual);
+            // Even a replay of the old suggestion route cannot turn the hint into a selection.
+            await InvokePrivateAsync(fixture.Worker, "HandlePromotionDiscordSelectionAsync",
+                CreateSelectedRankComponent("201", 950), manual.Replace("discord-user-select", "discord-member"));
+            Assert.Contains("/discord-rank-review-post", Assert.Single(fixture.Responses));
+            Assert.DoesNotContain("DiscordRankActionSelectedUserId", post.MetadataJson);
+            Assert.Empty(fixture.Writes);
+            return;
+        }
+        var button = Assert.Single(buttons, x => x.CustomId.StartsWith("promo:discord-rank:")).CustomId;
         Assert.InRange(button.Length, 1, 100);
 
         if (change == "legacy") button = $"promo:discord-rank:{candidate.Id}";
@@ -212,9 +225,17 @@ public sealed partial class DiscordMissingActionBehaviorTests
 
     [Theory]
     [InlineData("automatic")]
-    [InlineData("suggested")]
+    [InlineData("duplicate-at-post")]
     [InlineData("near-match")]
+    [InlineData("ambiguous")]
     [InlineData("custom")]
+    [InlineData("custom-missing")]
+    [InlineData("custom-bot")]
+    [InlineData("missing-mapping")]
+    [InlineData("missing-role")]
+    [InlineData("missing-member")]
+    [InlineData("member-left")]
+    [InlineData("legacy-receipt")]
     public async Task Delayed_promotion_rank_binds_the_public_confirmation_even_after_a_private_selection(string path)
     {
         await using var db = CreateDbContext();
@@ -231,9 +252,8 @@ public sealed partial class DiscordMissingActionBehaviorTests
         db.Add(candidate);
         await db.SaveChangesAsync();
         if (path is "custom" or "near-match") fixture.Change("near-match");
-        // Both identities had the same name when the suggestion was posted.
-        // On confirmation only the selected account still has the current RSN.
-        var guess = DiscordMemberGuessing.Guess([player.Username], path == "suggested"
+        if (path is "ambiguous" or "missing-mapping" or "missing-role" or "missing-member") fixture.Change(path);
+        var guess = DiscordMemberGuessing.Guess([player.Username], path == "duplicate-at-post"
             ? new[] { fixture.Match, fixture.Match with { UserId = 202 } } : [fixture.Match]);
         var post = new LifecycleEvent
         {
@@ -241,6 +261,12 @@ public sealed partial class DiscordMissingActionBehaviorTests
             MetadataJson = (string)RankWorkerMethod("BuildPromotionPostedMetadata")
                 .Invoke(null, [candidate.Id, player.Id, player.Username, 900UL, 321UL, "test", guess])!
         };
+        if (path == "legacy-receipt")
+        {
+            var data = JsonNode.Parse(post.MetadataJson)!.AsObject();
+            data.Remove("PostedPlayerId");
+            post.MetadataJson = data.ToJsonString();
+        }
         db.Add(post);
         await db.SaveChangesAsync();
         string Control(string name) => Assert.Single(fixture.Controls!.Components.SelectMany(FlattenComponentTree),
@@ -249,15 +275,49 @@ public sealed partial class DiscordMissingActionBehaviorTests
         await Click($"promo:approve:{candidate.Id}");
         Assert.Equal(PromotionStatus.APPROVED, candidate.Status);
         Assert.Equal("Captain", player.CurrentRank);
-        var target = path == "custom" ? 202UL : 201UL;
-        if (path != "automatic")
+        if (path is "missing-mapping" or "missing-role" or "legacy-receipt")
         {
-            await Click(Control(path == "custom" ? "discord-user-select" : "discord-select"));
-            var menu = Control(path == "custom" ? "discord-user" : "discord-member");
+            Assert.Null(fixture.Controls);
+            await InvokePrivateAsync(fixture.Worker, "ProcessMessageActionUpdates", CancellationToken.None);
+            Assert.Empty(ReadMessageButtons(fixture.State.Message!));
+            var text = fixture.State.ModifiedEmbed!.Footer!.Value.Text;
+            Assert.Contains(path == "legacy-receipt" ? "/discord-rank-review-post" : "RankRoleIds", text);
+            Assert.Empty(fixture.Writes);
+            Assert.DoesNotContain("\"DiscordRankActionAvailable\":true", post.MetadataJson);
+            return;
+        }
+        var target = path == "custom" ? 202UL : 201UL;
+        var manual = Control("discord-user-select");
+        if (path is "near-match" or "duplicate-at-post" or "ambiguous" or "missing-member")
+        {
+            Assert.Single(fixture.Controls!.Components.SelectMany(FlattenComponentTree));
+            var before = post.MetadataJson;
+            var oldMenu = manual.Replace("discord-user-select", "discord-member");
+            await InvokePrivateAsync(fixture.Worker, "HandlePromotionDiscordSelectionAsync", CreateSelectedRankComponent("201", 950), oldMenu);
+            Assert.Contains("/discord-rank-review-post", Assert.Single(fixture.Responses));
+            Assert.Equal(before, post.MetadataJson);
+            await InvokePrivateAsync(fixture.Worker, "ProcessMessageActionUpdates", CancellationToken.None);
+            Assert.Equal(manual, Assert.Single(ReadMessageButtons(fixture.State.Message!)).CustomId);
+            Assert.Empty(fixture.Writes);
+            return;
+        }
+        if (path is "custom" or "custom-missing" or "custom-bot")
+        {
+            await Click(manual);
+            var menu = Control("discord-user");
+            Assert.InRange(menu.Length, 1, 100);
             if (path == "custom") fixture.Change("discord-renamed"); // Deliberately select a non-match.
+            else fixture.Change(path == "custom-missing" ? "missing-member" : "bot");
             Task Choose(ulong id) => InvokePrivateAsync(fixture.Worker, "HandlePromotionDiscordSelectionAsync",
                 CreateSelectedRankComponent(id.ToString(), messageId: 950), menu);
             await Choose(target);
+            if (path != "custom")
+            {
+                Assert.Contains("unavailable", Assert.Single(fixture.Responses));
+                Assert.DoesNotContain("DiscordRankActionSelectedUserId", post.MetadataJson);
+                Assert.Empty(fixture.Writes);
+                return;
+            }
             var savedSelection = post.MetadataJson;
             Assert.True(LifecycleMetadataMatcher.HasUlongProperty(savedSelection, "DiscordRankActionSelectedUserId", target));
             await Choose(target == 201 ? 202UL : 201UL); // Replaying the old private menu must not retarget it.
@@ -267,9 +327,11 @@ public sealed partial class DiscordMissingActionBehaviorTests
         await InvokePrivateAsync(fixture.Worker, "ProcessMessageActionUpdates", CancellationToken.None);
         Assert.Contains(ReadMessageButtons(fixture.State.Message!), x => x.CustomId == confirmation);
         Assert.Empty(fixture.Writes);
+        if (path == "member-left") fixture.Change("missing-member");
         await Click(confirmation);
-        if (path == "near-match")
+        if (path == "member-left")
         {
+            Assert.Contains("unavailable", Assert.Single(fixture.Responses));
             Assert.Empty(fixture.Writes);
             Assert.False(await db.LifecycleEvents.AsNoTracking().AnyAsync(x => x.EventType == "PROMOTION_DISCORD_RANK_ACTION_APPLIED"));
             Assert.Equal(0, fixture.Http.RequestCount);
@@ -339,7 +401,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
             Guild = RankProxy.Create<IGuild>((name, args) => name switch
             {
                 "get_Id" => 555UL,
-                "GetRole" => FakeRole((ulong)args[0]!),
+                "GetRole" => scenario == "missing-role" && (ulong)args[0]! == 104 ? null : FakeRole((ulong)args[0]!),
                 "GetUserAsync" => ReadAsync((ulong)args[0]! == 201 ? Member : second),
                 "GetUsersAsync" => Task.FromResult<IReadOnlyCollection<IGuildUser>>(
                     scenario == "ambiguous" ? [Member, second] : [Member]),
@@ -424,6 +486,9 @@ public sealed partial class DiscordMissingActionBehaviorTests
             if (change == "removed") Player.Status = PlayerStatus.REMOVED_CONFIRMED;
             if (change == "discord-renamed") discordName = "Other";
             if (change == "near-match") discordName = "SyntheticX";
+            if (change == "missing-mapping")
+                ((DiscordBotOptions)typeof(DiscordPromotionBotWorker).GetField("_options", BindingFlags.NonPublic | BindingFlags.Instance)!
+                    .GetValue(Worker)!).RankRoleIds.Remove("Captain");
             if (change == "manual-remap")
                 ((DiscordBotOptions)typeof(DiscordPromotionBotWorker).GetField("_options", BindingFlags.NonPublic | BindingFlags.Instance)!
                     .GetValue(Worker)!).RankRoleIds["Brassican"] = "500";
@@ -441,6 +506,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
 
         private async Task<IGuildUser> ReadAsync(IGuildUser member)
         {
+            if (scenario == "missing-member") return null!;
             if (scenario == "changed-during-lookup")
             {
                 (await db.Players.SingleAsync()).CurrentRank = "General";
@@ -455,7 +521,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
             "get_GuildId" => 555UL,
             "get_Username" or "get_DisplayName" => discordName,
             "get_GlobalName" or "get_Nickname" => null,
-            "get_IsBot" => false,
+            "get_IsBot" => scenario == "bot",
             "get_Mention" => $"<@{id}>",
             "get_RoleIds" => RoleIds.ToArray(),
             "AddRoleAsync" => Write(true, (ulong)args[0]!),
