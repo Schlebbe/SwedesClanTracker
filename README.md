@@ -257,6 +257,7 @@ Discord only needs outbound internet access from the Pi. No inbound Discord fire
   - HTTP 402 from pets endpoint is ignored
 - Player refresh scheduling:
   - Manual-front requests run first. `/update` for missing or new players uses the review queue instead.
-  - While normal syncs are waiting, at most two missing/new review attempts run before the next normal sync. Roster refills and manual interruptions do not restart that count.
-  - Reviews and normal syncs each run oldest queued first. Neither waits for the other when only one queue has work.
+  - While normal syncs are waiting, give them a turn after two review attempts. Roster refills and manual interruptions do not restart that count.
+  - Exception: a newly discovered name can lose rename eligibility at the next roster check. When a normal turn is due, first try this pass's remaining discoveries in order, then take the owed normal turn. A retry or repeated NEW status does not renew the exception.
+  - Otherwise each queue runs oldest queued first, without waiting for the other. The queue is process-local; sustained manual requests or new discoveries can still delay normal refreshes.
 - Frontend calls backend endpoints only; no direct Temple/WiseOldMan calls from the browser.

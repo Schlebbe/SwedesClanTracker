@@ -77,6 +77,25 @@ public sealed class PlayerUpdateQueueTests
         Assert.False(queue.TryDequeue(out _));
     }
 
+    [Fact]
+    public void Discovery_gets_one_attempt_before_an_owed_normal_turn_even_if_manually_upgraded()
+    {
+        var queue = new PlayerUpdateQueue();
+        queue.EnqueueBack(10);
+        foreach (var id in new[] { 1, 2, 3, 4, 5, 6 }) queue.EnqueueMissingPriority(id);
+        queue.SetRosterDiscoveries([4, 5, 6]);
+        Assert.Equal(1, Dequeue(queue));
+        Assert.Equal(2, Dequeue(queue));
+        queue.EnqueueFront(6);
+        Assert.Equal(6, Dequeue(queue));
+        Assert.Equal(4, Dequeue(queue));
+        queue.EnqueueMissingPriority(6);
+        queue.EnqueueMissingPriority(4);
+        foreach (var expected in new[] { 5, 10, 3, 6, 4 })
+            Assert.Equal(expected, Dequeue(queue));
+        Assert.False(queue.TryDequeue(out _));
+    }
+
     private static int Dequeue(PlayerUpdateQueue queue)
     {
         Assert.True(queue.TryDequeue(out var id));

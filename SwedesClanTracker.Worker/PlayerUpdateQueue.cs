@@ -7,6 +7,7 @@ public interface IPlayerUpdateQueue
     void EnqueueFront(int playerId);
     void EnqueueMissingPriority(int playerId);
     void EnqueueBack(int playerId);
+    void SetRosterDiscoveries(IReadOnlyCollection<int> playerIds);
     bool TryDequeue(out int playerId);
     Task WaitForItemAsync(TimeSpan timeout, CancellationToken ct);
 }
@@ -15,6 +16,7 @@ public class PlayerUpdateQueue : IPlayerUpdateQueue
 {
     private const int MaxReviewsWhileNormalWaiting = 2;
     private int _reviewsWhileNormalWaiting;
+    private readonly HashSet<int> _rosterDiscoveries = [];
     private readonly LinkedList<int> _manualQueue = new();
     private readonly LinkedList<int> _missingQueue = new();
     private readonly LinkedList<int> _normalQueue = new();
@@ -43,6 +45,15 @@ public class PlayerUpdateQueue : IPlayerUpdateQueue
     public void EnqueueBack(int playerId)
     {
         Enqueue(playerId, QueueTier.Normal);
+    }
+
+    public void SetRosterDiscoveries(IReadOnlyCollection<int> playerIds)
+    {
+        lock (_lock)
+        {
+            _rosterDiscoveries.Clear();
+            _rosterDiscoveries.UnionWith(playerIds);
+        }
     }
 
     private void Enqueue(int playerId, QueueTier tier)
@@ -87,21 +98,30 @@ public class PlayerUpdateQueue : IPlayerUpdateQueue
                 return true;
             }
 
+            // A new name may lose rename eligibility on the next roster. Give only
+            // this pass's discoveries their first attempt, without forgiving the normal turn.
+            if (_rosterDiscoveries.Count != 0 && TryDequeueFrom(_missingQueue, out playerId, discoveryOnly: true))
+                return true;
+
             _reviewsWhileNormalWaiting = 0;
             return TryDequeueFrom(_normalQueue, out playerId);
         }
     }
 
-    private bool TryDequeueFrom(LinkedList<int> queue, out int playerId)
+    private bool TryDequeueFrom(LinkedList<int> queue, out int playerId, bool discoveryOnly = false)
     {
-        if (queue.First is null)
+        var node = queue.First;
+        while (discoveryOnly && node is not null && !_rosterDiscoveries.Contains(node.Value))
+            node = node.Next;
+        if (node is null)
         {
             playerId = 0;
             return false;
         }
 
-        playerId = queue.First.Value;
-        queue.RemoveFirst();
+        playerId = node.Value;
+        queue.Remove(node);
+        _rosterDiscoveries.Remove(playerId);
         _set.Remove(playerId);
         if (_set.Count == 0) _notEmpty = new(TaskCreationOptions.RunContinuationsAsynchronously);
         return true;

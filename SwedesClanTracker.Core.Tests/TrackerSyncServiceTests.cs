@@ -1,11 +1,98 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using SwedesClanTracker.Core;
+using SwedesClanTracker.Worker;
 
 namespace SwedesClanTracker.Core.Tests;
 
 public class TrackerSyncServiceTests
 {
+    [Fact]
+    public async Task Discovery_keeps_its_first_rename_opportunity_before_the_next_wom_missing_scan()
+    {
+        await using var db = CreateDbContext();
+        var former = new Player { Username = "Former", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        var normal = new Player { Username = "Normal", Status = PlayerStatus.ACTIVE };
+        db.Players.AddRange(former, normal,
+            new Player { Username = "Missing A", Status = PlayerStatus.MISSING_PENDING_REVIEW },
+            new Player { Username = "Missing B", Status = PlayerStatus.MISSING_PENDING_REVIEW });
+        await db.SaveChangesAsync();
+        db.PlayerSnapshots.Add(new PlayerSnapshot
+        {
+            PlayerId = former.Id, Timestamp = DateTimeOffset.UtcNow.AddHours(-2),
+            TotalLevel = 2088, Ehb = 290, Ehp = 627, Collections = 325, PetCount = 4
+        });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        var temple = new FakeTempleClient(["Normal", "Missing A", "Missing B", "Renamed"]);
+        var wom = new FakeWiseOldManClient(new Dictionary<string, string> { ["Normal"] = "Brassican" });
+        var sync = new TrackerSyncService(db, temple, wom);
+        var queue = new PlayerUpdateQueue();
+        await TrackerWorker.QueueRosterAsync(sync, db, queue, default);
+        var renamed = await db.Players.AsNoTracking().SingleAsync(p => p.Username == "Renamed");
+        Assert.Equal(PlayerStatus.NEW_PENDING_REVIEW, renamed.Status);
+
+        // Three successful attempts fit before the next default roster check.
+        for (var slot = 0; slot < 3; slot++)
+        {
+            db.ChangeTracker.Clear();
+            Assert.True(queue.TryDequeue(out var id));
+            var stats = id == renamed.Id
+                ? new PlayerStatsDto(2088, 290, 627, 325)
+                : new PlayerStatsDto(1500, 10, 20, 50);
+            await new TrackerSyncService(db, new FakeTempleClient([], stats, 4), wom)
+                .ProcessPlayerAsync(id, default);
+        }
+
+        db.ChangeTracker.Clear();
+        await TrackerWorker.QueueRosterAsync(sync, db, queue, default);
+        db.ChangeTracker.Clear();
+        Assert.Equal(PlayerStatus.MERGE_SUGGESTED, (await db.Players.SingleAsync(p => p.Id == renamed.Id)).Status);
+        var review = await db.LifecycleEvents.SingleAsync(e => e.PlayerId == renamed.Id &&
+            e.EventType == "MERGE_ACTION_REQUIRED" && e.Status == "OPEN");
+        using var metadata = JsonDocument.Parse(review.MetadataJson);
+        Assert.Equal(former.Id, metadata.RootElement.GetProperty("SuggestedPreviousPlayerId").GetInt32());
+        Assert.True(queue.TryDequeue(out var next));
+        Assert.Equal(normal.Id, next);
+    }
+
+    [Fact]
+    public async Task Refilled_new_players_with_no_stats_do_not_extend_discovery_priority()
+    {
+        await using var db = CreateDbContext();
+        var normal = new Player { Username = "Normal", Status = PlayerStatus.ACTIVE };
+        var second = new Player { Username = "Other", Status = PlayerStatus.ACTIVE };
+        db.Players.AddRange(normal, second);
+        await db.SaveChangesAsync();
+        var names = Enumerable.Range(1, 50).Select(i => $"New{i:00}")
+            .Append(normal.Username).Append(second.Username).ToArray();
+        var temple = new FakeTempleClient(names, stats: null);
+        var wom = new FakeWiseOldManClient(names.ToDictionary(name => name, _ => "Brassican"));
+        var sync = new TrackerSyncService(db, temple, wom);
+        var queue = new PlayerUpdateQueue();
+
+        for (var pass = 0; pass < 4; pass++)
+        {
+            db.ChangeTracker.Clear();
+            await TrackerWorker.QueueRosterAsync(sync, db, queue, default);
+            for (var slot = 0; slot < 3; slot++)
+            {
+                Assert.True(queue.TryDequeue(out var id));
+                // Two normals keep the backlog nonempty even after one gets its turn.
+                if (pass > 0 && slot == 0)
+                    Assert.Equal(pass % 2 == 1 ? normal.Id : second.Id, id);
+                else
+                    Assert.NotEqual(PlayerStatus.ACTIVE, (await db.Players.FindAsync(id))!.Status);
+                db.ChangeTracker.Clear();
+                await sync.ProcessPlayerAsync(id, default);
+            }
+        }
+
+        Assert.Equal(50, await db.Players.CountAsync(p => p.Status == PlayerStatus.NEW_PENDING_REVIEW));
+        Assert.Equal(50, await db.LifecycleEvents.CountAsync(e => e.EventType == "NEW_PLAYER" && e.Status == "OPEN"));
+    }
+
     [Theory]
     [InlineData("rate-limit")]
     [InlineData("http")]

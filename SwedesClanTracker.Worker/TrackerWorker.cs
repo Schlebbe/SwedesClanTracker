@@ -83,23 +83,9 @@ public class TrackerWorker(
                         await db.SaveChangesAsync(stoppingToken);
                     }
 
-                    var ids = await sync.SyncRosterAndQueueAsync(stoppingToken);
-                    var queuedStatuses = await db.Players
-                        .Where(x => ids.Contains(x.Id))
-                        .Select(x => new { x.Id, x.Status })
-                        .ToDictionaryAsync(x => x.Id, x => x.Status, stoppingToken);
-
-                    foreach (var id in ids)
-                    {
-                        if (!queuedStatuses.TryGetValue(id, out var status)) continue;
-                        if (status is PlayerStatus.NEW_PENDING_REVIEW or PlayerStatus.MISSING_PENDING_REVIEW)
-                            queue.EnqueueMissingPriority(id);
-                        else
-                            queue.EnqueueBack(id);
-                    }
-
-                    logger.LogInformation("Queued {Count} players for sync", ids.Count);
-                    await statusReporter.ReportAsync("Tracker", "Roster synced", $"Queued {ids.Count} players for sync.", stoppingToken, new { QueuedPlayers = ids.Count });
+                    var queued = await QueueRosterAsync(sync, db, queue, stoppingToken);
+                    logger.LogInformation("Queued {Count} players for sync", queued);
+                    await statusReporter.ReportAsync("Tracker", "Roster synced", $"Queued {queued} players for sync.", stoppingToken, new { QueuedPlayers = queued });
                     nextRosterSyncUtc = DateTimeOffset.UtcNow.AddMinutes(1);
                 }
 
@@ -177,5 +163,29 @@ public class TrackerWorker(
                 await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
             }
         }
+    }
+
+    public static async Task<int> QueueRosterAsync(
+        ITrackerSyncService sync, TrackerDbContext db, IPlayerUpdateQueue queue, CancellationToken ct)
+    {
+        var discoveries = new HashSet<int>();
+        var ids = await sync.SyncRosterAndQueueAsync(ct, discoveries);
+        var queuedStatuses = await db.Players
+            .Where(x => ids.Contains(x.Id))
+            .Select(x => new { x.Id, x.Status })
+            .ToDictionaryAsync(x => x.Id, x => x.Status, ct);
+
+        foreach (var id in ids)
+        {
+            if (!queuedStatuses.TryGetValue(id, out var status)) continue;
+            if (status is PlayerStatus.NEW_PENDING_REVIEW or PlayerStatus.MISSING_PENDING_REVIEW)
+                queue.EnqueueMissingPriority(id);
+            else
+                queue.EnqueueBack(id);
+        }
+        discoveries.RemoveWhere(id => !queuedStatuses.TryGetValue(id, out var status) ||
+            status != PlayerStatus.NEW_PENDING_REVIEW);
+        queue.SetRosterDiscoveries(discoveries);
+        return ids.Count;
     }
 }

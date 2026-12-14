@@ -5,13 +5,13 @@ namespace SwedesClanTracker.Core;
 
 public interface ITrackerSyncService
 {
-    Task<IReadOnlyList<int>> SyncRosterAndQueueAsync(CancellationToken ct);
+    Task<IReadOnlyList<int>> SyncRosterAndQueueAsync(CancellationToken ct, ISet<int>? newlyDiscovered = null);
     Task ProcessPlayerAsync(int playerId, CancellationToken ct);
 }
 
 public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient, IWiseOldManClient wiseOldManClient) : ITrackerSyncService
 {
-    public async Task<IReadOnlyList<int>> SyncRosterAndQueueAsync(CancellationToken ct)
+    public async Task<IReadOnlyList<int>> SyncRosterAndQueueAsync(CancellationToken ct, ISet<int>? newlyDiscovered = null)
     {
         var now = DateTimeOffset.UtcNow;
         var roster = await templeClient.GetRosterAsync(ct);
@@ -192,6 +192,9 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
             ct);
 
         await db.SaveChangesAsync(ct);
+        // Only this successful pass can grant a first-discovery queue turn.
+        // Existing NEW players may already have attempted a stats fetch.
+        newlyDiscovered?.UnionWith(discoveredPlayers.Select(x => x.Id));
         return queue;
     }
 
