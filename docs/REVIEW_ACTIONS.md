@@ -14,7 +14,10 @@ actually saw**. Never fetch a fresh version just to retry an old confirmation.
   Missing, null, combined or undefined statuses return **400 Bad Request**.
   Defined numeric values remain accepted.
 * For `merge/reassign`, include both `previousUsername` and the selected player's
-  `previousVersion` from when that option was shown.
+  `previousVersion` from when that option was shown. A suggestion or a
+  picker selection must be missing or confirmed removed, even on a refreshed
+  card. Only the deliberate typed overrides (web manual or Discord manual
+  previous name) can select an active identity.
 * `merge/manual` still takes a deliberate, freshly typed `previousUsername`.
   Even for an active subject with no open merge, first display the name, status
   and `reviewVersion` returned by the player version endpoint above. Neither

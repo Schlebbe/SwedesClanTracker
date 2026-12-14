@@ -2719,7 +2719,7 @@ public class DiscordPromotionBotWorker(
             await using var selectionScope = scopeFactory.CreateAsyncScope();
             var snapshot = await ReviewCases.ReadAsync(selectionScope.ServiceProvider.GetRequiredService<TrackerDbContext>(), CancellationToken.None);
             var choice = snapshot.Get(previousId);
-            if (choice is null || !choice.Matches(previousVersion))
+            if (choice is null || !choice.IsSelectablePrevious || !choice.Matches(previousVersion))
             {
                 await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
                 return;
@@ -9094,7 +9094,8 @@ public class DiscordPromotionBotWorker(
             .ToListAsync();
         if (review.SuggestedPrevious is not null) ids.Insert(0, review.SuggestedPrevious.Id);
         return ids.Distinct().Select(cases.Get).OfType<ReviewCase>()
-            .Where(x => !cases.IsControlled(x.Player, playerId)).ToList();
+            .Where(x => x.IsSelectablePrevious && cases.Find(x.Player.Username) == x.Player &&
+                !cases.IsControlled(x.Player, playerId)).ToList();
     }
 
     private async Task<IMessageChannel?> ResolveMessageChannelAsync(ulong channelId)

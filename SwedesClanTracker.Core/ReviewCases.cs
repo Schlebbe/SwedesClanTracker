@@ -21,12 +21,15 @@ public sealed record ReviewCase(
 {
     public bool Matches(string? version) => string.Equals(Version, version, StringComparison.Ordinal);
 
+    public bool IsSelectablePrevious => Player.Status is PlayerStatus.MISSING_PENDING_REVIEW or PlayerStatus.REMOVED_CONFIRMED;
+
     public async Task<bool> IsCurrentAsync(TrackerDbContext db, CancellationToken ct, ReviewCase? selected = null)
     {
         var current = await ReviewCases.ReadAsync(db, ct);
         if (!Matches(current.Get(Player.Id)?.Version) || current.IsControlled(Player)) return false;
         return selected is null ||
-            (selected.Matches(current.Get(selected.Player.Id)?.Version) && !current.IsControlled(selected.Player, Player.Id));
+            (selected.Matches(current.Get(selected.Player.Id)?.Version) &&
+             current.Find(selected.Player.Username) == selected.Player && !current.IsControlled(selected.Player, Player.Id));
     }
 
     // A requeue is delayed work. Bind the exact posted rows as well as the

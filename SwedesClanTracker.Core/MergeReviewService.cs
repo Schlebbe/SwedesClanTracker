@@ -43,7 +43,8 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
         {
             if (string.IsNullOrWhiteSpace(previousUsername)) return new(false, "Previous username is required.");
             target = initial.Find(previousUsername);
-            if (target is null) return new(false, $"Previous player '{previousUsername}' was not found or is ambiguous.");
+            if (target is null) return previousVersion is not null ? MergeActionResult.Changed :
+                new(false, $"Previous player '{previousUsername}' was not found or is ambiguous.");
         }
         if (target is null && action != "abort") return new(false, "No suggested previous player was found.");
         var ids = new[] { newPlayerId, target?.Id, displayed.SuggestedPrevious?.Id }.OfType<int>().Distinct().ToArray();
@@ -67,11 +68,14 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
         else
         {
             var selected = cases.Get(target!.Id);
+            // The explicit typed overrides don't carry a previous version. A fresh
+            // picker version alone is not consent to merge a recovered identity.
             if (selected is null || selected.Player != target || target.Id == newPlayerId ||
+                cases.Find(target.Username) != target ||
                 selected.MergeRequiredId.HasValue || cases.IsControlled(target, newPlayerId) ||
                 !selected.Matches(initial.Get(target.Id)?.Version) ||
                 (previousVersion is not null && !selected.Matches(previousVersion)) ||
-                (action == "confirm" && target.Status is not (PlayerStatus.MISSING_PENDING_REVIEW or PlayerStatus.REMOVED_CONFIRMED)))
+                ((action == "confirm" || previousVersion is not null) && !selected.IsSelectablePrevious))
                 return MergeActionResult.Changed;
             var oldPlayer = await db.Players.SingleOrDefaultAsync(x => x.Id == target.Id, ct);
             if (oldPlayer is null || oldPlayer.Status != target.Status || oldPlayer.Username != target.Username)
