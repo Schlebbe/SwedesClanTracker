@@ -20,7 +20,7 @@ Audit reference: `3f8c642`. Remediation branch: `audit/remediation`, based on `5
 
 ## Where to go next
 
-- **ST-21 / ST-15:** The in-flight posting race was reproduced. The candidate patch remains separate while stale rename controls, terminal cleanup rejection and cancellation after a Discord send are reviewed. This checkpoint does not contain that patch. External writes and database commits are separate. Continue with a durable record of intent and outcome rather than blind replay. Do not select post-merge promotion eligibility policy as part of the posting fix.
+- **ST-21 / ST-15:** Fresh Discord sends now recheck the candidate and exact owner after acknowledgement. Stale cards cannot approve, dismiss, or open a rename. Existing-card edits, a database failure after acknowledgement, and post-merge eligibility remain open. External writes and database commits are separate. Continue with a durable record of intent and outcome rather than blind replay. Do not select post-merge promotion eligibility policy as part of the posting fix.
 - **ST-13 / ST-20 / ST-47 / ST-49:** Keep provider requirements, event provenance, query performance and historical diagnostic data separate from the corrections already made. ST-13 now reports tracker and provider results truthfully; it does not unify the legacy HTTP and Discord policies. Post-attempt HTTP 400/409 bodies are now JSON and 502 explicitly represents an unknown provider write. Success operation IDs are unchanged.
 - **ST-54 / ST-60:** Runtime and staging validate Discord rank mappings; API sample-auth placeholder handling and actual TLS/proxy configuration still need verification. Before a release, verify explicit production Discord settings and legacy client expectations. No live environment was checked here.
 - **ST-11 / ST-59:** Agree on permanent versus temporary pet overrides and the intended private audience for detailed rank audits. Leave existing behavior intact until those decisions are made.
@@ -28,5 +28,5 @@ Audit reference: `3f8c642`. Remediation branch: `audit/remediation`, based on `5
 
 ## Verification
 
-Code checkpoint: `f65dfb4e7919e40e1f1714e1658229dddfc3ec09`.
-**867 .NET tests passed with no skips**, including real loopback Kestrel cookie/session coverage and disposable migrated PostgreSQL tests. **42 frontend tests**, lint, Release frontend build and the bundle guard passed. Synthetic Node, Bash and PowerShell 7 script suites passed; the final Windows service follow-up was parsed on 5.1, but its local execution policy prevented rerunning those mocks on 5.1. The checks used synthetic data and fake services. No audit changes were pushed, merged into main, deployed, or run against production.
+Code checkpoint: `30f72669e580f8712235f9ddd8125d3e5d98947a`.
+**884 .NET tests passed with no skips**, including real loopback Kestrel cookie/session coverage and disposable migrated PostgreSQL tests. **42 frontend tests**, lint, Release frontend build and the bundle guard passed. Synthetic Node, Bash and PowerShell 7 script suites passed; the final Windows service follow-up was parsed on 5.1, but its local execution policy prevented rerunning those mocks on 5.1. The checks used synthetic data and fake services. No audit changes were pushed, merged into main, deployed, or run against production.
