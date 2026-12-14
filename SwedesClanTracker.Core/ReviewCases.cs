@@ -31,7 +31,10 @@ public sealed record ReviewCase(
 
     // A requeue is delayed work. Bind the exact posted rows as well as the
     // case: a replacement can have the same version but a new message ID.
-    public sealed record PostedCards(string Version, LifecycleEvent[] Posts);
+    public sealed record PostedCards(string Version, LifecycleEvent[] Posts)
+    {
+        public required IReadOnlyDictionary<int, string> PostVersions { get; init; }
+    }
 
     public async Task<PostedCards> CapturePostsAsync(TrackerDbContext db, CancellationToken ct)
     {
@@ -49,13 +52,20 @@ public sealed record ReviewCase(
         var posts = rows.Where(x =>
             LifecycleMetadataMatcher.TryGetIntProperty(x.MetadataJson, "RequiredEventId", out var id) && ids.Contains(id))
             .DistinctBy(x => x.EventType).ToArray();
-        var hash = ReviewCases.Fingerprint(new
+        var requirements = related.Where(x => ids.Contains(x.Id)).OrderBy(x => x.Id)
+            .Select(x => new { x.Id, x.MetadataJson }).ToArray();
+        // Keep the original aggregate token for initial requests. A partial retry
+        // must survive a completed sibling's repost, never a changed case or card.
+        string Fingerprint(IEnumerable<LifecycleEvent> selection) => ReviewCases.Fingerprint(new
         {
             Version,
-            Related = related.Where(x => ids.Contains(x.Id)).OrderBy(x => x.Id).Select(x => new { x.Id, x.MetadataJson }),
-            Posts = posts.Select(x => new { x.Id, x.EventType, x.MetadataJson })
+            Related = requirements,
+            Posts = selection.Select(x => new { x.Id, x.EventType, x.MetadataJson })
         });
-        return new(hash, posts);
+        return new(Fingerprint(posts), posts)
+        {
+            PostVersions = posts.ToDictionary(x => x.Id, x => Fingerprint([x]))
+        };
     }
 
     public bool IsMissing => Player.Status == PlayerStatus.MISSING_PENDING_REVIEW &&

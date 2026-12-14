@@ -36,8 +36,11 @@ verification without opening a fresh missing case on every routine scan.
 A competing merge (even a suggestion awaiting its companion row), changed
 identity or new missing episode blocks the handoff for investigation. Posting a
 merge card cannot complete a confirmed handoff in place of live verification.
-A requeue applies only to the same case and
-the exact post IDs and payloads present at the time of the request.
+A requeue applies only to the same case and the exact post IDs and payloads
+present at the time of the request. If a lookup or deletion is unconfirmed,
+the worker keeps only those unresolved cards pending. It looks up each original
+message again before deleting it. A completed sibling can be reposted without
+becoming part of that retry. Changed or resolved cases are not retried.
 Old cleanup jobs without an exact matching requirement and version do not edit
 a card or close any review. No startup migration or historical data rewrite is
 required.

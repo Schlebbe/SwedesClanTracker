@@ -4084,7 +4084,8 @@ public class DiscordPromotionBotWorker(
 
     private async Task<(PostedMessageLookupState State, IUserMessage? Message, ulong? ChannelId, ulong? MessageId)> TryGetPostedUserMessageAsync(
         LifecycleEvent postedEvent,
-        string context)
+        string context,
+        bool requireConfirmedMissing = false)
     {
         ulong? channelId = null;
         ulong? messageId = null;
@@ -4092,7 +4093,8 @@ public class DiscordPromotionBotWorker(
         {
             using var postedDoc = JsonDocument.Parse(postedEvent.MetadataJson);
             if (!TryReadUlong(postedDoc.RootElement, "ChannelId", out var parsedChannelId) ||
-                !TryReadUlong(postedDoc.RootElement, "DiscordMessageId", out var parsedMessageId))
+                !TryReadUlong(postedDoc.RootElement, "DiscordMessageId", out var parsedMessageId) ||
+                (requireConfirmedMissing && (parsedChannelId == 0 || parsedMessageId == 0)))
             {
                 return (PostedMessageLookupState.Malformed, null, channelId, messageId);
             }
@@ -4106,13 +4108,19 @@ public class DiscordPromotionBotWorker(
             }
 
             var existingMessage = await postedChannel.GetMessageAsync(parsedMessageId);
+            if (requireConfirmedMissing && (postedChannel.Id != parsedChannelId ||
+                (existingMessage is not null && (existingMessage.Id != parsedMessageId || existingMessage is not IUserMessage))))
+            {
+                return (PostedMessageLookupState.Malformed, null, channelId, messageId);
+            }
             if (existingMessage is IUserMessage userMessage)
             {
                 return (PostedMessageLookupState.Found, userMessage, channelId, messageId);
             }
             return (PostedMessageLookupState.Missing, null, channelId, messageId);
         }
-        catch (Discord.Net.HttpException ex) when (IsDiscordMessageMissingOrInaccessible(ex))
+        catch (Discord.Net.HttpException ex) when (requireConfirmedMissing
+            ? IsConfirmedMissingMessage(ex) : IsDiscordMessageMissingOrInaccessible(ex))
         {
             return (PostedMessageLookupState.Missing, null, channelId, messageId);
         }
@@ -7447,6 +7455,39 @@ public class DiscordPromotionBotWorker(
         await db.SaveChangesAsync(ct);
     }
 
+    private static bool IsConfirmedMissingMessage(Discord.Net.HttpException ex) =>
+        ex.DiscordCode == DiscordErrorCode.UnknownMessage ||
+        (ex.HttpCode == System.Net.HttpStatusCode.NotFound && ex.DiscordCode is null);
+
+    private async Task<bool> TryDeleteRequeuedMessageAsync(IUserMessage message, CancellationToken ct)
+    {
+        try
+        {
+            await message.DeleteAsync();
+            return true;
+        }
+        catch (Discord.Net.HttpException ex) when (IsConfirmedMissingMessage(ex))
+        {
+            return true; // Gone between the lookup and delete.
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            // The delete may already have succeeded. Look up this exact message
+            // again on the next maintenance cycle before considering another write.
+            logger.LogWarning(ex, "Unconfirmed Discord review deletion for {MessageId}.", message.Id);
+            return false;
+        }
+    }
+
+    private static async Task<ReviewCase.PostedCards?> CurrentRequeuePostsAsync(
+        TrackerDbContext db, int playerId, CancellationToken ct)
+    {
+        var cases = await ReviewCases.ReadAsync(db, ct);
+        var review = cases.Get(playerId);
+        return review is null || cases.IsControlled(review.Player)
+            ? null : await review.CapturePostsAsync(db, ct);
+    }
+
     private async Task ProcessReviewCardRequeueRequests(CancellationToken ct)
     {
         if (_client is null) return;
@@ -7462,27 +7503,37 @@ public class DiscordPromotionBotWorker(
         foreach (var request in requests)
         {
             await using var tx = await ReviewCases.LockAsync(db, ct, request.PlayerId);
-            var cases = await ReviewCases.ReadAsync(db, ct);
-            var review = cases.Get(request.PlayerId);
-            var snapshot = review is null || cases.IsControlled(review.Player)
-                ? null : await review.CapturePostsAsync(db, ct);
-            if (snapshot is null || !MetadataStringEquals(request.MetadataJson, "PostsVersion", snapshot.Version))
-            {
-                request.Status = "DONE"; // Never act on an unbound or replaced card.
-                await db.SaveChangesAsync(ct);
-                if (tx is not null) await tx.CommitAsync(ct);
-                continue;
-            }
+            await db.Entry(request).ReloadAsync(ct);
+            if (db.Entry(request).State == EntityState.Detached || request.Status != "OPEN") continue;
+            var snapshot = await CurrentRequeuePostsAsync(db, request.PlayerId, ct);
+            var metadata = ParseLifecycleMetadataObject(request.MetadataJson);
+            var retry = new JsonObject();
+            var resumed = metadata.TryGetPropertyValue("PendingPostVersions", out var pending);
+            var bound = snapshot is not null && (resumed
+                ? pending is JsonObject
+                : MetadataStringEquals(request.MetadataJson, "PostsVersion", snapshot.Version));
 
-            foreach (var post in snapshot.Posts)
+            foreach (var post in bound ? snapshot!.Posts : [])
             {
+                var key = post.Id.ToString(CultureInfo.InvariantCulture);
+                var version = snapshot!.PostVersions[post.Id];
+                if (WasRequeued(post) || (resumed && pending![key]?.ToString() != version)) continue;
+
+                var lookup = await TryGetPostedUserMessageAsync(post, $"manual-requeue:{post.Id}", requireConfirmedMissing: true);
+                ct.ThrowIfCancellationRequested();
+                if (lookup.State == PostedMessageLookupState.Malformed) continue;
+                // Posted rows can be patched or replaced during a Discord read.
+                var current = await CurrentRequeuePostsAsync(db, request.PlayerId, ct);
+                if (current?.PostVersions.GetValueOrDefault(post.Id) != version) continue;
+                if (lookup.State == PostedMessageLookupState.Unknown ||
+                    (lookup.Message is not null && !await TryDeleteRequeuedMessageAsync(lookup.Message, ct)))
+                {
+                    retry[key] = version;
+                    continue;
+                }
+
                 var postedEvent = await db.LifecycleEvents.SingleOrDefaultAsync(x => x.Id == post.Id, ct);
                 if (postedEvent is null || post.MetadataJson != postedEvent.MetadataJson) continue;
-                var lookup = await TryGetPostedUserMessageAsync(postedEvent, $"manual-requeue:{postedEvent.Id}");
-                if (lookup.State == PostedMessageLookupState.Found && lookup.Message is not null)
-                    await lookup.Message.DeleteAsync();
-                else if (lookup.State != PostedMessageLookupState.Missing)
-                    continue;
 
                 // Retain delivery history without treating a deleted card as
                 // current while its replacement is still pending.
@@ -7498,7 +7549,13 @@ public class DiscordPromotionBotWorker(
                     "manual-requeue-request", ct);
             }
 
-            request.Status = "DONE";
+            if (retry.Count == 0)
+                request.Status = "DONE";
+            else
+            {
+                metadata["PendingPostVersions"] = retry;
+                request.MetadataJson = metadata.ToJsonString();
+            }
             await db.SaveChangesAsync(ct);
             if (tx is not null) await tx.CommitAsync(ct);
         }
