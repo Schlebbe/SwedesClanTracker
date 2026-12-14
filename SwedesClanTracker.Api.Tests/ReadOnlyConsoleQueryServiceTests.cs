@@ -136,7 +136,23 @@ public sealed class ReadOnlyConsoleQueryServiceTests
         var queue = await console.GetReviews("promotion", null, null);
         Assert.Equal(3, queue.TotalCount);
         Assert.Equal(1, Assert.Single(queue.Lanes).Count);
-        Assert.Equal("Other", Assert.Single(queue.Items, x => x.State == "open").Subject);
+        async Task<ConsoleReviewDetailResponse> Detail(string caseId) =>
+            Assert.IsType<ConsoleReviewDetailResponse>(Assert.IsType<OkObjectResult>(
+                (await console.GetReviewDetail(caseId, default)).Result).Value);
+
+        var unrelated = await Detail(Assert.Single(queue.Items, x => x.State == "open").CaseId);
+        Assert.Equal("Other", unrelated.Case.Subject);
+        Assert.Equal("open", unrelated.Case.State);
+        Assert.Contains(unrelated.Case.Actions, x => x.ActionId == "approve");
+        Assert.Empty(unrelated.Case.RelatedCases);
+        Assert.Empty(unrelated.SuppressedSignals);
+        var controlling = eventType == "MERGE_ACTION_REQUIRED" ? await Detail("rename-merge:20") : null;
+        if (controlling != null)
+        {
+            Assert.Equal("open", controlling.Case.State);
+            Assert.Equal(2, controlling.Case.SupersededCases.Count);
+            Assert.Equal(2, controlling.SuppressedSignals.Count);
+        }
         var overview = await console.GetOverview(default);
         Assert.Equal(1, overview.RosterAttention.Single(x => x.Kind == "promotion").Count);
         Assert.Equal(1, overview.OpenWork.Single(x => x.Lane == "promotion").Count);
@@ -153,10 +169,21 @@ public sealed class ReadOnlyConsoleQueryServiceTests
             Assert.Equal("superseded", item.State);
             Assert.Contains("paused", item.Summary, StringComparison.OrdinalIgnoreCase);
             Assert.Empty(item.Actions);
-            if (eventType == "MERGE_ACTION_REQUIRED")
-                Assert.Equal("rename-merge:20", Assert.Single(item.RelatedCases).CaseId);
+            var paused = await Detail(item.CaseId);
+            Assert.Empty(paused.SuppressedSignals);
+            Assert.Empty(paused.Case.SupersededCases);
+            if (controlling != null)
+            {
+                var parent = Assert.Single(paused.Case.RelatedCases);
+                Assert.Equal("controlling", parent.Relationship);
+                Assert.Equal(controlling.Case.CaseId, parent.CaseId);
+                Assert.Equal(parent, Assert.Single(item.RelatedCases));
+                var child = Assert.Single(controlling.Case.SupersededCases, x => x.CaseId == item.CaseId);
+                Assert.Equal("superseded", child.Relationship);
+                Assert.Contains($"Promotion for {item.Subject} is paused by this rename review.", controlling.SuppressedSignals);
+            }
             else
-                Assert.Empty(item.RelatedCases);
+                Assert.Empty(paused.Case.RelatedCases);
             var profile = await CreateService(db).GetProfileAsync(id, null, default);
             Assert.DoesNotContain(profile!.OpenCases, x => x.Family == "promotion");
             var detail = Assert.IsType<AdminQueueCaseDetailDto>(
@@ -172,8 +199,10 @@ public sealed class ReadOnlyConsoleQueryServiceTests
         Assert.All(await db.PromotionCandidates.AsNoTracking().ToListAsync(), x => Assert.Equal(PromotionStatus.PENDING, x.Status));
     }
 
-    [Fact]
-    public async Task Review_projection_derives_merge_precedence_and_suppression()
+    [Theory]
+    [InlineData("MERGE_ACTION_REQUIRED", "rename-merge")]
+    [InlineData("TEMPLE_NAME_CHANGE_REQUIRED", "temple-name-change")]
+    public async Task Review_projection_derives_rename_precedence_and_suppression(string eventType, string family)
     {
         await using var db = CreateDatabase();
         var now = DateTimeOffset.UtcNow;
@@ -181,18 +210,20 @@ public sealed class ReadOnlyConsoleQueryServiceTests
         db.Players.Add(player);
         await db.SaveChangesAsync();
         db.LifecycleEvents.AddRange(
-            new LifecycleEvent { PlayerId = player.Id, EventType = "MERGE_ACTION_REQUIRED", MetadataJson = JsonUtil.Serialize(new { player.Username, SuggestedPrevious = "Ironhold" }), Status = "OPEN", CreatedAt = now },
+            new LifecycleEvent { PlayerId = player.Id, EventType = eventType, MetadataJson = JsonUtil.Serialize(new { player.Username, SuggestedPrevious = "Ironhold" }), Status = "OPEN", CreatedAt = now },
             new LifecycleEvent { PlayerId = player.Id, EventType = "TEMPLE_MISSING_ACTION_REQUIRED", MetadataJson = JsonUtil.Serialize(new { player.Username, InTemple = false }), Status = "OPEN", CreatedAt = now.AddMinutes(-2) });
         await db.SaveChangesAsync();
         var service = CreateService(db);
 
         var queue = await service.GetReviewQueueAsync(null, null, null, 1, 50, CancellationToken.None);
-        var merge = Assert.Single(queue.Items, x => x.Family == "rename-merge");
+        var merge = Assert.Single(queue.Items, x => x.Family == family);
         var temple = Assert.Single(queue.Items, x => x.Family == "temple-missing");
 
         Assert.Equal("open", merge.State);
         Assert.Equal("superseded", temple.State);
-        Assert.Contains(merge.SupersededCases, related => related.CaseId == temple.CaseId);
+        Assert.Contains(merge.SupersededCases, related => related.CaseId == temple.CaseId && related.Relationship == "superseded");
+        Assert.Contains(temple.RelatedCases, related => related.CaseId == merge.CaseId && related.Relationship == "controlling");
+        Assert.Empty((await service.GetReviewDetailAsync(temple.CaseId, default))!.SuppressedSignals);
     }
 
     [Fact]

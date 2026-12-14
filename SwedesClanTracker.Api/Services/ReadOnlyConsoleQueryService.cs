@@ -286,10 +286,9 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         if (item is null) return null;
 
         var suppressedSignals = item.SupersededCases
-            .Select(x => $"{x.Family} work for {x.Subject} is superseded by this case.")
-            .Concat(item.RelatedCases
-                .Where(x => x.Relationship is "suppressed" or "superseded")
-                .Select(x => $"{x.Family} signal for {x.Subject} is {x.Relationship}."))
+            .Select(x => x.Family == "promotion"
+                ? $"Promotion for {x.Subject} is paused by this rename review."
+                : $"{x.Family} work for {x.Subject} is superseded by this case.")
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
 
@@ -525,8 +524,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
                 item.Actions = [];
                 if (item.Family != "promotion")
                     item.Warnings.Add("Independent missing-roster or WOM-only actions are suppressed while the rename review is open; the underlying evidence is retained.");
-                merge.SupersededCases.Add(new ConsoleRelatedCaseResponse(item.CaseId, item.Family, "superseded", item.Subject));
-                item.RelatedCases.Add(new ConsoleRelatedCaseResponse(merge.CaseId, merge.Family, "superseded", merge.Subject));
+                LinkSupersededCase(merge, item);
             }
         }
 
@@ -536,8 +534,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             {
                 item.State = "superseded";
                 item.Precedence = "Temple name-change evidence is the controlling review signal.";
-                templeNameChange.SupersededCases.Add(new ConsoleRelatedCaseResponse(item.CaseId, item.Family, "superseded", item.Subject));
-                item.RelatedCases.Add(new ConsoleRelatedCaseResponse(templeNameChange.CaseId, templeNameChange.Family, "superseded", templeNameChange.Subject));
+                LinkSupersededCase(templeNameChange, item);
             }
         }
 
@@ -552,6 +549,12 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             temple.RelatedCases.Add(new ConsoleRelatedCaseResponse(wom.CaseId, wom.Family, "related", wom.Subject));
             wom.RelatedCases.Add(new ConsoleRelatedCaseResponse(temple.CaseId, temple.Family, "related", temple.Subject));
         }
+    }
+
+    private static void LinkSupersededCase(ReviewCaseData controlling, ReviewCaseData superseded)
+    {
+        controlling.SupersededCases.Add(new(superseded.CaseId, superseded.Family, "superseded", superseded.Subject));
+        superseded.RelatedCases.Add(new(controlling.CaseId, controlling.Family, "controlling", controlling.Subject));
     }
 
     private static bool IsCaseControlledByMerge(ReviewCaseData item, ReviewCaseData merge)
