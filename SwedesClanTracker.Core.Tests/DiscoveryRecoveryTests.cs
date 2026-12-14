@@ -8,6 +8,8 @@ public sealed partial class DiscordMissingActionBehaviorTests
 {
     [Theory]
     [InlineData("automatic", true)]
+    [InlineData("automatic-preloaded", true)]
+    [InlineData("automatic-during-fetch", true)]
     [InlineData("overlap", false)]
     [InlineData("legacy", false)]
     [InlineData("reinstate", false)]
@@ -104,6 +106,17 @@ public sealed partial class DiscordMissingActionBehaviorTests
         Assert.True(locked);
     }
 
+    [Postgres.PostgresFact]
+    public async Task Postgres_discovery_recovers_during_the_first_missing_fetch_without_consuming_a_later_update()
+    {
+        await using var cluster = new Postgres.DisposablePostgres();
+        await cluster.StartAsync();
+        await using var discord = await cluster.OpenAsync();
+        await discord.Database.MigrateAsync();
+        await using var processing = await cluster.OpenAsync();
+        await ExerciseRecoveryAsync("automatic-during-fetch", true, discord, processing);
+    }
+
     private static async Task ExerciseRecoveryAsync(
         string path, bool shouldMatch, TrackerDbContext db, TrackerDbContext processing)
     {
@@ -124,7 +137,13 @@ public sealed partial class DiscordMissingActionBehaviorTests
         var id = Assert.Single(await sync.SyncRosterAndQueueAsync(default));
         await sync.ProcessPlayerAsync(id, default); // No accepted stats before the next WOM-missing scan.
         db.ChangeTracker.Clear();
-        Assert.Equal(id, Assert.Single(await sync.SyncRosterAndQueueAsync(default)));
+        // The worker shares a context between roster reconciliation and its
+        // first dequeue. Keep the actual tracked MISSING row across Discord I/O.
+        var sharedRoster = path is "automatic-preloaded" or "automatic-during-fetch" or "legacy";
+        var roster = sharedRoster ? new TrackerSyncService(processing, temple, new FakeWiseOldManClient()) : sync;
+        Assert.Equal(id, Assert.Single(await roster.SyncRosterAndQueueAsync(default)));
+        if (sharedRoster)
+            Assert.Equal(PlayerStatus.MISSING_PENDING_REVIEW, processing.Players.Local.Single(p => p.Id == id).Status);
         db.ChangeTracker.Clear();
         var missing = await db.Players.AsNoTracking().SingleAsync(p => p.Id == id);
         Assert.Equal(PlayerStatus.MISSING_PENDING_REVIEW, missing.Status);
@@ -194,26 +213,46 @@ public sealed partial class DiscordMissingActionBehaviorTests
         else if (path == "reinstate")
             await InvokeHandlerAsync(worker, "HandleMissingWomButtonAsync", CreateComponent(),
                 ["wommissing", "reinstate", id.ToString(), await VersionAsync(db, id)]);
-        else
+        else if (path != "automatic-during-fetch")
             await InvokePrivateAsync(worker, "PostWomMissingActionMessages", CancellationToken.None);
 
-        db.ChangeTracker.Clear();
-        Assert.Equal(PlayerStatus.ACTIVE, (await db.Players.AsNoTracking().SingleAsync(p => p.Id == id)).Status);
-        Assert.Equal(0, state.SendCalls);
-        if (path == "later-player") Assert.Equal(2, secondLookups);
-        Assert.Equal("DONE", (await db.LifecycleEvents.SingleAsync(e => e.PlayerId == id &&
-            e.EventType == "WOM_MISSING_ACTION_REQUIRED")).Status);
-        var pending = await db.LifecycleEvents.Where(e => e.PlayerId == id &&
-            e.EventType == RenameReviewEventTypes.RecheckRequested && e.Status == "OPEN").ToListAsync();
-        if (path == "abort-with-update")
-            Assert.True(LifecycleMetadataMatcher.HasStringProperty(Assert.Single(pending).MetadataJson, "Source", "discord-slash-update"));
+        async Task AssertRecoveredAsync()
+        {
+            db.ChangeTracker.Clear();
+            Assert.Equal(PlayerStatus.ACTIVE, (await db.Players.AsNoTracking().SingleAsync(p => p.Id == id)).Status);
+            Assert.Equal(0, state.SendCalls);
+            if (path == "later-player") Assert.Equal(2, secondLookups);
+            Assert.Equal("DONE", (await db.LifecycleEvents.SingleAsync(e => e.PlayerId == id &&
+                e.EventType == "WOM_MISSING_ACTION_REQUIRED")).Status);
+            var pending = await db.LifecycleEvents.Where(e => e.PlayerId == id &&
+                e.EventType == RenameReviewEventTypes.RecheckRequested && e.Status == "OPEN").ToListAsync();
+            if (path == "abort-with-update")
+                Assert.True(LifecycleMetadataMatcher.HasStringProperty(Assert.Single(pending).MetadataJson, "Source", "discord-slash-update"));
+            Assert.Equal(shouldMatch || path is "abort-during-fetch" or "abort-during-wom" ? 1 : 0, pending.Count);
+            db.ChangeTracker.Clear();
+        }
+        if (path != "automatic-during-fetch") await AssertRecoveredAsync();
 
         // No intervening roster pass: only an eligible recovery or an explicit
         // recheck may create a suggestion on the first accepted observation.
-        db.ChangeTracker.Clear();
+        int[]? requestIds = null;
+        if (path == "automatic-during-fetch")
+        {
+            await InvokePrivateAsync(worker, "QueuePriorityUpdateAsync", "New Name", "Tester");
+            requestIds = [await db.LifecycleEvents.Where(e => e.PlayerId == id &&
+                e.EventType == "PRIORITY_UPDATE_REQUEST").Select(e => e.Id).SingleAsync()];
+            db.ChangeTracker.Clear();
+        }
         var stats = new PriorityRoster(["New Name"], async (_, _) =>
         {
             if (path == "abort-during-fetch") await SelectAndAbortAsync(db);
+            if (path == "automatic-during-fetch")
+            {
+                Assert.Null(processing.Database.CurrentTransaction);
+                await InvokePrivateAsync(worker, "PostWomMissingActionMessages", CancellationToken.None);
+                await AssertRecoveredAsync();
+                await InvokePrivateAsync(worker, "QueuePriorityUpdateAsync", "New Name", "Tester");
+            }
             return new(2088, 290, 627, 325);
         });
         if (path == "abort-during-wom")
@@ -223,15 +262,23 @@ public sealed partial class DiscordMissingActionBehaviorTests
                 wom.DuringRoleRead = null;
                 await SelectAndAbortAsync(db);
             };
-        processing.ChangeTracker.Clear();
-        await new TrackerSyncService(processing, stats, wom).ProcessPlayerAsync(id, default);
+        if (!sharedRoster) processing.ChangeTracker.Clear();
+        await new TrackerSyncService(processing, stats, wom).ProcessPlayerAsync(id, default, requestIds);
         Assert.Single(await processing.PlayerSnapshots.AsNoTracking().Where(p => p.PlayerId == id).ToListAsync());
         db.ChangeTracker.Clear();
         Assert.Equal(shouldMatch ? PlayerStatus.MERGE_SUGGESTED : PlayerStatus.ACTIVE,
             (await db.Players.SingleAsync(p => p.Id == id)).Status);
-        Assert.False(await db.LifecycleEvents.AnyAsync(e => e.PlayerId == id &&
-            e.EventType == RenameReviewEventTypes.RecheckRequested && e.Status == "OPEN"));
-        Assert.Equal(shouldMatch || path is "abort-during-fetch" or "abort-during-wom" ? 1 : 0, pending.Count);
+        var remaining = await db.LifecycleEvents.Where(e => e.PlayerId == id &&
+            e.EventType == RenameReviewEventTypes.RecheckRequested && e.Status == "OPEN").ToListAsync();
+        if (path == "automatic-during-fetch")
+        {
+            Assert.True(LifecycleMetadataMatcher.HasStringProperty(Assert.Single(remaining).MetadataJson, "Source", "discord-slash-update"));
+            var requests = await db.LifecycleEvents.Where(e => e.PlayerId == id &&
+                e.EventType == "PRIORITY_UPDATE_REQUEST").OrderBy(e => e.Id).ToListAsync();
+            Assert.Equal(new[] { "DONE", "OPEN" }, requests.Select(e => e.Status).ToArray());
+        }
+        else
+            Assert.Empty(remaining);
         var suggestions = await db.LifecycleEvents.Where(e => e.PlayerId == id && e.EventType == "MERGE_ACTION_REQUIRED" &&
             e.Status == "OPEN").ToListAsync();
         if (shouldMatch)

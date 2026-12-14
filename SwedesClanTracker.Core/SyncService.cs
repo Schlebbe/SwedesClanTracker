@@ -505,10 +505,10 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
 
         var player = await db.Players.FirstOrDefaultAsync(x => x.Id == playerId, ct);
         if (player is null) return;
-        List<LifecycleEvent> rechecks = player.Status == PlayerStatus.ACTIVE
-            ? await db.LifecycleEvents.Where(x => x.PlayerId == player.Id &&
-                x.EventType == RenameReviewEventTypes.RecheckRequested && x.Status == "OPEN").ToListAsync(ct)
-            : [];
+        Task<List<LifecycleEvent>> OpenRechecksAsync() =>
+            db.LifecycleEvents.Where(x => x.PlayerId == playerId &&
+                x.EventType == RenameReviewEventTypes.RecheckRequested && x.Status == "OPEN").ToListAsync(ct);
+        List<LifecycleEvent> rechecks = player.Status == PlayerStatus.ACTIVE ? await OpenRechecksAsync() : [];
         var stats = await templeClient.GetPlayerStatsAsync(player.Username, ct);
         if (stats is null) return;
         var apiPets = await templeClient.GetPetsAsync(player.Username, ct);
@@ -579,17 +579,28 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
         var womRole = player.Status == PlayerStatus.REMOVED_CONFIRMED
             ? null
             : await wiseOldManClient.GetMemberRoleAsync(player.Username, ct);
-        var deferred = rechecks.Any(DeferredDiscovery.IsMarker);
-        await using var decision = deferred ? await ReviewCases.LockAsync(db, ct, playerId) : null;
-        if (deferred)
+        // The first dequeue shares the roster's tracked MISSING row. Discord
+        // can recover it before that dequeue, or even during the fetch above.
+        var firstMissingSample = player.Status == PlayerStatus.MISSING_PENDING_REVIEW &&
+            player.LastSynced is null && latestSnapshot is null;
+        var verifyDiscovery = firstMissingSample || rechecks.Any(DeferredDiscovery.IsMarker);
+        await using var decision = verifyDiscovery ? await ReviewCases.LockAsync(db, ct, playerId) : null;
+        if (verifyDiscovery)
         {
+            var priorStatus = player.Status;
             var before = (player.Username, player.StoredPetCount, player.ManualPetOverride, player.LastSynced);
             await db.Entry(player).ReloadAsync(ct);
             // A transfer, another sync or an override supersedes the whole sample.
             // A retired marker alone does not: still accept these stats and /update.
-            if (db.Entry(player).State == EntityState.Detached || player.Status != PlayerStatus.ACTIVE ||
+            if (db.Entry(player).State == EntityState.Detached ||
+                (player.Status != priorStatus && player.Status != PlayerStatus.ACTIVE) ||
                 (player.Username, player.StoredPetCount, player.ManualPetOverride, player.LastSynced) != before)
                 return;
+
+            // Pick up automatic evidence only. A /update issued during this
+            // lookup still owns its own request and manual rename check.
+            if (firstMissingSample && player.Status == PlayerStatus.ACTIVE)
+                rechecks = (await OpenRechecksAsync()).Where(DeferredDiscovery.IsMarker).ToList();
         }
 
         player.StoredPetCount = candidateStoredPetCount;
