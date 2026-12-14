@@ -99,10 +99,11 @@ Discord profile/configuration helpers still restart Worker by default;
 their optional `-NoRestart` stages configuration without changing its running
 state. Use `-WhatIf` to preview either workflow without remote side effects.
 
-Run the isolated deployment/profile regressions without accessing a Pi:
+Run the isolated Pi regressions without accessing a Pi (the env check uses Git for Windows `awk.exe` on PATH):
 
 ```powershell
 pwsh -NoProfile -File scripts/windows/pi/tests/deployment-and-discord-regression.ps1
+pwsh -NoProfile -File scripts/windows/pi/tests/redacted-env-regression.ps1
 ```
 
 ### Runbook By Intent (Windows-Only, No Linux Commands Needed)
@@ -121,8 +122,13 @@ Approve UAC prompts for scripts that stop/start Windows services.
   - `scripts/windows/pi/discord/get-pi-discord-profile.ps1`
 - Verify Pi burn-in health:
   - `scripts/windows/pi/verify-pi-stack.ps1`
-- Check redacted Pi runtime env values (safe output):
-  - `scripts/windows/pi/get-pi-redacted-env.ps1`
+- Check selected assignment names in the Pi API and Worker env files:
+  - `scripts/windows/pi/get-pi-redacted-env.ps1` now reports only `present` or
+    `missing` for a fixed list of keys per file. It checks case-insensitive
+    `KEY=...` lines, including empty assignments, not effective service settings.
+    Values, comments and other keys are omitted. The Pi needs `base64` and
+    noninteractive sudo access to `awk`. Incomplete or unexpected responses fail
+    without printing a partial report or raw errors.
 - Manage Pi sudo access bootstrap for Codex/operator automation:
   - `scripts/windows/pi/set-pi-sudo-access.ps1`
 - Run promotion posted-event ownership repair (dry-run by default):
