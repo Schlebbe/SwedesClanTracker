@@ -113,6 +113,12 @@ Run the isolated Pi regressions without accessing a Pi (the env check uses Git f
 ```powershell
 pwsh -NoProfile -File scripts/windows/pi/tests/deployment-and-discord-regression.ps1
 pwsh -NoProfile -File scripts/windows/pi/tests/redacted-env-regression.ps1
+pwsh -NoProfile -File scripts/windows/pi/tests/remote-failure-regression.ps1
+```
+
+```bash
+bash scripts/linux/tests/wrapper-regression.sh
+bash scripts/linux/tests/backup-regression.sh
 ```
 
 ### Runbook By Intent (Windows-Only, No Linux Commands Needed)
@@ -222,21 +228,35 @@ Do not port-forward the dashboard or API from the router.
   - `scripts/windows/pi/rollback-to-windows.ps1`
 
 ## PostgreSQL Backup And Restore
-Create a backup on the Pi:
+The runner and timer use `SWEDES_DB_NAME` (default: `swedesclantracker`). For a custom
+name, substitute the same name as database setup in **both** commands below.
+Reinstall the timer after changing the name or updating the runner. Installation
+checks the target and persists the name; each backup checks it again.
+
 ```bash
-pg_dump -U swedes -h localhost -Fc swedesclantracker > swedesclantracker.dump
+# One-off backup (also applies retention)
+sudo env SWEDES_DB_NAME=swedesclantracker bash scripts/linux/run-pi-backup.sh
+# Install daily backups at 03:30 local time
+sudo bash scripts/linux/install-pi-backup-timer.sh swedesclantracker
 ```
 
-Restore into a fresh database:
+Both Pi env files must specify the same simple local `ConnectionStrings__DefaultConnection`
+as in the examples (Host=localhost or 127.0.0.1, port 5432, Database, Username,
+Password). Other options, quotes, escapes, ambiguous or mismatched targets are
+refused. These checks cover files, not running services or overrides. Dumps use
+the local PostgreSQL socket in `/var/run/postgresql` on port 5432.
+
+Use a dedicated root-owned directory, not writable by group or others, on a
+filesystem with hard links (default `/var/backups/swedesclantracker`). The
+runner publishes a timestamped dump only after `pg_dump` and an offline
+`pg_restore` read-through succeed (GNU timeout: 30 minutes per step), then
+prunes old dumps for that database (default retention: 7 days). Copy verified
+backups off the Pi. A read-through is **not** a restore test.
+
+Periodically restore a copy into a new disposable database, never the active one:
 ```bash
 createdb -U swedes -h localhost swedesclantracker_restore
-pg_restore -U swedes -h localhost -d swedesclantracker_restore swedesclantracker.dump
-```
-
-For automated backups, prefer writing dumps to a directory that is copied off the Pi.
-To install a daily local backup timer on the Pi:
-```bash
-sudo scripts/linux/install-pi-backup-timer.sh
+pg_restore --exit-on-error -U swedes -h localhost -d swedesclantracker_restore /path/to/copy.dump
 ```
 
 ## Discord Bot
