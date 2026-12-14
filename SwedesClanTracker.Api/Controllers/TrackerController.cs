@@ -74,7 +74,7 @@ public class TrackerController(TrackerDbContext db, ITrackerSyncService syncServ
     }
 
     // Legacy response name: this process reconciles the roster and counts the plan.
-    // Only TrackerWorker enqueues player refreshes, on its own roster pass.
+    // TrackerWorker enqueues its own roster plan on a separate pass.
     [HttpPost("sync/run-once")]
     public async Task<IActionResult> RunSync(CancellationToken ct)
     {

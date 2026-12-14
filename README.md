@@ -242,12 +242,27 @@ Deploy and then verify separately from the workstation (requires SSH and
 rsync). Replace both placeholders and verify the host first. Deployment
 replaces the published files and restarts the services.
 
+A fresh install protects `/etc/swedesclantracker` (root, mode 0750) and its
+env files (0600). Use an authorized operator account with noninteractive
+SSH and sudo for deployment. The strict verifier uses `sudo -n true` to
+decide whether to run `ls` and `systemctl` with `sudo -n`; otherwise it runs
+them unprivileged. On a fresh install that fallback can fail at the directory
+check. Do not loosen permissions. Have an authorized operator check locally
+if the required access isn't available.
+
 ```bash
 PI_TARGET='user@host'
 PI_KEY='/path/to/ssh/key'
-bash scripts/linux/deploy-to-pi.sh "$PI_TARGET" "$PI_KEY"
+bash scripts/linux/deploy-to-pi.sh "$PI_TARGET" "$PI_KEY" &&
 bash scripts/linux/verify-pi-stack.sh "$PI_TARGET" "$PI_KEY"
 ```
+
+Check the verifier version in your checkout. The strict version fails unless
+the API, Worker and nginx are each enabled and active and the Pi's local
+`/api/dashboard` probe returns HTTP 200 or 401. A 401 confirms a response,
+not authenticated access. Older scripts list the env files without sudo
+and only print the probe status. With those scripts, verify each unit and
+the status yourself; successful script exit alone is not a health check.
 
 ### On the Pi after deployment
 
