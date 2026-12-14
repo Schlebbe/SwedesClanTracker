@@ -62,6 +62,9 @@ public sealed class RunSyncContractTests
         public Task<PlayerStatsDto?> GetPlayerStatsAsync(string username, CancellationToken ct) => throw new NotSupportedException();
         public Task<int?> GetPetsAsync(string username, CancellationToken ct) => throw new NotSupportedException();
         public Task<string?> GetMemberRoleAsync(string username, CancellationToken ct) => throw new NotSupportedException();
+        public string? FreshRole { get; set; }
+        public Task<string?> GetMemberRoleFreshAsync(string username, CancellationToken ct) =>
+            FreshRole is not null && username == "Existing" ? Task.FromResult<string?>(FreshRole) : throw new NotSupportedException();
         public Task<bool> IsImpAccountAsync(string username, CancellationToken ct) => throw new NotSupportedException();
         public Task<WomRoleUpdateResult> UpdateMemberRoleAsync(string username, string role, CancellationToken ct, bool invalidateCache = true) => throw new NotSupportedException();
         public Task<(bool Success, string Details)> RemoveMemberAsync(string username, CancellationToken ct) => throw new NotSupportedException();

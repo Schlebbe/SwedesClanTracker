@@ -23,7 +23,7 @@ internal sealed record PromotionWomAttempt(
     }
 
     internal static async Task<Pending> FindAsync(
-        TrackerDbContext db, PromotionCandidate candidate, Player player, CancellationToken ct)
+        TrackerDbContext db, PromotionCandidate? candidate, Player player, CancellationToken ct)
     {
         var matching = new List<LifecycleEvent>();
         int? highestTarget = null;
@@ -36,31 +36,27 @@ internal sealed record PromotionWomAttempt(
             PromotionWomAttempt? previous;
             try { previous = JsonSerializer.Deserialize<PromotionWomAttempt>(row.MetadataJson); }
             catch (JsonException) { previous = null; }
+            var sameName = previous is not null && string.Equals(UsernameRules.NormalizeUsername(previous.Player),
+                UsernameRules.NormalizeUsername(player.Username), StringComparison.OrdinalIgnoreCase);
+            var sameCandidate = candidate is not null && previous?.CandidateId == candidate.Id;
+            if (row.PlayerId != player.Id && previous?.PlayerId != player.Id && !sameName && !sameCandidate) continue;
             if (previous is null || previous.CandidateId <= 0 || previous.PlayerId <= 0 ||
                 string.IsNullOrWhiteSpace(previous.Player) || !RankRules.IsKnownClanRank(previous.OldRank) ||
                 !RankRules.IsKnownClanRank(previous.RequestedRole))
-            {
-                if (row.PlayerId == player.Id || previous?.CandidateId == candidate.Id)
-                    return new(null, [], "An earlier Wise Old Man attempt has incomplete evidence. Verify it manually.");
-                continue;
-            }
+                return new(null, [], "An earlier Wise Old Man attempt has incomplete evidence. Verify it manually.");
 
             // Merge transfers both candidates and events. Never resume the
             // original request with a different owner, name or transition.
             var sameOwner = row.PlayerId == player.Id && previous.PlayerId == player.Id && previous.Player == player.Username;
-            if (previous.CandidateId == candidate.Id &&
+            if (sameCandidate && candidate is not null &&
                 (!sameOwner || previous.OldRank != candidate.OldRank || previous.RequestedRole != candidate.NewRank))
                 return new(null, [], "The promotion changed after a Wise Old Man attempt. Verify the player and replace the stale proposal.");
-
-            var sameName = string.Equals(UsernameRules.NormalizeUsername(previous.Player),
-                UsernameRules.NormalizeUsername(player.Username), StringComparison.OrdinalIgnoreCase);
-            if (row.PlayerId != player.Id && previous.PlayerId != player.Id && !sameName) continue;
 
             // Changing eligibility or replacing a card must not turn a lagging
             // read into a downgrade. Require a fresh role at least as high as
             // every unresolved write before permitting a strictly higher PUT.
             highestTarget = Math.Max(highestTarget ?? 0, RankRules.RankOrder(previous.RequestedRole));
-            if (sameOwner && RankRules.IsExactKnownClanRankMatch(previous.RequestedRole, candidate.NewRank))
+            if (sameOwner && candidate is not null && RankRules.IsExactKnownClanRankMatch(previous.RequestedRole, candidate.NewRank))
                 matching.Add(row);
         }
         return new(highestTarget, matching);

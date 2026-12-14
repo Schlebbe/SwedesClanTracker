@@ -261,8 +261,9 @@ public class RankRulesTests
     }
 
     [Fact]
-    public void ClassifyPromotionCandidate_TreatsMemberAsNeedingBrassicanWomUpdate()
+    public void Legacy_Member_classification_is_recognized_but_excluded_from_promotions()
     {
+        Assert.True(RankRules.IsExcludedFromWomPromotion("Member"));
         Assert.Equal(
             PromotionCandidateType.needs_wom_rank_update,
             RankRules.ClassifyPromotionCandidate("Brassican", "Member"));

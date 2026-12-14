@@ -691,7 +691,7 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
 
         var hasCurrentPromotion = await PendingPromotionLifecycle.RefreshAsync(
             db, player, syncedAt, "player-sync", dismissReached: true, ct);
-        var isRankUpgradeExcludedRole = RankRules.IsSpecialWomRole(womRole ?? "");
+        var isRankUpgradeExcludedRole = RankRules.IsExcludedFromWomPromotion(womRole);
         if (isRankUpgradeExcludedRole)
         {
             var pendingForExcludedRole = await db.PromotionCandidates

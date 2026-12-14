@@ -190,8 +190,7 @@ public sealed class PromotionApprovalServiceTests
 
     [Theory]
     [InlineData("Member", "brassican")]
-    [InlineData("Brassican", "member")]
-    [InlineData(null, "Member")]
+    [InlineData(null, "Brassican")]
     public async Task Approval_checks_a_fresh_lower_role_once_and_audits_the_actual_pre_write_role(
         string? stored, string current)
     {
@@ -217,6 +216,8 @@ public sealed class PromotionApprovalServiceTests
     [InlineData("Captain", false)]
     [InlineData("Captain", true)]
     [InlineData("Recruit", false)]
+    [InlineData(" mEmBer ", false)]
+    [InlineData("member", true)]
     [InlineData("Imp", false)]
     [InlineData("unrecognized", false)]
     [InlineData(" ", false)]
@@ -507,10 +508,10 @@ public sealed class PromotionApprovalServiceTests
 
     private sealed class FakeWiseOldManClient : IWiseOldManClient
     {
-        public string? Role { get; set; } = "Member";
+        public string? Role { get; set; } = "Brassican";
         public Action? OnFreshRead { get; init; }
         public Exception? GetMemberRoleException { get; init; }
-        public WomRoleUpdateResult UpdateResult { get; init; } = new(true, 200, "updated", "Commander", null, null);
+        public WomRoleUpdateResult? UpdateResult { get; init; }
         public int GetMemberRoleCalls { get; private set; }
         public int UpdateMemberRoleCalls { get; private set; }
 
@@ -545,7 +546,7 @@ public sealed class PromotionApprovalServiceTests
             bool invalidateCache = true)
         {
             UpdateMemberRoleCalls++;
-            return Task.FromResult(UpdateResult);
+            return Task.FromResult(UpdateResult ?? new WomRoleUpdateResult(true, 200, "updated", role, null, null));
         }
 
         public Task<(bool Success, string Details)> RemoveMemberAsync(string username, CancellationToken ct) =>

@@ -170,6 +170,9 @@ public sealed class HttpHostContractTests
             Assert.Equal(1, roster.GetProperty("totalCount").GetInt32());
             Assert.Equal("Discovered", Assert.Single(roster.GetProperty("items").EnumerateArray()).GetProperty("username").GetString());
 
+            var wom = Assert.IsType<RunSyncContractTests.Rosters>(app.Services.GetRequiredService<IWiseOldManClient>());
+            await AssertProtectedPromotionsAsync(client, session, player.Id, wom);
+
             using var logout = await client.PostAsync("/api/auth/logout", null);
             Assert.Equal(HttpStatusCode.OK, logout.StatusCode);
             Assert.Empty(cookies.GetCookies(address));
@@ -187,6 +190,37 @@ public sealed class HttpHostContractTests
             using var shutdown = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             await app.StopAsync(shutdown.Token);
         }
+    }
+
+    private static async Task AssertProtectedPromotionsAsync(
+        HttpClient client, TrackerDbContext db, int playerId, RunSyncContractTests.Rosters wom)
+    {
+        var player = await db.Players.SingleAsync(p => p.Id == playerId);
+        player.EligibleRank = "Commander";
+        var proposal = new PromotionCandidate
+        {
+            Player = player, OldRank = "Brassican", NewRank = "Commander", CreatedAt = DateTimeOffset.UtcNow,
+            WomRoleAtEvaluation = "Brassican", CandidateType = PromotionCandidateType.needs_wom_rank_update
+        };
+        db.Add(proposal);
+        db.PlayerSnapshots.Add(new PlayerSnapshot { PlayerId = playerId, TotalLevel = 2200, Timestamp = DateTimeOffset.UtcNow });
+        await db.SaveChangesAsync();
+
+        wom.FreshRole = "Member";
+        using var single = await client.PostAsync($"/api/promotions/{proposal.Id}/approve", null);
+        Assert.Equal(HttpStatusCode.Conflict, single.StatusCode);
+        Assert.Contains("protected", await single.Content.ReadAsStringAsync());
+        wom.FreshRole = "iMp";
+        using var bulk = await client.PostAsync("/api/promotions/approve-all", null);
+        Assert.Equal(HttpStatusCode.OK, bulk.StatusCode);
+        var summary = await bulk.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(0, summary.GetProperty("approved").GetInt32());
+        Assert.False(Assert.Single(summary.GetProperty("womUpdates").EnumerateArray()).GetProperty("success").GetBoolean());
+        Assert.Equal(PromotionStatus.PENDING, (await db.PromotionCandidates.AsNoTracking().SingleAsync()).Status);
+        Assert.Equal("Brassican", (await db.Players.AsNoTracking().SingleAsync(p => p.Id == playerId)).CurrentRank);
+        Assert.False(await db.LifecycleEvents.AnyAsync(e =>
+            e.EventType == "WOM_ROLE_UPDATE_APPLIED" || e.EventType == "PROMOTION_WOM_WRITE_ATTEMPT" ||
+            e.EventType == "PROMOTION_DISCORD_ACTION_APPLIED"));
     }
 
     private static async Task AssertManualPetsAsync(HttpClient client, TrackerDbContext db, int playerId)

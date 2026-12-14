@@ -23,6 +23,12 @@ public interface IWiseOldManClient
     async Task<bool> IsMemberForReconciliationAsync(string username, CancellationToken ct) =>
         !string.IsNullOrWhiteSpace(await GetMemberRoleAsync(username, ct));
     Task<bool> IsImpAccountAsync(string username, CancellationToken ct);
+    // Bind one possible update to a fresh observation, without reading the full
+    // roster twice. Implementations without a fresh read fail closed by default.
+    async Task<WomRoleCheck> CheckRoleForUpdateAsync(string username, CancellationToken ct) =>
+        new(await GetMemberRoleFreshAsync(username, ct),
+            (role, token) => UpdateMemberRoleAsync(username, role, token));
+
     Task<WomRoleUpdateResult> UpdateMemberRoleAsync(string username, string role, CancellationToken ct, bool invalidateCache = true);
     Task<(bool Success, string Details)> RemoveMemberAsync(string username, CancellationToken ct);
     Task InvalidateCacheAsync(CancellationToken ct);
@@ -37,6 +43,41 @@ public sealed record WomRoleUpdateResult(
     string? DisplayName)
 {
     internal bool NotSent { get; init; }
+
+    public static WomRoleUpdateResult Blocked(string details) =>
+        new(false, 0, details, null, null, null) { NotSent = true };
+}
+
+// A single-use observation for one username. Callers may impose stronger
+// conditions (e.g. the operator's displayed role), never relax the base rule.
+public sealed class WomRoleCheck
+{
+    private Func<string, CancellationToken, Task<WomRoleUpdateResult>>? send;
+    public string? Role { get; }
+    public bool CanWrite => RankRules.IsKnownClanRank(Role ?? "");
+
+    internal WomRoleCheck(string? role, Func<string, CancellationToken, Task<WomRoleUpdateResult>> send)
+    {
+        Role = string.IsNullOrWhiteSpace(role) ? null : RankRules.NormalizeRankName(role);
+        this.send = send;
+    }
+
+    public async Task<WomRoleUpdateResult> UpdateAsync(string target, CancellationToken ct)
+    {
+        var dispatch = Interlocked.Exchange(ref send, null);
+        if (!CanWrite)
+            return WomRoleUpdateResult.Blocked("The current Wise Old Man role is missing or protected. No update was sent.");
+        if (!RankRules.IsKnownClanRank(target) && !string.Equals(target, "imp", StringComparison.OrdinalIgnoreCase))
+            return WomRoleUpdateResult.Blocked("Invalid Wise Old Man rank.");
+        if (dispatch is null || ct.IsCancellationRequested)
+            return WomRoleUpdateResult.Blocked("The Wise Old Man role check expired.");
+
+        var result = await dispatch(target, ct);
+        if (result.Success && result.UpdatedRole is { } updated &&
+            !string.Equals(RankRules.NormalizeRankName(updated), RankRules.NormalizeRankName(target), StringComparison.OrdinalIgnoreCase))
+            return new(false, result.HttpStatus, "Wise Old Man reported a different role. Verify the roster before retrying.", null, null, null);
+        return result;
+    }
 }
 
 public sealed class WiseOldManRateLimitException : Exception
@@ -111,25 +152,48 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
         return string.Equals(role, "imp", StringComparison.OrdinalIgnoreCase);
     }
 
+    public Task<WomRoleCheck> CheckRoleForUpdateAsync(string username, CancellationToken ct) =>
+        CheckRoleForUpdateAsync(username, ct, invalidateCache: true);
+
+    private async Task<WomRoleCheck> CheckRoleForUpdateAsync(string username, CancellationToken ct, bool invalidateCache)
+    {
+        var name = NormalizeUsername(username);
+        var roles = await GetRolesAsync(ct, RosterRead.Fresh, name);
+        roles.TryGetValue(name, out var current);
+        return new WomRoleCheck(current, (target, token) =>
+            SendCheckedRoleAsync(name, target, roles, token, invalidateCache));
+    }
+
+    // Also protect direct callers (including historical migration tooling).
     public async Task<WomRoleUpdateResult> UpdateMemberRoleAsync(string username, string role, CancellationToken ct, bool invalidateCache = true)
     {
-        var normalizedUsername = NormalizeUsername(username);
-        var normalizedRole = RankRules.NormalizeRankName(role);
-        if (string.IsNullOrWhiteSpace(normalizedUsername))
+        try
         {
-            return new WomRoleUpdateResult(false, 0, "Username is empty.", null, null, null) { NotSent = true };
+            var check = await CheckRoleForUpdateAsync(username, ct, invalidateCache);
+            return await check.UpdateAsync(role, ct);
         }
-        if (string.IsNullOrWhiteSpace(normalizedRole))
+        catch (Exception ex) when (ex is HttpRequestException or WiseOldManRateLimitException or
+            InvalidOperationException or OperationCanceledException or NotSupportedException)
         {
-            return new WomRoleUpdateResult(false, 0, "Role is empty.", null, null, null) { NotSent = true };
+            return WomRoleUpdateResult.Blocked("A fresh Wise Old Man role could not be verified.");
         }
+    }
 
+    private async Task<WomRoleUpdateResult> SendCheckedRoleAsync(
+        string normalizedUsername, string role, IReadOnlyDictionary<string, string> observed,
+        CancellationToken ct, bool invalidateCache)
+    {
+        var normalizedRole = RankRules.NormalizeRankName(role);
         var groupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
         var verificationCode = configuration["WiseOldMan:VerificationCode"] ?? "";
         if (groupId <= 0 || string.IsNullOrWhiteSpace(verificationCode))
-        {
-            return new WomRoleUpdateResult(false, 0, "WiseOldMan settings missing.", null, null, null) { NotSent = true };
-        }
+            return WomRoleUpdateResult.Blocked("WiseOldMan settings missing.");
+
+        // Superseded, invalidated and cross-group observations cannot authorize
+        // a delayed send. WOM itself does not offer a conditional PUT.
+        var cache = Volatile.Read(ref _cache);
+        if (cache.GroupId != groupId || !ReferenceEquals(observed, cache.Roles) || cache.ValidUntilUtc < DateTimeOffset.UtcNow)
+            return WomRoleUpdateResult.Blocked("The Wise Old Man roster changed. Check the current role.");
 
         var updateBody = System.Text.Json.JsonSerializer.Serialize(new
         {
@@ -137,14 +201,14 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
             username = normalizedUsername,
             role = normalizedRole.ToLowerInvariant()
         });
-        var request = new HttpRequestMessage(HttpMethod.Put, $"https://api.wiseoldman.net/v2/groups/{groupId}/role")
+        using var request = new HttpRequestMessage(HttpMethod.Put, $"https://api.wiseoldman.net/v2/groups/{groupId}/role")
         {
             Content = new StringContent(updateBody, System.Text.Encoding.UTF8, "application/json")
         };
 
         try
         {
-            var response = await httpClient.SendAsync(request, ct);
+            using var response = await httpClient.SendAsync(request, ct);
             var responseText = await response.Content.ReadAsStringAsync(ct);
 
             if (!response.IsSuccessStatusCode)
@@ -152,7 +216,7 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
                 var failedResult = new WomRoleUpdateResult(
                     false,
                     (int)response.StatusCode,
-                    $"WOM role update failed ({(int)response.StatusCode}): {Truncate(responseText, 180)}",
+                    $"WOM role update failed (HTTP {(int)response.StatusCode}).",
                     null,
                     null,
                     null);
@@ -183,8 +247,8 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
 
             if (invalidateCache)
             {
-                // A successful PUT is authoritative. Cache invalidation is maintenance and
-                // must not turn an acknowledged role update into a failed approval.
+                // The caller still checks for a contradictory role in the response.
+                // Cache maintenance must not change the dispatch outcome.
                 await TryInvalidateCacheAsync(CancellationToken.None);
             }
 
@@ -271,7 +335,8 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
 
     private async Task<IReadOnlyDictionary<string, string>> GetRolesAsync(
         CancellationToken ct,
-        RosterRead mode = RosterRead.Passive)
+        RosterRead mode = RosterRead.Passive,
+        string? uniqueMember = null)
     {
         var groupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
         if (groupId <= 0)
@@ -341,7 +406,7 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
                 if (response.StatusCode != HttpStatusCode.OK)
                     throw new HttpRequestException("Wise Old Man did not return a complete roster.");
                 var csv = await response.Content.ReadAsStringAsync(ct);
-                var newCache = ParseRoles(csv);
+                var newCache = ParseRoles(csv, uniqueMember);
 
                 var fetchedCache = new RoleCacheSnapshot(
                     groupId,
@@ -375,7 +440,9 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
         }
     }
 
-    public static IReadOnlyDictionary<string, string> ParseRoles(string csv)
+    public static IReadOnlyDictionary<string, string> ParseRoles(string csv) => ParseRoles(csv, null);
+
+    private static IReadOnlyDictionary<string, string> ParseRoles(string csv, string? uniqueMember)
     {
         // A header-only export proves an empty group. An error document or a
         // partial row cannot safely establish that some other member is absent.
@@ -401,7 +468,8 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
                 var username = NormalizeUsername(fields[0]);
                 var role = fields[1].Trim();
                 if (username.Length == 0 || username.IndexOfAny(['"', ',', '\r', '\n']) >= 0 ||
-                    (roles.TryGetValue(username, out var previous) && !role.Equals(previous, StringComparison.OrdinalIgnoreCase)))
+                    (roles.TryGetValue(username, out var previous) &&
+                     (username.Equals(uniqueMember, StringComparison.OrdinalIgnoreCase) || !role.Equals(previous, StringComparison.OrdinalIgnoreCase))))
                     throw new HttpRequestException("Wise Old Man roster has an invalid or conflicting member record.");
                 roles[username] = role;
             }
@@ -487,21 +555,31 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
         try
         {
             using var doc = System.Text.Json.JsonDocument.Parse(json);
-            if (doc.RootElement.TryGetProperty("role", out var roleProp))
+            if (doc.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object) return false;
+            var hasRole = false;
+            foreach (var field in doc.RootElement.EnumerateObject())
             {
-                updatedRole = roleProp.GetString() ?? "";
+                if (!field.Name.Equals("role", StringComparison.OrdinalIgnoreCase)) continue;
+                // Conflicting or malformed explicit role evidence is not a bare acknowledgement.
+                var value = field.Value.ValueKind == System.Text.Json.JsonValueKind.String ? field.Value.GetString() : null;
+                if (string.IsNullOrWhiteSpace(value) || (hasRole && !value.Equals(updatedRole, StringComparison.OrdinalIgnoreCase)))
+                {
+                    updatedRole = "";
+                    return true;
+                }
+                updatedRole = value;
+                hasRole = true;
             }
-            if (doc.RootElement.TryGetProperty("playerId", out var playerIdProp) && playerIdProp.TryGetInt32(out var parsedPlayerId))
-            {
-                womPlayerId = parsedPlayerId;
-            }
-            if (doc.RootElement.TryGetProperty("displayName", out var displayNameProp))
-            {
-                displayName = displayNameProp.GetString();
-            }
-            return !string.IsNullOrWhiteSpace(updatedRole) || womPlayerId.HasValue || !string.IsNullOrWhiteSpace(displayName);
+            if (doc.RootElement.TryGetProperty("playerId", out var id) && id.ValueKind == System.Text.Json.JsonValueKind.Number &&
+                id.TryGetInt32(out var parsedId)) womPlayerId = parsedId;
+            var player = doc.RootElement.TryGetProperty("player", out var nested) && nested.ValueKind == System.Text.Json.JsonValueKind.Object
+                ? nested : doc.RootElement;
+            if ((player.TryGetProperty("displayName", out var name) || player.TryGetProperty("username", out name)) &&
+                name.ValueKind == System.Text.Json.JsonValueKind.String)
+                displayName = name.GetString();
+            return hasRole;
         }
-        catch
+        catch (System.Text.Json.JsonException)
         {
             return false;
         }

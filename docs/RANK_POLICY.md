@@ -82,8 +82,9 @@ stale proposal before requesting a new one. A stored observation
 approval that might write to WOM, including a retry or a candidate with an
 unknown role, first checks a fresh roster.
 
-- A fresh match needs no role write. Only `Member` or a known lower clan
-  rank permits a promotion write.
+- A fresh match needs no role write. Only a known lower clan rank permits
+  a promotion write. A prior `Member` classification on a historical proposal
+  is not permission to change a current `Member` role.
 - An unavailable roster, absent member, higher rank, or protected role leaves
   the promotion pending. Ignoring a mismatch does not authorize a downgrade.
 - The approval event records the role used for the decision. A fresh check
@@ -109,8 +110,8 @@ match can update the current eligible standing without a PUT. It does not
 prove who changed WOM or close another target's evidence.
 
 Verify the member and role in WOM. If a higher rank is correct, an authorized
-administrator can import it via **Sync to WOM (rank)** on the current mismatch
-card (this updates the tracker). Correct WOM separately only if appropriate.
+administrator can import it via **Set tracker to (rank)** on the current
+mismatch card. Correct WOM separately only if appropriate.
 Retry approval after verification, or dismiss an obsolete proposal. A renamed
 or transferred original proposal must be replaced rather than resumed.
 There is no background replay.
@@ -125,7 +126,7 @@ identify Brassican. Use `IsKnownClanRank` for admission and
 The following distinctions are intentional:
 
 - `Member` is a Wise Old Man role, not an exact `Brassican` role and not an
-  alias for any clan rank.
+  alias for any clan rank. It is protected from promotion and role writes.
 - Legacy WOM `Recruit` remains a protected/special role. It must not be
   treated as ordinary Brassican.
 - Other nonblank, unrecognized WOM labels are special and excluded from
@@ -143,11 +144,21 @@ for those records must remain narrow and must never make a retired value
 assignable again.
 
 The [Discord bot](../SwedesClanTracker.Worker/DiscordPromotionBotWorker.cs)
-also offers `Imp` in the explicit `/wom-role-update` command, not in the clan
-ladder. Importing an observed WOM role into the tracker is a separate manual
-mismatch action. The posted card and current review must agree on the active
-player, starting standing and incoming assignable rank. The incoming rank
-can replace a legacy standing; this is not automatic eligibility scoring.
+offers `Imp` as a **target** in the explicit `/wom-role-update` command only.
+Neither that command, a promotion (single, bulk, Discord or recovery), nor
+**Set WOM to (rank)** may overwrite a current `Member`, `Imp`, special or
+unknown role. A write requires a fresh, unique roster entry with a known
+clan rank and no ambiguous tracker identity. A failed or cached read cannot
+authorize a write. A contradictory role in a 2xx reply does not confirm the
+update; a promotion attempt stays unresolved. The check and PUT are separate
+requests, so changes outside the tracker or delayed WOM data can still race.
+
+Both mismatch directions require the current version of the active review
+and posted message. **Set WOM to (rank)** also checks the observed role still
+matches the card, the tracker standing is assignable, and there is no
+unresolved promotion attempt or competing rename. **Set tracker to (rank)**
+only imports an observed clan rank and can replace a legacy standing. Neither
+action changes the in-game rank. Roster add/remove operations are separate.
 
 ## Pet counts and transfers: current behavior
 

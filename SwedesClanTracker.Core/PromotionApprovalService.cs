@@ -60,6 +60,14 @@ public sealed class PromotionApprovalService(
         }, ct);
     }
 
+    // An outbound mismatch action is not approval recovery. Never let it
+    // overwrite a possibly accepted PUT while WOM is still catching up.
+    public static async Task<bool> HasUnresolvedWomAttemptAsync(TrackerDbContext db, Player player, CancellationToken ct)
+    {
+        var pending = await PromotionWomAttempt.FindAsync(db, null, player, ct);
+        return pending.RequiresVerification || pending.Error is not null;
+    }
+
     public Task<bool> DismissAsync(PromotionCandidate candidate, Action recordDismissal, CancellationToken ct,
         Func<CancellationToken, Task<bool>>? isCurrentDelivery = null) =>
         WithDecisionLockAsync(candidate, async () =>
@@ -105,7 +113,7 @@ public sealed class PromotionApprovalService(
             x.CandidateType == candidate.CandidateType && x.WomRoleAtEvaluation == candidate.WomRoleAtEvaluation, ct);
 
     private async Task<string?> CheckEligibilityAsync(
-        PromotionCandidate candidate, Player player, CancellationToken ct, bool recovering = false)
+        PromotionCandidate candidate, Player player, CancellationToken ct, bool verifyingWom = false)
     {
         if (candidate.PlayerId != player.Id || db.Entry(player).State != EntityState.Unchanged ||
             !await IsStillPendingAsync(candidate, ct))
@@ -136,7 +144,8 @@ public sealed class PromotionApprovalService(
         if (!RankRules.IsExactKnownClanRankMatch(RankEvaluator.Evaluate(latest).Rank, candidate.NewRank))
             return "The latest stats no longer support this promotion. Refresh the player.";
 
-        if (recovering && (await ReviewCases.ReadAsync(db, ct)).IsAmbiguous(player.Username))
+        if ((verifyingWom || candidate.CandidateType != PromotionCandidateType.wom_already_at_new_rank) &&
+            (await ReviewCases.ReadAsync(db, ct)).IsAmbiguous(player.Username))
             return "Multiple tracker identities match this Wise Old Man name. Verify the player before retrying.";
 
         if (await MergeReviewPolicy.BlocksPromotionAsync(db, player.Id, player.Username, ct))
@@ -173,9 +182,10 @@ public sealed class PromotionApprovalService(
             var observation = await ReadFreshRoleAsync(player.Username, candidateType, timeout.Token, ct);
             if (observation.Error is not null) return observation.Error;
 
-            womRoleBefore = observation.Role;
+            var check = observation.Check!;
+            womRoleBefore = check.Role;
             candidateType = RankRules.ClassifyPromotionCandidate(candidate.NewRank, womRoleBefore);
-            if (candidateType == PromotionCandidateType.unknown_wom_role)
+            if (!check.CanWrite)
                 return new(false, false, candidate.CandidateType,
                     "The current Wise Old Man role is missing or protected. Check the roster before approving.");
             if (RankRules.RankOrder(womRoleBefore ?? "") > RankRules.RankOrder(candidate.NewRank))
@@ -221,7 +231,7 @@ public sealed class PromotionApprovalService(
                         new(false, false, candidateType, rejection);
                 }
 
-                womUpdate = await wiseOldManClient.UpdateMemberRoleAsync(player.Username, candidate.NewRank, timeout.Token);
+                womUpdate = await check.UpdateAsync(candidate.NewRank, timeout.Token);
                 await attempt.RecordAsync(journal, write, womUpdate);
                 if (!womUpdate.Success)
                     return new(false, IsRetryableWomFailure(womUpdate), candidateType,
@@ -285,13 +295,12 @@ public sealed class PromotionApprovalService(
             womUpdate ?? (pending.RequiresVerification ? null : new WomRoleUpdateResult(true, 0, details, womRoleBefore, null, null)));
     }
 
-    private async Task<(string? Role, PromotionApprovalResult? Error)> ReadFreshRoleAsync(
+    private async Task<(WomRoleCheck? Check, PromotionApprovalResult? Error)> ReadFreshRoleAsync(
         string username, PromotionCandidateType type, CancellationToken timeout, CancellationToken ct)
     {
         try
         {
-            var role = await wiseOldManClient.GetMemberRoleFreshAsync(username, timeout);
-            return (NormalizeObservedRole(role), null);
+            return (await wiseOldManClient.CheckRoleForUpdateAsync(username, timeout), null);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -309,9 +318,6 @@ public sealed class PromotionApprovalService(
 
     private static PromotionApprovalResult Unavailable(PromotionCandidateType type, string reason) =>
         new(false, true, type, $"{reason} The promotion remains pending and can be retried.");
-
-    private static string? NormalizeObservedRole(string? role) =>
-        string.IsNullOrWhiteSpace(role) ? null : RankRules.NormalizeRankName(role);
 
     private static bool IsRetryableWomFailure(WomRoleUpdateResult result) =>
         result.HttpStatus == 0 ||

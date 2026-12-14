@@ -165,6 +165,11 @@ public static class RankRules
         return NormalizedSpecialWomRoles.Contains(normalized) || !IsKnownClanRank(normalized);
     }
 
+    // Member remains visible for roster/mismatch review. Like a fun role it
+    // must not generate a promotion. Missing roles can still be resolved later.
+    public static bool IsExcludedFromWomPromotion(string? role) =>
+        !string.IsNullOrWhiteSpace(role) && !IsKnownClanRank(role);
+
     public static bool IsExactKnownClanRankMatch(string left, string right)
     {
         if (!IsKnownClanRank(left) || !IsKnownClanRank(right)) return false;
@@ -176,8 +181,8 @@ public static class RankRules
         if (string.IsNullOrWhiteSpace(womRole)) return PromotionCandidateType.unknown_wom_role;
         if (string.Equals(NormalizeRankName(womRole), "member", StringComparison.OrdinalIgnoreCase))
         {
-            // Member is a Wise Old Man non-clan role, not an alias for the
-            // assignable Brassican rank (or any other clan rank).
+            // Preserve the classification on historical proposals, not write
+            // permission. Only a fresh, known clan role permits a PUT.
             return PromotionCandidateType.needs_wom_rank_update;
         }
         if (IsSpecialWomRole(womRole)) return PromotionCandidateType.unknown_wom_role;

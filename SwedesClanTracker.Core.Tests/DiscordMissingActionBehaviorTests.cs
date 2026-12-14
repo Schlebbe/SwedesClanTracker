@@ -1242,7 +1242,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         await InvokePrivateAsync(worker, "PostWomRankMismatchMessages", CancellationToken.None);
 
         var suffix = $"{required.PlayerId}:{required.Id}";
-        AssertActualButtons(state, [$"womrank:sync_db_to_wom:{suffix}", $"womrank:dismiss:{suffix}", $"womrank:ignore:{suffix}"]);
+        AssertActualButtons(state, [$"womrank:dismiss:{suffix}", $"womrank:ignore:{suffix}"]);
         Assert.Contains("can't be imported", state.Description);
         Assert.DoesNotContain("Sync to WOM", state.Description);
         Assert.Equal("OPEN", required.Status);
@@ -2071,7 +2071,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         };
         db.Add(player);
         await db.SaveChangesAsync();
-        var wom = new FakeWiseOldManClient();
+        var wom = new FakeWiseOldManClient(new Dictionary<string, string?> { [player.Username] = "Brassican" });
         var state = new FakeMessageState();
         var channel = CreateFakeMessageChannel(state, 321UL, 900UL);
         await using var provider = BuildProvider(db, wom);
@@ -2111,7 +2111,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         db.Players.Add(player);
         await db.SaveChangesAsync();
 
-        var wom = new FakeWiseOldManClient();
+        var wom = new FakeWiseOldManClient(new Dictionary<string, string?> { [player.Username] = "Brassican" });
         var approvals = new PromotionApprovalService(db, wom);
         await using var provider = BuildProvider(db, wom);
         var worker = CreateWorker(provider, new RecordingHttpClientFactory(), new DiscordPromotionBotWorkerTestHooks());
@@ -2175,12 +2175,14 @@ public sealed partial class DiscordMissingActionBehaviorTests
     [InlineData(true, false)]
     [InlineData(false, false)]
     [InlineData(false, true)]
+    [InlineData(false, true, "member")]
+    [InlineData(false, true, "iMp")]
     public async Task Stale_promotion_button_does_not_record_an_action_or_offer_a_discord_rank_change(
-        bool legacy, bool higherWomRole)
+        bool legacy, bool validTrackerRank, string current = "Captain")
     {
         await using var db = CreateDbContext();
         var player = new Player { Username = "Synthetic", CurrentRank = "Captain", EligibleRank = "Captain", Status = PlayerStatus.ACTIVE };
-        if (higherWomRole)
+        if (validTrackerRank)
         {
             player.CurrentRank = "Brassican";
             player.EligibleRank = "Commander";
@@ -2201,7 +2203,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
 
         var responses = new List<string>();
         var http = new RecordingHttpClientFactory();
-        var wom = new FakeWiseOldManClient(new Dictionary<string, string?> { [player.Username] = "Captain" });
+        var wom = new FakeWiseOldManClient(new Dictionary<string, string?> { [player.Username] = current });
         await using var provider = new ServiceCollection()
             .AddSingleton(db)
             .AddSingleton<IPromotionApprovalService>(new PromotionApprovalService(db, wom))
@@ -2217,11 +2219,13 @@ public sealed partial class DiscordMissingActionBehaviorTests
 
         await InvokeHandlerAsync(worker, "ProcessButtonActionAsync", CreateComponent(), ["promo", "approve", candidate.Id.ToString()]);
 
-        Assert.Contains(higherWomRole ? "higher" : "upward promotion", Assert.Single(responses), StringComparison.OrdinalIgnoreCase);
+        var reason = !validTrackerRank ? "upward promotion" : current == "Captain" ? "higher" : "protected";
+        Assert.Contains(reason, Assert.Single(responses), StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, wom.Writes);
         Assert.Equal(0, http.RequestCount);
         Assert.False(db.ChangeTracker.HasChanges());
         db.ChangeTracker.Clear();
-        Assert.Equal(higherWomRole ? "Brassican" : "Captain", (await db.Players.SingleAsync()).CurrentRank);
+        Assert.Equal(validTrackerRank ? "Brassican" : "Captain", (await db.Players.SingleAsync()).CurrentRank);
         Assert.Equal(PromotionStatus.PENDING, (await db.PromotionCandidates.SingleAsync()).Status);
         Assert.Equal(metadata, (await db.LifecycleEvents.SingleAsync()).MetadataJson);
     }

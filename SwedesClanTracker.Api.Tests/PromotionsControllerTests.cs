@@ -306,6 +306,27 @@ public sealed class PromotionsControllerTests
         Assert.Equal("OPEN", attempt.Status);
     }
 
+    [Theory]
+    [InlineData(" mEmber ")]
+    [InlineData("Imp")]
+    [InlineData("short_green_guy")]
+    public async Task Protected_role_blocks_single_and_bulk_approval_on_an_existing_card(string current)
+    {
+        await using var db = CreateDbContext();
+        var (controller, player, _, higher, wom) = await SeedCompetingPromotionsAsync(db, higherFirst: true);
+        higher.WomRoleAtEvaluation = "Brassican";
+        await db.SaveChangesAsync();
+        wom.Role = current;
+
+        Assert.Equal(409, Assert.IsAssignableFrom<ObjectResult>(await controller.Approve(higher.Id, default)).StatusCode);
+        var bulk = Assert.IsType<OkObjectResult>(await controller.ApproveAll(default));
+        Assert.Equal(0, JsonSerializer.SerializeToElement(bulk.Value).GetProperty("approved").GetInt32());
+        Assert.Empty(wom.Updates);
+        Assert.Equal("Brassican", player.CurrentRank);
+        Assert.All(await db.PromotionCandidates.AsNoTracking().ToListAsync(), x => Assert.Equal(PromotionStatus.PENDING, x.Status));
+        Assert.Empty(await db.LifecycleEvents.ToArrayAsync());
+    }
+
     [Fact]
     public async Task Failed_prefetch_and_bulk_role_drift_do_not_mark_a_promotion_handled()
     {
@@ -381,7 +402,7 @@ public sealed class PromotionsControllerTests
     {
         public List<string> Updates { get; } = [];
         public bool Timeout { get; set; }
-        public string Role { get; set; } = "Member";
+        public string Role { get; set; } = "Brassican";
         public bool ReadUnavailable { get; set; }
         public int Reads { get; private set; }
         public Task<string?> GetMemberRoleFreshAsync(string username, CancellationToken ct)

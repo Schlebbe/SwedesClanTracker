@@ -230,6 +230,39 @@ public sealed class DiscordRankAuditPrivacyTests
         Assert.NotNull(trace.Csv);
     }
 
+    [Theory]
+    [InlineData(" meMber ", "captain", false)]
+    [InlineData("Imp", "commander", false)]
+    [InlineData("Member", "imp", false)]
+    [InlineData("Goblin", "commander", false)]
+    [InlineData("unknown", "captain", false)]
+    [InlineData(null, "captain", false)]
+    [InlineData("offline", "captain", false)]
+    [InlineData("Brassican", "captain", true)]
+    [InlineData("Commander", "imp", true)]
+    public async Task Manual_role_command_cannot_override_a_protected_WOM_role(string? current, string target, bool allowed)
+    {
+        var trace = await DispatchAsync("wom-role-update", current: current, target: target);
+        Assert.Equal((true, true), trace.Decision);
+        Assert.Equal(allowed ? ["fresh", $"put:{target}"] : new[] { "fresh" }, trace.Wom.Calls);
+        var embed = trace.Packets[1].GetProperty("embeds")[0];
+        Assert.Equal(allowed ? "WiseOldMan Role Update Completed" : "WiseOldMan Role Update Failed", embed.GetProperty("title").GetString());
+        var audit = trace.RoleAudit!.Value;
+        Assert.Equal(allowed, audit.GetProperty("Success").GetBoolean());
+        Assert.Equal(allowed ? target : null, audit.GetProperty("UpdatedRole").GetString());
+    }
+
+    [Fact]
+    public async Task Manual_role_command_refuses_ambiguous_names_but_allows_a_unique_untracked_WOM_member()
+    {
+        var ambiguous = await DispatchAsync("wom-role-update", current: "Brassican", identity: "duplicate");
+        Assert.Empty(ambiguous.Wom.Calls);
+        Assert.False(ambiguous.RoleAudit!.Value.GetProperty("Success").GetBoolean());
+        var untracked = await DispatchAsync("wom-role-update", current: "Brassican", identity: "untracked");
+        Assert.Equal(["fresh", "put:captain"], untracked.Wom.Calls);
+        Assert.True(untracked.RoleAudit!.Value.GetProperty("Success").GetBoolean());
+    }
+
     private static bool IsPrivate(JsonElement payload) =>
         payload.TryGetProperty("flags", out var flags) && (flags.GetInt32() & (int)MessageFlags.Ephemeral) != 0;
 
@@ -239,9 +272,11 @@ public sealed class DiscordRankAuditPrivacyTests
 
     private static async Task<Recorder> DispatchAsync(
         string name = "discord-rank-audit", ulong configuredRole = 991, bool member = true, Scenario scenario = Scenario.Normal,
-        Func<Recorder, CancellationToken, Task>? onAuditSave = null)
+        Func<Recorder, CancellationToken, Task>? onAuditSave = null, string? current = null, string target = "captain",
+        string identity = "unique")
     {
         var recorder = new Recorder(scenario);
+        recorder.Wom.Current = current;
         SocketSlashCommand? command = null;
         var database = Guid.NewGuid().ToString();
         await using var services = new ServiceCollection()
@@ -257,12 +292,16 @@ public sealed class DiscordRankAuditPrivacyTests
             .BuildServiceProvider();
         using var scope = services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-        db.Players.Add(new Player { Username = "Fixture", CurrentRank = "Recruit", Status = PlayerStatus.ACTIVE });
+        db.Players.Add(new Player { Username = identity == "untracked" ? "Anchor" : "Fixture", CurrentRank = "Recruit", Status = PlayerStatus.ACTIVE });
+        if (identity == "duplicate") db.Players.Add(new Player { Username = "fixture", Status = PlayerStatus.ACTIVE });
         await db.SaveChangesAsync();
 
         var scopes = services.GetRequiredService<IServiceScopeFactory>();
         using var worker = new DiscordPromotionBotWorker(
-            scopes, new ConfigurationBuilder().Build(), null!, new TempleRosterCache(), new PlayerUpdateQueue(),
+            scopes, new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["WiseOldMan:GroupId"] = "883", ["WiseOldMan:VerificationCode"] = "test-only"
+            }).Build(), null!, new TempleRosterCache(), new PlayerUpdateQueue(),
             new AppStatusReporter(scopes, NullLogger<AppStatusReporter>.Instance),
             NullLogger<DiscordPromotionBotWorker>.Instance);
         typeof(DiscordPromotionBotWorker).GetField("_options", Instance)!.SetValue(worker,
@@ -270,7 +309,7 @@ public sealed class DiscordRankAuditPrivacyTests
         using var client = new DiscordSocketClient(new DiscordSocketConfig { RestClientProvider = _ => recorder });
         // No gateway connection: only the local IRestClient recorder is installed.
         await client.LoginAsync(TokenType.Bot, "fixture-only");
-        command = CreateCommand(client, name, member);
+        command = CreateCommand(client, name, member, target);
         Assert.Equal(456UL, command.ChannelId);
         if (scenario == Scenario.PublicDeferral)
         {
@@ -286,6 +325,8 @@ public sealed class DiscordRankAuditPrivacyTests
         });
         var events = await db.LifecycleEvents.OrderBy(x => x.Id).ToArrayAsync();
         recorder.Events = events.Select(x => x.EventType).ToArray();
+        if (events.SingleOrDefault(x => x.EventType == "WOM_ROLE_UPDATE_APPLIED") is { } roleAudit)
+            recorder.RoleAudit = System.Text.Json.JsonSerializer.Deserialize<JsonElement>(roleAudit.MetadataJson);
         if (events.SingleOrDefault(x => x.EventType == "DISCORD_SLASH_COMMAND_USED") is { } audit)
         {
             using var metadata = JsonDocument.Parse(audit.MetadataJson);
@@ -298,7 +339,7 @@ public sealed class DiscordRankAuditPrivacyTests
 
     // Discord.Net's gateway entities have internal constructors. Feed their real command parser
     // a synthetic payload so we test the slash dispatcher, role gate and serialized REST flags together.
-    private static SocketSlashCommand CreateCommand(DiscordSocketClient client, string name, bool member)
+    private static SocketSlashCommand CreateCommand(DiscordSocketClient client, string name, bool member, string target)
     {
         static object New(Type type, params object[] args) =>
             Activator.CreateInstance(type, Instance, null, args, null)!;
@@ -317,9 +358,12 @@ public sealed class DiscordRankAuditPrivacyTests
         }
 
         var create = typeof(SocketSlashCommand).GetMethod("Create", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.DeclaredOnly)!;
-        var options = name == "discord-rank-check"
-            ? """[{"name":"player","type":3,"value":"Fixture"}]"""
-            : "[]";
+        var options = name switch
+        {
+            "discord-rank-check" => """[{"name":"player","type":3,"value":"Fixture"}]""",
+            "wom-role-update" => $$"""[{"name":"player","type":3,"value":"Fixture"},{"name":"rank","type":3,"value":"{{target}}"}]""",
+            _ => "[]"
+        };
         var json = $$"""
             {"id":"{{SnowflakeUtils.ToSnowflake(DateTimeOffset.UtcNow)}}","application_id":"888","type":2,
              "token":"synthetic-interaction","version":1,"channel_id":"456","guild_id":"123",
@@ -363,7 +407,20 @@ public sealed class DiscordRankAuditPrivacyTests
 
         public Task<string?> GetMemberRoleAsync(string username, CancellationToken ct) => throw new NotSupportedException();
         public Task<bool> IsImpAccountAsync(string username, CancellationToken ct) => throw new NotSupportedException();
-        public Task<WomRoleUpdateResult> UpdateMemberRoleAsync(string username, string role, CancellationToken ct, bool invalidateCache = true) => throw new NotSupportedException();
+        public string? Current { get; set; }
+        public Task<string?> GetMemberRoleFreshAsync(string username, CancellationToken ct)
+        {
+            Assert.Equal("Fixture", username);
+            Calls.Add("fresh");
+            return Current == "offline" ? throw new HttpRequestException() : Task.FromResult(Current);
+        }
+
+        public Task<WomRoleUpdateResult> UpdateMemberRoleAsync(string username, string role, CancellationToken ct, bool invalidateCache = true)
+        {
+            Assert.Equal("Fixture", username);
+            Calls.Add($"put:{role}");
+            return Task.FromResult(new WomRoleUpdateResult(true, 200, "ok", role, null, username));
+        }
         public Task<(bool Success, string Details)> RemoveMemberAsync(string username, CancellationToken ct) => throw new NotSupportedException();
     }
 
@@ -375,6 +432,7 @@ public sealed class DiscordRankAuditPrivacyTests
         public string? FileName { get; private set; }
         public string[] Events { get; set; } = [];
         public WomRecorder Wom { get; } = new();
+        public JsonElement? RoleAudit { get; set; }
         public (bool Responded, int Packets)? FirstDatabaseUse { get; set; }
         public (bool AdminLocked, bool Allowed)? Decision { get; set; }
 

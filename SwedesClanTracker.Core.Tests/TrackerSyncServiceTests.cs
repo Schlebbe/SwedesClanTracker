@@ -996,6 +996,8 @@ public class TrackerSyncServiceTests
 
     [Theory]
     [InlineData("goblin", false)]
+    [InlineData(" mEmBeR ", false)]
+    [InlineData("iMp", false)]
     [InlineData("Brassican", true)]
     public async Task ProcessPlayerAsync_gates_qualified_commander_promotion_by_wom_role(string womRole, bool expectPromotion)
     {
@@ -1066,7 +1068,7 @@ public class TrackerSyncServiceTests
         await db.SaveChangesAsync();
         var service = new TrackerSyncService(
             db, new FakeTempleClient([], new PlayerStatsDto(2200, 1000, 0, 0)),
-            new FakeWiseOldManClient(new Dictionary<string, string> { [player.Username] = "Member" }));
+            new FakeWiseOldManClient(new Dictionary<string, string> { [player.Username] = "Commander" }));
 
         await service.ProcessPlayerAsync(player.Id, CancellationToken.None);
         await service.ProcessPlayerAsync(player.Id, CancellationToken.None);

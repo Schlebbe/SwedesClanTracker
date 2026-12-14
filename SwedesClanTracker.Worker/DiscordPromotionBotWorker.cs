@@ -3633,7 +3633,9 @@ public class DiscordPromotionBotWorker(
         // Unversioned cards cannot prove which role the operator saw. The next
         // posting pass patches them in place. Other actions retain their format.
         var importing = action == "sync_wom_to_db";
-        if (importing ? parts.Length != 5 : parts.Length is not (3 or 4))
+        var exporting = action == "sync_db_to_wom";
+        var syncing = importing || exporting;
+        if (syncing ? parts.Length != 5 : parts.Length is not (3 or 4))
         {
             await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
             return;
@@ -3656,7 +3658,7 @@ public class DiscordPromotionBotWorker(
 
         // A roster scan may replace the role on the same open row. Read both
         // sides under the same locks used for other review decisions.
-        await using var tx = importing && db.Database.IsNpgsql()
+        await using var tx = syncing && db.Database.IsNpgsql()
             ? await db.Database.BeginTransactionAsync() : null;
         async Task RejectAsync(string message)
         {
@@ -3673,7 +3675,8 @@ public class DiscordPromotionBotWorker(
                 await db.Database.ExecuteSqlInterpolatedAsync($"""
                     SELECT 1 FROM "Players" WHERE "Id" = {playerId} FOR UPDATE;
                     SELECT 1 FROM "LifecycleEvents" WHERE "PlayerId" = {playerId} AND
-                        ("Id" = {requiredEventId} OR ("EventType" = 'WOM_RANK_MISMATCH_IGNORED' AND "Status" = 'OPEN'))
+                        ("Id" = {requiredEventId} OR "EventType" = 'WOM_RANK_MISMATCH_DISCORD_POSTED'
+                            OR ("EventType" = 'WOM_RANK_MISMATCH_IGNORED' AND "Status" = 'OPEN'))
                         FOR UPDATE NOWAIT;
                     """);
             }
@@ -3724,7 +3727,7 @@ public class DiscordPromotionBotWorker(
         var womRankBefore = actualWomRole;
         var womRankAfter = actualWomRole;
         var closedRequiredEventIds = matchingOpenMismatches.Select(x => x.Id).ToArray();
-        if (importing)
+        if (syncing)
         {
             if (requiredEventId is not int id || player is null ||
                 GetWomRankImport(player, id, metadata) is not { } import || import.Version != parts[4] ||
@@ -3738,47 +3741,41 @@ public class DiscordPromotionBotWorker(
                 return;
             }
 
-            player.CurrentRank = import.Rank;
-            dbRankAfter = player.CurrentRank;
-            await CloseOpenLifecycleEventsAsync(db, player.Id, "WOM_RANK_MISMATCH_IGNORED");
-        }
-        var shouldCloseMismatch = action is not "sync_db_to_wom";
-        foreach (var ev in matchingOpenMismatches)
-        {
-            if (shouldCloseMismatch)
+            if (importing)
             {
-                ev.Status = "DONE";
-            }
-        }
-        var closedActiveMismatch = shouldCloseMismatch && closedRequiredEventIds.Length > 0;
-
-        if (action == "sync_db_to_wom")
-        {
-            var womUpdate = await ExecuteWomRoleUpdateForPlayerAsync(playerName, requestedRole);
-            womHttpStatus = womUpdate.HttpStatus;
-            womDetails = womUpdate.Details;
-            updatedRole = womUpdate.UpdatedRole;
-            womPlayerId = womUpdate.WomPlayerId;
-            womDisplayName = womUpdate.DisplayName;
-            womRankAfter = womUpdate.UpdatedRole ?? womRankBefore;
-            if (!womUpdate.Success)
-            {
-                await RespondToComponentAsync(component, $"Failed to update WiseOldMan role: {womUpdate.Details}", ephemeral: true);
-                closedActiveMismatch = false;
+                player.CurrentRank = import.Rank;
+                dbRankAfter = player.CurrentRank;
             }
             else
             {
-                foreach (var ev in matchingOpenMismatches)
+                if (!RankRules.IsKnownClanRank(expectedRank) || openMismatches.Count != 1)
                 {
-                    ev.Status = "DONE";
+                    await RejectAsync(ReviewCases.Stale);
+                    return;
                 }
-                closedActiveMismatch = closedRequiredEventIds.Length > 0;
-                if (player is not null)
+
+                var owner = new ReviewIdentity(player.Id, player.Username, player.Status);
+                var womUpdate = await UpdateCheckedWomRoleAsync(db, wiseOldMan, playerName, requestedRole, owner,
+                    import.Rank, ct => IsCurrentWomExportAsync(db, player, id, clickedPostedEvent, import, ct));
+                if (!womUpdate.Success)
                 {
-                    await CloseOpenLifecycleEventsAsync(db, player.Id, "WOM_RANK_MISMATCH_IGNORED");
+                    // A rejected check must not consume the card, mark a sync
+                    // successful or schedule the review for deletion.
+                    await RejectAsync(womUpdate.Details);
+                    return;
                 }
+
+                womHttpStatus = womUpdate.HttpStatus;
+                womDetails = womUpdate.Details;
+                updatedRole = womUpdate.UpdatedRole;
+                womPlayerId = womUpdate.WomPlayerId;
+                womDisplayName = womUpdate.DisplayName;
+                womRankAfter = updatedRole ?? requestedRole;
             }
+            await CloseOpenLifecycleEventsAsync(db, player.Id, "WOM_RANK_MISMATCH_IGNORED");
         }
+        foreach (var ev in matchingOpenMismatches) ev.Status = "DONE";
+        var closedActiveMismatch = closedRequiredEventIds.Length > 0;
 
         if (action == "ignore")
         {
@@ -3846,7 +3843,7 @@ public class DiscordPromotionBotWorker(
             });
         }
 
-        if (!importing) await wiseOldMan.InvalidateCacheAsync(CancellationToken.None);
+        if (!syncing) await wiseOldMan.InvalidateCacheAsync(CancellationToken.None);
         await db.SaveChangesAsync();
         if (tx is not null) await tx.CommitAsync();
         if (importing) await wiseOldMan.InvalidateCacheAsync(CancellationToken.None);
@@ -7150,7 +7147,7 @@ public class DiscordPromotionBotWorker(
             var components = BuildWomRankMismatchComponents(player.Id, ev.Id, expectedRank, import);
             var renderFingerprint = ComputeRenderFingerprint(new
             {
-                Type = "wom-rank-mismatch-card",
+                Type = "wom-rank-mismatch-card-v2",
                 ImportVersion = import?.Version,
                 EventId = ev.Id,
                 PlayerId = player.Id,
@@ -11470,7 +11467,7 @@ Combo command: adds players to both TempleOSRS and Wise Old Man.
 Combo command: removes players from both TempleOSRS and Wise Old Man.
 
 **/wom-role-update <player> <rank>**  
-Updates a player's Wise Old Man group role.
+Updates a player's Wise Old Man group role only from a current clan rank. Member and special roles are protected.
 
 **/wom-cache-refresh**  
 Refreshes the local Wise Old Man roster cache immediately.
@@ -12165,8 +12162,8 @@ Shows all currently ignored players in:
         return candidateType switch
         {
             PromotionCandidateType.wom_already_at_new_rank => "Database only",
-            PromotionCandidateType.needs_wom_rank_update => "Ingame + database",
-            _ => "Review needed"
+            PromotionCandidateType.needs_wom_rank_update => "WOM + database",
+            _ => "Check WOM; may update WOM + database"
         };
     }
 
@@ -12304,8 +12301,11 @@ Shows all currently ignored players in:
             _ => "different"
         };
         var syncOptions = import is null
-            ? "The WOM role can't be imported into the tracker. Only a current mismatch with an assignable clan rank can be imported."
-            : $"Select \"Sync to WOM ({import.Rank})\" to set both to {import.Rank}, or \"Sync to database ({expectedRank})\" to set both to {expectedRank}.";
+            ? "The WOM role can't be imported or overwritten from this review. Check the current clan ranks."
+            : $"**Set tracker to {import.Rank}** changes only the database." +
+              (RankRules.IsKnownClanRank(expectedRank)
+                  ? $" **Set WOM to {expectedRank}** changes only Wise Old Man, not the in-game rank."
+                  : "");
         var description =
             $"**Ingame (WOM)** is {rankMismatchLabel} than **database**.\n\n{syncOptions}\n\n" +
             "Use **Dismiss** to review later, or **Ignore** to permanently allow this mismatch for this player.";
@@ -12330,65 +12330,65 @@ Shows all currently ignored players in:
         var builder = new ComponentBuilder();
         if (import is not null)
         {
-            builder.WithButton($"Sync to WOM ({import.Rank})", $"womrank:sync_wom_to_db:{playerId}:{requiredEventId}:{import.Version}", ButtonStyle.Primary);
+            builder.WithButton($"Set tracker to {import.Rank}", $"womrank:sync_wom_to_db:{playerId}:{requiredEventId}:{import.Version}", ButtonStyle.Primary);
+            if (RankRules.IsKnownClanRank(expectedRank))
+                builder.WithButton($"Set WOM to {dbRankLabel}", $"womrank:sync_db_to_wom:{playerId}:{requiredEventId}:{import.Version}", ButtonStyle.Primary);
         }
         return builder
-            .WithButton($"Sync to database ({dbRankLabel})", $"womrank:sync_db_to_wom:{playerId}:{requiredEventId}", ButtonStyle.Primary)
             .WithButton("Dismiss", $"womrank:dismiss:{playerId}:{requiredEventId}", ButtonStyle.Secondary)
             .WithButton("Ignore tracking for this player", $"womrank:ignore:{playerId}:{requiredEventId}", ButtonStyle.Danger)
             .Build();
     }
 
-    private sealed record WomRoleUpdateResult(
-        bool Success,
-        int HttpStatus,
-        string Details,
-        string? UpdatedRole,
-        int? WomPlayerId,
-        string? DisplayName);
-
-    private async Task<WomRoleUpdateResult> ExecuteWomRoleUpdateForPlayerAsync(string playerName, string role)
+    private static async Task<bool> IsCurrentWomExportAsync(TrackerDbContext db, Player player, int id,
+        LifecycleEvent post, WomRankImport import, CancellationToken ct)
     {
-        var womGroupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
-        var womVerificationCode = configuration["WiseOldMan:VerificationCode"] ?? "";
-        if (womGroupId <= 0 || string.IsNullOrWhiteSpace(womVerificationCode))
+        // The player and requirement are locked on PostgreSQL. Recheck fresh
+        // persisted evidence as a post or a merge can arrive during the GET.
+        var current = await db.Players.AsNoTracking().SingleOrDefaultAsync(x => x.Id == player.Id, ct);
+        if (current is null || !RankRules.IsExactKnownClanRankMatch(current.CurrentRank, player.CurrentRank)) return false;
+        var rows = db.LifecycleEvents.AsNoTracking().Where(x => x.PlayerId == player.Id);
+        var open = await rows.Where(x => x.Status == "OPEN" &&
+            (x.EventType == "WOM_RANK_MISMATCH_REQUIRED" || x.EventType == "WOM_RANK_MISMATCH_IGNORED")).ToListAsync(ct);
+        if (open.Count != 1 || open[0].Id != id || open[0].EventType != "WOM_RANK_MISMATCH_REQUIRED" ||
+            GetWomRankImport(current, id, ReadLifecycleMetadata(open[0].MetadataJson)) != import)
+            return false;
+        var latest = await rows.Where(x => x.EventType == "WOM_RANK_MISMATCH_DISCORD_POSTED")
+            .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id).FirstOrDefaultAsync(ct);
+        return latest?.Id == post.Id && latest.MetadataJson == post.MetadataJson && !WasRequeued(latest) &&
+            !await PromotionApprovalService.HasUnresolvedWomAttemptAsync(db, current, ct);
+    }
+
+    private static async Task<WomRoleUpdateResult> UpdateCheckedWomRoleAsync(
+        TrackerDbContext db, IWiseOldManClient wom, string name, string target, ReviewIdentity? owner,
+        string? displayedRole = null, Func<CancellationToken, Task<bool>>? recheck = null)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = timeout.Token;
+        async Task<bool> SameOwnerAsync()
         {
-            return new WomRoleUpdateResult(false, 0, "WiseOldMan settings are missing (`WiseOldMan:GroupId` or `WiseOldMan:VerificationCode`).", null, null, null);
+            var cases = await ReviewCases.ReadAsync(db, ct);
+            if (cases.IsAmbiguous(name) || cases.Find(name) != owner) return false;
+            return owner is null || (!cases.IsControlledByTemple(owner.Id) &&
+                !await MergeReviewPolicy.BlocksPromotionAsync(db, owner.Id, name, ct));
         }
 
-        var client = httpClientFactory.CreateClient();
-        var updateBody = JsonSerializer.Serialize(new
+        try
         {
-            verificationCode = womVerificationCode,
-            username = playerName,
-            role = role.ToLowerInvariant()
-        });
-        var updateReq = new HttpRequestMessage(HttpMethod.Put, $"https://api.wiseoldman.net/v2/groups/{womGroupId}/role")
-        {
-            Content = new StringContent(updateBody, Encoding.UTF8, "application/json")
-        };
-        var response = await client.SendAsync(updateReq);
-        var responseText = await response.Content.ReadAsStringAsync();
-
-        var details = response.IsSuccessStatusCode
-            ? "Role update accepted by WiseOldMan."
-            : $"HTTP {(int)response.StatusCode}: {TruncateDetails(responseText)}";
-        var updatedRole = role;
-        int? womPlayerId = null;
-        string? displayName = null;
-        if (response.IsSuccessStatusCode &&
-            TryReadWomRoleUpdateResponse(responseText, out var parsedUpdatedRole, out womPlayerId, out displayName))
-        {
-            updatedRole = parsedUpdatedRole;
+            if (!await SameOwnerAsync()) return WomRoleUpdateResult.Blocked(ReviewCases.Stale);
+            var check = await wom.CheckRoleForUpdateAsync(name, ct);
+            if (!check.CanWrite)
+                return WomRoleUpdateResult.Blocked("The current Wise Old Man role is missing or protected. No update was sent.");
+            if ((displayedRole is not null && !RankRules.IsExactKnownClanRankMatch(displayedRole, check.Role!)) ||
+                (recheck is not null && !await recheck(ct)) || !await SameOwnerAsync())
+                return WomRoleUpdateResult.Blocked(ReviewCases.Stale);
+            return await check.UpdateAsync(target, ct);
         }
-
-        return new WomRoleUpdateResult(
-            response.IsSuccessStatusCode,
-            (int)response.StatusCode,
-            response.IsSuccessStatusCode ? details : TruncateDetails(responseText),
-            response.IsSuccessStatusCode ? updatedRole : null,
-            womPlayerId,
-            displayName);
+        catch (Exception ex) when (ex is HttpRequestException or WiseOldManRateLimitException or
+            InvalidOperationException or NotSupportedException or OperationCanceledException)
+        {
+            return new(false, 0, "Could not verify the Wise Old Man role. Check the roster and try again.", null, null, null);
+        }
     }
 
     private static string GetWomRankMismatchDirection(string expectedRank, string actualWomRole)
@@ -12629,72 +12629,29 @@ Shows all currently ignored players in:
     private async Task<Embed> ExecuteWomRoleUpdateAsync(SocketSlashCommand command, string playerName, string role)
     {
         var womGroupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
-        var womVerificationCode = configuration["WiseOldMan:VerificationCode"] ?? "";
-        if (womGroupId <= 0 || string.IsNullOrWhiteSpace(womVerificationCode))
+        var name = NormalizeUsername(playerName);
+        await using var scope = scopeFactory.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
+        var wom = scope.ServiceProvider.GetRequiredService<IWiseOldManClient>();
+        // An explicitly named untracked player is allowed. A tracker identity
+        // must be unique and serialize with web and Discord approvals.
+        var owner = (await ReviewCases.ReadAsync(db, default)).Find(name);
+        WomRoleUpdateResult update;
+        await using (var tx = owner is not null && db.Database.IsNpgsql()
+            ? await db.Database.BeginTransactionAsync() : null)
         {
-            await LogWomRoleUpdateAppliedAsync(command, playerName, role, false, null, null, null, null, "WiseOldMan settings are missing.");
-            return BuildWomRoleUpdateEmbed(
-                title: "WiseOldMan Role Update Failed",
-                success: false,
-                groupId: womGroupId,
-                playerName: playerName,
-                requestedRole: role,
-                updatedRole: null,
-                womPlayerId: null,
-                displayName: null,
-                details: "WiseOldMan settings are missing (`WiseOldMan:GroupId` or `WiseOldMan:VerificationCode`).");
+            if (tx is not null)
+                await db.Database.ExecuteSqlInterpolatedAsync(
+                    $"""SELECT 1 FROM "Players" WHERE "Id" = {owner!.Id} FOR UPDATE""");
+            update = await UpdateCheckedWomRoleAsync(db, wom, name, role, owner);
+            if (tx is not null) await tx.CommitAsync();
         }
 
-        var client = httpClientFactory.CreateClient();
-        var updateBody = JsonSerializer.Serialize(new
-        {
-            verificationCode = womVerificationCode,
-            username = playerName,
-            role = role.ToLowerInvariant()
-        });
-        var updateReq = new HttpRequestMessage(HttpMethod.Put, $"https://api.wiseoldman.net/v2/groups/{womGroupId}/role")
-        {
-            Content = new StringContent(updateBody, Encoding.UTF8, "application/json")
-        };
-        var response = await client.SendAsync(updateReq);
-        var responseText = await response.Content.ReadAsStringAsync();
-        var responseDetails = response.IsSuccessStatusCode
-            ? "Role update accepted by WiseOldMan."
-            : $"HTTP {(int)response.StatusCode}: {TruncateDetails(responseText)}";
-
-        var updatedRole = role;
-        int? womPlayerId = null;
-        string? displayName = null;
-        if (response.IsSuccessStatusCode)
-        {
-            if (TryReadWomRoleUpdateResponse(responseText, out var parsedUpdatedRole, out womPlayerId, out displayName))
-            {
-                updatedRole = parsedUpdatedRole;
-            }
-            await InvalidateWiseOldManCacheAsync("wom-role-update-command");
-        }
-
-        await LogWomRoleUpdateAppliedAsync(
-            command,
-            playerName,
-            role,
-            response.IsSuccessStatusCode,
-            (int)response.StatusCode,
-            updatedRole,
-            womPlayerId,
-            displayName,
-            response.IsSuccessStatusCode ? "Role update accepted by WiseOldMan." : TruncateDetails(responseText));
-
+        await LogWomRoleUpdateAppliedAsync(command, name, role, update.Success, update.HttpStatus,
+            update.UpdatedRole, update.WomPlayerId, update.DisplayName, update.Details);
         return BuildWomRoleUpdateEmbed(
-            title: response.IsSuccessStatusCode ? "WiseOldMan Role Update Completed" : "WiseOldMan Role Update Failed",
-            success: response.IsSuccessStatusCode,
-            groupId: womGroupId,
-            playerName: playerName,
-            requestedRole: role,
-            updatedRole: response.IsSuccessStatusCode ? updatedRole : null,
-            womPlayerId: womPlayerId,
-            displayName: displayName,
-            details: responseDetails);
+            update.Success ? "WiseOldMan Role Update Completed" : "WiseOldMan Role Update Failed",
+            update.Success, womGroupId, name, role, update.UpdatedRole, update.WomPlayerId, update.DisplayName, update.Details);
     }
 
     private async Task LogWomRoleUpdateAppliedAsync(
@@ -12782,41 +12739,6 @@ Shows all currently ignored players in:
                     ex,
                     "Failed to refresh the Wise Old Man roster cache. Check worker logs for details."),
                 ephemeral: true);
-        }
-    }
-
-    private static bool TryReadWomRoleUpdateResponse(string json, out string updatedRole, out int? womPlayerId, out string? displayName)
-    {
-        updatedRole = "";
-        womPlayerId = null;
-        displayName = null;
-        try
-        {
-            using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.TryGetProperty("role", out var roleProp))
-            {
-                updatedRole = roleProp.GetString() ?? "";
-            }
-            if (doc.RootElement.TryGetProperty("playerId", out var playerIdProp) && playerIdProp.TryGetInt32(out var parsedPlayerId))
-            {
-                womPlayerId = parsedPlayerId;
-            }
-            if (doc.RootElement.TryGetProperty("player", out var playerProp) && playerProp.ValueKind == JsonValueKind.Object)
-            {
-                if (playerProp.TryGetProperty("displayName", out var displayNameProp))
-                {
-                    displayName = displayNameProp.GetString();
-                }
-                if (string.IsNullOrWhiteSpace(displayName) && playerProp.TryGetProperty("username", out var usernameProp))
-                {
-                    displayName = usernameProp.GetString();
-                }
-            }
-            return !string.IsNullOrWhiteSpace(updatedRole);
-        }
-        catch
-        {
-            return false;
         }
     }
 
@@ -13122,7 +13044,7 @@ Shows all currently ignored players in:
         if (player.Status == PlayerStatus.REMOVED_CONFIRMED) return false;
 
         var womRole = await wiseOldManClient.GetMemberRoleAsync(player.Username, CancellationToken.None);
-        var isRankUpgradeExcludedRole = RankRules.IsSpecialWomRole(womRole ?? "");
+        var isRankUpgradeExcludedRole = RankRules.IsExcludedFromWomPromotion(womRole);
         if (isRankUpgradeExcludedRole)
         {
             var pendingForExcludedRole = await db.PromotionCandidates

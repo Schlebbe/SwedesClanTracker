@@ -134,7 +134,7 @@ public sealed class PromotionWomRecoveryTests
         db.Add(replacement);
         await db.SaveChangesAsync();
 
-        foreach (var role in new[] { "Brassican", "General", "Imp", null })
+        foreach (var role in new[] { "Brassican", "General", "Imp", "mEmBeR", null })
         {
             wom.Role = role;
             Assert.Equal(409, Assert.IsAssignableFrom<ObjectResult>(await Web(db, wom).Approve(replacement.Id, default)).StatusCode);
@@ -143,7 +143,7 @@ public sealed class PromotionWomRecoveryTests
         }
         wom.Role = "Commander";
         Assert.IsType<OkObjectResult>(await Web(db, wom).Approve(replacement.Id, default));
-        Assert.Equal(6, wom.Reads);
+        Assert.Equal(7, wom.Reads);
         Assert.Equal(0, wom.Writes);
         Assert.Equal("DONE", attempt.Status);
         Assert.Equal("Unknown", Meta(attempt).GetProperty("Outcome").GetString());
@@ -322,6 +322,47 @@ public sealed class PromotionWomRecoveryTests
     }
 
     [Fact]
+    public async Task Contradictory_success_leaves_a_durable_unknown_attempt_and_blocks_lagging_replay()
+    {
+        await using var db = Memory();
+        var id = await SeedAsync(db);
+        var wom = new Wom { ReportedRole = "Imp" };
+        var first = Assert.IsAssignableFrom<ObjectResult>(await Web(db, wom).Approve(id, default));
+        Assert.Equal(409, first.StatusCode);
+        db.ChangeTracker.Clear();
+        var attempt = await db.LifecycleEvents.AsNoTracking().SingleAsync();
+        Assert.Equal(Attempt, attempt.EventType);
+        Assert.Equal("OPEN", attempt.Status);
+        Assert.Equal("Unknown", Meta(attempt).GetProperty("Outcome").GetString());
+        Assert.Equal(200, Meta(attempt).GetProperty("HttpStatus").GetInt32());
+        foreach (var role in new[] { "Brassican", "Member", "Imp" })
+        {
+            wom.Role = role;
+            Assert.Equal(409, Assert.IsAssignableFrom<ObjectResult>(await Web(db, wom).Approve(id, default)).StatusCode);
+        }
+        Assert.Equal(1, wom.Writes);
+        Assert.Equal("Brassican", (await db.Players.AsNoTracking().SingleAsync()).CurrentRank);
+        Assert.Equal(PromotionStatus.PENDING, (await db.PromotionCandidates.AsNoTracking().SingleAsync()).Status);
+    }
+
+    [Fact]
+    public async Task An_ambiguous_tracker_identity_cannot_make_a_first_WOM_write()
+    {
+        await using var db = Memory();
+        var id = await SeedAsync(db);
+        (await db.Players.SingleAsync()).Username = "Synthetic One";
+        db.Players.Add(new Player { Username = "synthetic_one", Status = PlayerStatus.ACTIVE });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var wom = new Wom();
+        var result = Assert.IsAssignableFrom<ObjectResult>(await Web(db, wom).Approve(id, default));
+        Assert.Equal(409, result.StatusCode);
+        Assert.Equal(0, wom.Writes);
+        Assert.Empty(await db.LifecycleEvents.ToArrayAsync());
+        Assert.Equal(PromotionStatus.PENDING, (await db.PromotionCandidates.SingleAsync()).Status);
+    }
+
+    [Fact]
     public async Task An_exact_roster_match_cannot_reconcile_two_players_with_the_same_WOM_name()
     {
         await using var db = Memory();
@@ -386,6 +427,7 @@ public sealed class PromotionWomRecoveryTests
         public string? Role = "Brassican";
         public string? PassiveRole;
         public string? ExternalRole;
+        public string? ReportedRole;
         public bool Timeout;
         public bool Rejected;
         public Func<Task>? OnWrite;
@@ -404,7 +446,7 @@ public sealed class PromotionWomRecoveryTests
             if (OnWrite is not null) await OnWrite();
             if (Rejected) return new(false, 403, "private response", null, null, null);
             ExternalRole = role;
-            return Timeout ? new(false, 0, "private response", null, null, null) : new(true, 200, "ok", role, 42, username);
+            return Timeout ? new(false, 0, "private response", null, null, null) : new(true, 200, "ok", ReportedRole ?? role, 42, username);
         }
 
         public Task<string?> GetMemberRoleAsync(string u, CancellationToken ct) =>
