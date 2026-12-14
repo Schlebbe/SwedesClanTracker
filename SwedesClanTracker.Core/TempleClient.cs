@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text.Json;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 
 namespace SwedesClanTracker.Core;
@@ -14,7 +15,7 @@ public interface ITempleClient
     Task<int?> GetPetsAsync(string username, CancellationToken ct);
 }
 
-public class TempleClient(HttpClient httpClient, ILogger<TempleClient> logger) : ITempleClient
+public class TempleClient(HttpClient httpClient, ILogger<TempleClient> logger, IConfiguration? configuration = null) : ITempleClient
 {
     private static readonly string[] ModeEhbKeys = ["Ehb", "Im_ehb", "Uim_ehb", "1def_ehb"];
     private static readonly string[] ModeEhpKeys = ["Ehp", "Im_ehp", "Uim_ehp", "1def_ehp"];
@@ -27,7 +28,9 @@ public class TempleClient(HttpClient httpClient, ILogger<TempleClient> logger) :
 
     public async Task<IReadOnlyList<string>> GetRosterAsync(CancellationToken ct)
     {
-        var raw = await GetStringWithRetryAsync("https://templeosrs.com/api/groupmembers.php?id=449", ct);
+        var groupId = TempleRoster.GetGroupId(configuration);
+        if (groupId <= 0) throw new InvalidOperationException("TempleOsrs:GroupId must be a positive integer.");
+        var raw = await GetStringWithRetryAsync($"https://templeosrs.com/api/groupmembers.php?id={groupId}", ct);
         return JsonSerializer.Deserialize<List<string>>(raw) ?? [];
     }
 

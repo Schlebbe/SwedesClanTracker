@@ -144,7 +144,8 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
             p.Username != review.Player.Username || p.Status != review.Player.Status ||
             !review.IsMissing || !review.TempleRequiredId.HasValue)
             return Conflict(ReviewCases.Stale);
-        var templeGroupId = config.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
+        var templeGroupId = TempleRoster.GetGroupId(config);
+        if (templeGroupId <= 0) return BadRequest("Temple group ID is invalid.");
         var templeApiKey = config["TempleOsrs:ApiKey"] ?? "";
         var womGroupId = config.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
         var womVerificationCode = config["WiseOldMan:VerificationCode"] ?? "";

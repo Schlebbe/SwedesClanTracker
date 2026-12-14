@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using SwedesClanTracker.Api.Controllers;
 using SwedesClanTracker.Core;
 
@@ -169,8 +170,51 @@ public sealed class ReviewControllerTests
         Assert.IsType<OkObjectResult>(await controller.RemoveFromDb(player.Id, default, version));
     }
 
+    [Theory]
+    [InlineData(null, "449")]
+    [InlineData("987", "987")]
+    [InlineData("0", null)]
+    [InlineData("-1", null)]
+    [InlineData("", null)]
+    [InlineData("not-numeric", null)]
+    public async Task Temple_group_is_consistent_for_registered_discovery_and_web_add(string? configured, string? expected)
+    {
+        var builder = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["TempleOsrs:ApiKey"] = "fake"
+        });
+        if (configured is not null)
+        {
+            builder.AddInMemoryCollection(new Dictionary<string, string?> { ["TempleOsrs:GroupId"] = "123" });
+            builder.AddInMemoryCollection(new Dictionary<string, string?> { ["TempleOsrs:GroupId"] = configured });
+        }
+
+        var config = builder.Build();
+        await using var db = CreateDbContext();
+        var (controller, http, player, required, _, version) = await SeedMissingAsync(db, config);
+        var services = new ServiceCollection().AddSingleton<IConfiguration>(config).AddTrackerCore(config);
+        services.ConfigureHttpClientDefaults(client => client.ConfigurePrimaryHttpMessageHandler(() => http));
+        await using var provider = services.BuildServiceProvider();
+        var temple = provider.GetRequiredService<ITempleClient>();
+
+        if (expected is null)
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => temple.GetRosterAsync(default));
+            Assert.IsType<BadRequestObjectResult>(await controller.AddBackToTemple(player.Id, default, version));
+            Assert.Equal(0, http.Calls);
+            Assert.Equal("OPEN", required.Status);
+            return;
+        }
+
+        Assert.Empty(await temple.GetRosterAsync(default));
+        Assert.IsType<OkObjectResult>(await controller.AddBackToTemple(player.Id, default, version));
+        Assert.Equal($"?id={expected}", http.TempleReadQuery);
+        Assert.Equal(expected, http.TempleWriteId);
+        Assert.Equal(2, http.Calls);
+    }
+
     private static async Task<(ReviewController, FakeHttp, Player, LifecycleEvent, PromotionCandidate, string?)>
-        SeedMissingAsync(TrackerDbContext db)
+        SeedMissingAsync(TrackerDbContext db, IConfiguration? configuration = null)
     {
         var player = new Player { Username = "Missing", Status = PlayerStatus.MISSING_PENDING_REVIEW };
         db.Add(player);
@@ -185,7 +229,7 @@ public sealed class ReviewControllerTests
         await db.SaveChangesAsync();
 
         var http = new FakeHttp();
-        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        var config = configuration ?? new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["TempleOsrs:ApiKey"] = "fake", ["WiseOldMan:GroupId"] = "1", ["WiseOldMan:VerificationCode"] = "fake"
         }).Build();
@@ -203,6 +247,8 @@ public sealed class ReviewControllerTests
     private sealed class FakeHttp : HttpMessageHandler, IHttpClientFactory
     {
         public int Calls { get; private set; }
+        public string? TempleReadQuery { get; private set; }
+        public string? TempleWriteId { get; private set; }
         public bool Fail { get; set; }
         public Func<Task>? DuringRequest { get; set; }
         public HttpClient CreateClient(string name) => new(this, disposeHandler: false);
@@ -210,6 +256,16 @@ public sealed class ReviewControllerTests
         {
             Calls++;
             if (DuringRequest is not null) await DuringRequest();
+            if (request.RequestUri!.AbsolutePath == "/api/groupmembers.php")
+            {
+                TempleReadQuery = request.RequestUri.Query;
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent("[]") };
+            }
+            if (request.RequestUri.AbsolutePath == "/api/add_group_member.php")
+            {
+                var form = await request.Content!.ReadAsStringAsync(ct);
+                TempleWriteId = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(form)["id"].ToString();
+            }
             return new HttpResponseMessage(Fail ? System.Net.HttpStatusCode.ServiceUnavailable : System.Net.HttpStatusCode.OK);
         }
     }

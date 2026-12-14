@@ -2161,7 +2161,12 @@ public class DiscordPromotionBotWorker(
         }
         if (action == "add")
         {
-            var templeGroupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
+            var templeGroupId = TempleRoster.GetGroupId(configuration);
+            if (templeGroupId <= 0)
+            {
+                await RespondToComponentAsync(component, "Temple group ID is invalid. No changes were made.", ephemeral: true);
+                return;
+            }
             var templeOk = await AddPlayerToTempleAsync(player.Username);
             await templeRosterCache.InvalidateAsync(templeGroupId, CancellationToken.None);
             if (!await IsMissingReviewCurrentAsync(db, review, component)) return;
@@ -2349,7 +2354,7 @@ public class DiscordPromotionBotWorker(
             var womOnlyIds = await db.LifecycleEvents.AsNoTracking()
                 .Where(x => x.EventType == "WOM_ONLY_ACTION_REQUIRED" && x.Status == "OPEN")
                 .Select(x => x.Id).ToArrayAsync();
-            var templeGroupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
+            var templeGroupId = TempleRoster.GetGroupId(configuration);
             var templeOk = await RemovePlayerFromTempleAsync(player.Username);
             await templeRosterCache.InvalidateAsync(templeGroupId, CancellationToken.None);
             var stillInTemple = await IsPlayerInTempleGroupAsync(
@@ -3234,7 +3239,7 @@ public class DiscordPromotionBotWorker(
 
         if (action == "add")
         {
-            var templeGroupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
+            var templeGroupId = TempleRoster.GetGroupId(configuration);
             var templeRequestAccepted = await AddPlayerToTempleAsync(normalizedUsername);
             await templeRosterCache.InvalidateAsync(templeGroupId, CancellationToken.None);
             var templeAdded = await IsPlayerInTempleGroupAsync(
@@ -6143,7 +6148,7 @@ public class DiscordPromotionBotWorker(
             return false;
         }
 
-        var templeGroupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
+        var templeGroupId = TempleRoster.GetGroupId(configuration);
         var isInTemple = await IsPlayerInTempleGroupAsync(normalizedUsername, templeGroupId, ct);
         if (isInTemple is true)
         {
@@ -6442,7 +6447,7 @@ public class DiscordPromotionBotWorker(
             .Where(x => x.Status == PlayerStatus.MISSING_PENDING_REVIEW)
             .Select(x => new { x.Id, x.Username })
             .ToListAsync(ct);
-        var templeGroupIdForSelfHeal = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
+        var templeGroupIdForSelfHeal = TempleRoster.GetGroupId(configuration);
         foreach (var mp in missingPlayers)
         {
             if (ReviewCases.AwaitingTempleHandoff(openTempleNameChanges, mp.Id, mp.Username)) continue;
@@ -6658,7 +6663,7 @@ public class DiscordPromotionBotWorker(
 
         // Self-heal: ensure WOM-missing players have actionable events.
         var womGroupIdForSelfHeal = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 7173;
-        var templeGroupIdForSelfHeal = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
+        var templeGroupIdForSelfHeal = TempleRoster.GetGroupId(configuration);
         var missingPlayers = await db.Players
             .Where(x => x.Status == PlayerStatus.MISSING_PENDING_REVIEW)
             .Select(x => new { x.Id, x.Username })
@@ -6731,7 +6736,7 @@ public class DiscordPromotionBotWorker(
                 continue;
             }
 
-            var templeGroupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
+            var templeGroupId = TempleRoster.GetGroupId(configuration);
             var templeAdded = await IsPlayerInTempleGroupAsync(player.Username, templeGroupId, ct);
             if (templeAdded is null)
             {
@@ -7493,7 +7498,7 @@ public class DiscordPromotionBotWorker(
         if (confirmedRequirements.Count == 0) return;
 
         var before = await ReviewCases.ReadAsync(db, ct);
-        var templeGroupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
+        var templeGroupId = TempleRoster.GetGroupId(configuration);
         var templeRoster = await TryGetTempleGroupUsernamesAsync(templeGroupId, ct, forceRefresh: true);
         if (!templeRoster.Succeeded) return;
 
@@ -9159,7 +9164,7 @@ public class DiscordPromotionBotWorker(
         }
 
         var wasActive = foundPlayer.Status == PlayerStatus.ACTIVE;
-        var templeGroupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
+        var templeGroupId = TempleRoster.GetGroupId(configuration);
         var inTemple = await IsPlayerInTempleGroupAsync(foundPlayer.Username, templeGroupId, CancellationToken.None);
         if (inTemple is null)
         {
@@ -9582,7 +9587,7 @@ public class DiscordPromotionBotWorker(
                 return;
             }
 
-            var lookupTempleGroupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
+            var lookupTempleGroupId = TempleRoster.GetGroupId(configuration);
             var lookupWomGroupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
             var templeMembership = await IsPlayerInTempleGroupAsync(player.Username, lookupTempleGroupId, CancellationToken.None);
             var womAdded = await IsPlayerInWiseOldManGroupAsync(
@@ -12461,7 +12466,7 @@ Shows all currently ignored players in:
 
     private async Task<Embed> ExecuteTempleAddAsync(List<string> players)
     {
-        var templeGroupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 0;
+        var templeGroupId = TempleRoster.GetGroupId(configuration, requireExplicit: true);
         var templeApiKey = configuration["TempleOsrs:ApiKey"] ?? "";
         if (templeGroupId <= 0 || string.IsNullOrWhiteSpace(templeApiKey))
         {
@@ -12553,7 +12558,7 @@ Shows all currently ignored players in:
 
     private async Task<Embed> ExecuteTempleRemoveAsync(List<string> players)
     {
-        var templeGroupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 0;
+        var templeGroupId = TempleRoster.GetGroupId(configuration, requireExplicit: true);
         var templeApiKey = configuration["TempleOsrs:ApiKey"] ?? "";
         if (templeGroupId <= 0 || string.IsNullOrWhiteSpace(templeApiKey))
         {
@@ -12922,7 +12927,7 @@ Shows all currently ignored players in:
 
     private static Embed BuildTempleResultEmbed(string title, bool success, int groupId, List<string> players, string details)
     {
-        var groupName = groupId == 449 ? "Swedes" : $"Group {groupId}";
+        var groupName = groupId == TempleRoster.DefaultGroupId ? "Swedes" : $"Group {groupId}";
         var color = success ? new Color(34, 197, 94) : new Color(239, 68, 68);
         return new EmbedBuilder()
             .WithTitle(title)
@@ -13026,9 +13031,9 @@ Shows all currently ignored players in:
     {
         try
         {
-            var groupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
+            var groupId = TempleRoster.GetGroupId(configuration);
             var apiKey = configuration["TempleOsrs:ApiKey"] ?? "";
-            if (string.IsNullOrWhiteSpace(apiKey)) return false;
+            if (groupId <= 0 || string.IsNullOrWhiteSpace(apiKey)) return false;
             var client = httpClientFactory.CreateClient();
             var body = new FormUrlEncodedContent(new Dictionary<string, string>
             {
@@ -13102,9 +13107,9 @@ Shows all currently ignored players in:
     {
         try
         {
-            var groupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
+            var groupId = TempleRoster.GetGroupId(configuration);
             var apiKey = configuration["TempleOsrs:ApiKey"] ?? "";
-            if (string.IsNullOrWhiteSpace(apiKey)) return false;
+            if (groupId <= 0 || string.IsNullOrWhiteSpace(apiKey)) return false;
             var client = httpClientFactory.CreateClient();
             var body = new FormUrlEncodedContent(new Dictionary<string, string>
             {
