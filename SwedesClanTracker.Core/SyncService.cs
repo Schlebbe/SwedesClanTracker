@@ -530,6 +530,8 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
                 Source = "sync-snapshot-guard",
                 DetectedAt = syncedAt
             }, ct);
+            // Save the warning before returning; candidate stats and pets are still local.
+            await db.SaveChangesAsync(ct);
             return;
         }
 

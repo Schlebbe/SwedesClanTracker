@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using SwedesClanTracker.Core;
 
@@ -452,6 +453,96 @@ public class TrackerSyncServiceTests
 
         Assert.Contains(events, x => x.EventType == "WOM_RANK_MISMATCH_REQUIRED" && x.Status == "DONE");
         Assert.DoesNotContain(events, x => x.EventType == "WOM_ONLY_ACTION_REQUIRED" && x.Status == "OPEN");
+    }
+
+    [Fact]
+    public async Task ProcessPlayerAsync_persists_only_one_contamination_warning_until_a_clean_sync()
+    {
+        var options = new DbContextOptionsBuilder<TrackerDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString())
+            .Options;
+        var lastSync = DateTimeOffset.UtcNow.AddDays(-1);
+        var player = new Player
+        {
+            Username = "GuardTest", Status = PlayerStatus.ACTIVE, CurrentRank = "Brassican",
+            EligibleRank = "Commander", LastSeen = lastSync, LastSynced = lastSync,
+            StoredPetCount = 3, ManualPetOverride = 5
+        };
+        var trusted = new PlayerSnapshot
+        {
+            Player = player, Timestamp = lastSync, TotalLevel = 2200,
+            Ehb = 300, Ehp = 350, Collections = 400, PetCount = 5
+        };
+        var pending = new PromotionCandidate
+        {
+            Player = player, OldRank = "Brassican", NewRank = "Commander", CreatedAt = lastSync
+        };
+        await using (var seed = new TrackerDbContext(options))
+        {
+            seed.AddRange(trusted, pending);
+            await seed.SaveChangesAsync();
+        }
+
+        // The worker disposes the scope after processing; the caller never saves for it.
+        async Task SyncAsync(int level, int pets)
+        {
+            await using var db = new TrackerDbContext(options);
+            var service = new TrackerSyncService(
+                db, new FakeTempleClient([], new PlayerStatsDto(level, 301, 351, 401), pets),
+                new FakeWiseOldManClient(new Dictionary<string, string> { [player.Username] = "Brassican" }));
+            await service.ProcessPlayerAsync(player.Id, CancellationToken.None);
+        }
+
+        int? warningId = null;
+        foreach (var level in new[] { 1800, 1900 })
+        {
+            await SyncAsync(level, pets: 15);
+
+            await using var check = new TrackerDbContext(options);
+            var warning = await check.LifecycleEvents.SingleAsync();
+            warningId ??= warning.Id;
+            Assert.Equal(warningId, warning.Id);
+            Assert.Equal(player.Id, warning.PlayerId);
+            Assert.Equal(PlayerSnapshotContaminationGuard.EventType, warning.EventType);
+            Assert.Equal("OPEN", warning.Status);
+            using var metadata = JsonDocument.Parse(warning.MetadataJson);
+            Assert.Equal(trusted.Id, metadata.RootElement.GetProperty("LatestSnapshotId").GetInt32());
+            Assert.Equal(level, metadata.RootElement.GetProperty("NewTotalLevel").GetInt32());
+            Assert.Equal("total-level-decreased", metadata.RootElement.GetProperty("Reasons")[0].GetString());
+
+            var unchanged = await check.Players.SingleAsync();
+            Assert.Equal(lastSync, unchanged.LastSynced);
+            Assert.Equal(lastSync, unchanged.LastSeen);
+            Assert.Equal(PlayerStatus.ACTIVE, unchanged.Status);
+            Assert.Equal("Brassican", unchanged.CurrentRank);
+            Assert.Equal("Commander", unchanged.EligibleRank);
+            Assert.Equal(3, unchanged.StoredPetCount);
+            Assert.Equal(5, unchanged.ManualPetOverride);
+            var snapshot = await check.PlayerSnapshots.SingleAsync();
+            Assert.Equal(trusted.Id, snapshot.Id);
+            Assert.Equal(lastSync, snapshot.Timestamp);
+            Assert.True(trusted.HasSameStats(snapshot));
+            var promotion = await check.PromotionCandidates.SingleAsync();
+            Assert.Equal(pending.Id, promotion.Id);
+            Assert.Equal(PromotionStatus.PENDING, promotion.Status);
+            Assert.Equal("Brassican", promotion.OldRank);
+            Assert.Equal("Commander", promotion.NewRank);
+        }
+
+        await SyncAsync(2201, pets: 6);
+
+        await using var recovered = new TrackerDbContext(options);
+        var closed = await recovered.LifecycleEvents.SingleAsync();
+        Assert.Equal(warningId, closed.Id);
+        Assert.Equal("DONE", closed.Status);
+        var refreshed = await recovered.Players.SingleAsync();
+        Assert.True(refreshed.LastSynced > lastSync);
+        Assert.Equal(6, refreshed.StoredPetCount);
+        Assert.Null(refreshed.ManualPetOverride);
+        Assert.Equal(2, await recovered.PlayerSnapshots.CountAsync());
+        var accepted = await recovered.PlayerSnapshots.SingleAsync(x => x.Id != trusted.Id);
+        Assert.Equal(2201, accepted.TotalLevel);
+        Assert.Equal(refreshed.LastSynced, accepted.Timestamp);
     }
 
     [Fact]
