@@ -345,13 +345,16 @@ public sealed class PromotionWomRecoveryTests
         Assert.Equal(PromotionStatus.PENDING, (await db.PromotionCandidates.AsNoTracking().SingleAsync()).Status);
     }
 
-    [Fact]
-    public async Task An_ambiguous_tracker_identity_cannot_make_a_first_WOM_write()
+    [Theory]
+    [InlineData("synthetic_one")]
+    [InlineData("synthetic-one")]
+    [InlineData("synthetic\u00a0one")]
+    public async Task An_ambiguous_tracker_identity_cannot_make_a_first_WOM_write(string alias)
     {
         await using var db = Memory();
         var id = await SeedAsync(db);
         (await db.Players.SingleAsync()).Username = "Synthetic One";
-        db.Players.Add(new Player { Username = "synthetic_one", Status = PlayerStatus.ACTIVE });
+        db.Players.Add(new Player { Username = alias, Status = PlayerStatus.ACTIVE });
         await db.SaveChangesAsync();
         db.ChangeTracker.Clear();
         var wom = new Wom();

@@ -157,9 +157,11 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
 
     private async Task<WomRoleCheck> CheckRoleForUpdateAsync(string username, CancellationToken ct, bool invalidateCache)
     {
-        var name = NormalizeUsername(username);
+        var name = UsernameRules.WomRoleKey(username);
         var roles = await GetRolesAsync(ct, RosterRead.Fresh, name);
-        roles.TryGetValue(name, out var current);
+        var matches = roles.Where(x => UsernameRules.SameWomRoleSubject(x.Key, name)).Take(2).ToArray();
+        if (matches.Length > 1) throw new InvalidOperationException("Multiple Wise Old Man roster entries match this player.");
+        var current = matches.SingleOrDefault().Value;
         return new WomRoleCheck(current, (target, token) =>
             SendCheckedRoleAsync(name, target, roles, token, invalidateCache));
     }
@@ -469,7 +471,8 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
                 var role = fields[1].Trim();
                 if (username.Length == 0 || username.IndexOfAny(['"', ',', '\r', '\n']) >= 0 ||
                     (roles.TryGetValue(username, out var previous) &&
-                     (username.Equals(uniqueMember, StringComparison.OrdinalIgnoreCase) || !role.Equals(previous, StringComparison.OrdinalIgnoreCase))))
+                     ((uniqueMember is not null && UsernameRules.SameWomRoleSubject(username, uniqueMember)) ||
+                      !role.Equals(previous, StringComparison.OrdinalIgnoreCase))))
                     throw new HttpRequestException("Wise Old Man roster has an invalid or conflicting member record.");
                 roles[username] = role;
             }

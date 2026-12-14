@@ -196,6 +196,14 @@ public static class RankRules
 
 public static class UsernameRules
 {
+    // Match WOM's standardizeUsername for role writes only. Do not change
+    // Temple roster, historical rename, or tracker display-name semantics.
+    internal static string WomRoleKey(string? input) =>
+        new string((input ?? "").Select(c => c is '-' or '_' or '\uFEFF' || char.IsWhiteSpace(c) ? ' ' : c).ToArray()).Trim();
+
+    internal static bool SameWomRoleSubject(string? left, string? right) =>
+        string.Equals(WomRoleKey(left), WomRoleKey(right), StringComparison.OrdinalIgnoreCase);
+
     public static string NormalizeUsername(string input) => (input ?? "").Replace('_', ' ').Trim();
 }
 

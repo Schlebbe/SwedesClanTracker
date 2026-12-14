@@ -156,7 +156,11 @@ requests, so changes outside the tracker or delayed WOM data can still race.
 Both mismatch directions require the current version of the active review
 and posted message. **Set WOM to (rank)** also checks the observed role still
 matches the card, the tracker standing is assignable, and there is no
-unresolved promotion attempt or competing rename. **Set tracker to (rank)**
+unresolved promotion attempt or competing rename. The same holds for
+`/wom-role-update`: verify and reconcile unresolved promotions first. The
+guard checks both sides of open rename reviews, including an untracked WOM
+destination. For role writes only, WOM treats dashes, underscores and
+whitespace as spaces, preserving consecutive spaces. **Set tracker to (rank)**
 only imports an observed clan rank and can replace a legacy standing. Neither
 action changes the in-game rank. Roster add/remove operations are separate.
 

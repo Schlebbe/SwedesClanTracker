@@ -22,8 +22,11 @@ internal sealed record PromotionWomAttempt(
             HighestTarget is int rank && RankRules.RankOrder(observed ?? "") < rank;
     }
 
+    internal static Task<Pending> FindAsync(TrackerDbContext db, PromotionCandidate candidate, Player player, CancellationToken ct) =>
+        FindAsync(db, candidate, player.Id, player.Username, ct);
+
     internal static async Task<Pending> FindAsync(
-        TrackerDbContext db, PromotionCandidate? candidate, Player player, CancellationToken ct)
+        TrackerDbContext db, PromotionCandidate? candidate, int? playerId, string username, CancellationToken ct)
     {
         var matching = new List<LifecycleEvent>();
         int? highestTarget = null;
@@ -36,10 +39,10 @@ internal sealed record PromotionWomAttempt(
             PromotionWomAttempt? previous;
             try { previous = JsonSerializer.Deserialize<PromotionWomAttempt>(row.MetadataJson); }
             catch (JsonException) { previous = null; }
-            var sameName = previous is not null && string.Equals(UsernameRules.NormalizeUsername(previous.Player),
-                UsernameRules.NormalizeUsername(player.Username), StringComparison.OrdinalIgnoreCase);
+            var sameName = previous is not null && UsernameRules.SameWomRoleSubject(previous.Player, username);
             var sameCandidate = candidate is not null && previous?.CandidateId == candidate.Id;
-            if (row.PlayerId != player.Id && previous?.PlayerId != player.Id && !sameName && !sameCandidate) continue;
+            var samePlayer = playerId is not null && (row.PlayerId == playerId || previous?.PlayerId == playerId);
+            if (!samePlayer && !sameName && !sameCandidate) continue;
             if (previous is null || previous.CandidateId <= 0 || previous.PlayerId <= 0 ||
                 string.IsNullOrWhiteSpace(previous.Player) || !RankRules.IsKnownClanRank(previous.OldRank) ||
                 !RankRules.IsKnownClanRank(previous.RequestedRole))
@@ -47,7 +50,7 @@ internal sealed record PromotionWomAttempt(
 
             // Merge transfers both candidates and events. Never resume the
             // original request with a different owner, name or transition.
-            var sameOwner = row.PlayerId == player.Id && previous.PlayerId == player.Id && previous.Player == player.Username;
+            var sameOwner = row.PlayerId == playerId && previous.PlayerId == playerId && previous.Player == username;
             if (sameCandidate && candidate is not null &&
                 (!sameOwner || previous.OldRank != candidate.OldRank || previous.RequestedRole != candidate.NewRank))
                 return new(null, [], "The promotion changed after a Wise Old Man attempt. Verify the player and replace the stale proposal.");

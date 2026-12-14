@@ -12355,8 +12355,7 @@ Shows all currently ignored players in:
             return false;
         var latest = await rows.Where(x => x.EventType == "WOM_RANK_MISMATCH_DISCORD_POSTED")
             .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id).FirstOrDefaultAsync(ct);
-        return latest?.Id == post.Id && latest.MetadataJson == post.MetadataJson && !WasRequeued(latest) &&
-            !await PromotionApprovalService.HasUnresolvedWomAttemptAsync(db, current, ct);
+        return latest?.Id == post.Id && latest.MetadataJson == post.MetadataJson && !WasRequeued(latest);
     }
 
     private static async Task<WomRoleUpdateResult> UpdateCheckedWomRoleAsync(
@@ -12367,10 +12366,9 @@ Shows all currently ignored players in:
         var ct = timeout.Token;
         async Task<bool> SameOwnerAsync()
         {
-            var cases = await ReviewCases.ReadAsync(db, ct);
-            if (cases.IsAmbiguous(name) || cases.Find(name) != owner) return false;
-            return owner is null || (!cases.IsControlledByTemple(owner.Id) &&
-                !await MergeReviewPolicy.BlocksPromotionAsync(db, owner.Id, name, ct));
+            var subject = (await ReviewCases.ReadAsync(db, ct)).WomRoleSubject(name);
+            if (subject.Ambiguous || subject.Reserved || subject.Owner != owner) return false;
+            return owner is null || !await MergeReviewPolicy.BlocksPromotionAsync(db, owner.Id, owner.Username, ct);
         }
 
         try
@@ -12382,6 +12380,8 @@ Shows all currently ignored players in:
             if ((displayedRole is not null && !RankRules.IsExactKnownClanRankMatch(displayedRole, check.Role!)) ||
                 (recheck is not null && !await recheck(ct)) || !await SameOwnerAsync())
                 return WomRoleUpdateResult.Blocked(ReviewCases.Stale);
+            if (await PromotionApprovalService.HasUnresolvedWomAttemptAsync(db, owner?.Id, name, ct))
+                return WomRoleUpdateResult.Blocked("A prior promotion may already have changed Wise Old Man. Verify its role and reconcile the promotion first. No update was sent.");
             return await check.UpdateAsync(target, ct);
         }
         catch (Exception ex) when (ex is HttpRequestException or WiseOldManRateLimitException or
@@ -12635,7 +12635,7 @@ Shows all currently ignored players in:
         var wom = scope.ServiceProvider.GetRequiredService<IWiseOldManClient>();
         // An explicitly named untracked player is allowed. A tracker identity
         // must be unique and serialize with web and Discord approvals.
-        var owner = (await ReviewCases.ReadAsync(db, default)).Find(name);
+        var owner = (await ReviewCases.ReadAsync(db, default)).WomRoleSubject(name).Owner;
         WomRoleUpdateResult update;
         await using (var tx = owner is not null && db.Database.IsNpgsql()
             ? await db.Database.BeginTransactionAsync() : null)
@@ -12647,7 +12647,7 @@ Shows all currently ignored players in:
             if (tx is not null) await tx.CommitAsync();
         }
 
-        await LogWomRoleUpdateAppliedAsync(command, name, role, update.Success, update.HttpStatus,
+        await LogWomRoleUpdateAppliedAsync(command, owner?.Id, owner?.Username ?? name, role, update.Success, update.HttpStatus,
             update.UpdatedRole, update.WomPlayerId, update.DisplayName, update.Details);
         return BuildWomRoleUpdateEmbed(
             update.Success ? "WiseOldMan Role Update Completed" : "WiseOldMan Role Update Failed",
@@ -12656,6 +12656,7 @@ Shows all currently ignored players in:
 
     private async Task LogWomRoleUpdateAppliedAsync(
         SocketSlashCommand command,
+        int? playerId,
         string playerName,
         string requestedRole,
         bool success,
@@ -12669,10 +12670,6 @@ Shows all currently ignored players in:
         {
             await using var scope = scopeFactory.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-            var playerId = await db.Players
-                .Where(x => x.Username.ToLower() == playerName.ToLower())
-                .Select(x => (int?)x.Id)
-                .FirstOrDefaultAsync();
             playerId ??= await ResolveLifecycleOwnerPlayerIdAsync(db, 0, CancellationToken.None);
             if (!playerId.HasValue) return;
 

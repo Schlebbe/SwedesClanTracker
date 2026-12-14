@@ -263,6 +263,38 @@ public sealed class DiscordRankAuditPrivacyTests
         Assert.True(untracked.RoleAudit!.Value.GetProperty("Success").GetBoolean());
     }
 
+    [Theory]
+    [InlineData("temple-destination")]
+    [InlineData("merge-destination")]
+    public async Task Manual_role_command_cannot_write_an_untracked_reserved_name(string reservation)
+    {
+        var trace = await DispatchAsync("wom-role-update", current: "Brassican", identity: reservation);
+        Assert.Empty(trace.Wom.Calls);
+        Assert.False(trace.RoleAudit!.Value.GetProperty("Success").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Manual_role_command_audits_the_proven_tracker_owner_not_the_fallback_anchor()
+    {
+        var trace = await DispatchAsync("wom-role-update", current: "Brassican", identity: "owner-alias");
+        Assert.Equal(["fresh", "put:captain"], trace.Wom.Calls);
+        Assert.Equal(2, trace.RoleAuditPlayerId);
+        Assert.Equal("Test_Player", trace.RoleAudit!.Value.GetProperty("Player").GetString());
+    }
+
+    [Theory]
+    [InlineData("open-attempt", false)]
+    [InlineData("open-alias", false)]
+    [InlineData("resolved", true)]
+    public async Task Manual_role_command_cannot_bypass_an_unresolved_promotion(string attempt, bool allowed)
+    {
+        var trace = await DispatchAsync("wom-role-update", current: "Brassican", identity: attempt);
+        Assert.Equal(allowed, trace.Wom.Calls.Contains("put:captain"));
+        var audit = trace.RoleAudit!.Value;
+        Assert.Equal(allowed, audit.GetProperty("Success").GetBoolean());
+        if (!allowed) Assert.Contains("promotion", audit.GetProperty("Details").GetString());
+    }
+
     private static bool IsPrivate(JsonElement payload) =>
         payload.TryGetProperty("flags", out var flags) && (flags.GetInt32() & (int)MessageFlags.Ephemeral) != 0;
 
@@ -292,9 +324,43 @@ public sealed class DiscordRankAuditPrivacyTests
             .BuildServiceProvider();
         using var scope = services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-        db.Players.Add(new Player { Username = identity == "untracked" ? "Anchor" : "Fixture", CurrentRank = "Recruit", Status = PlayerStatus.ACTIVE });
+        var useAnchor = identity is "untracked" or "open-alias" or "temple-destination" or "merge-destination" or "owner-alias";
+        db.Players.Add(new Player { Username = useAnchor ? "Anchor" : "Fixture", CurrentRank = "Recruit", Status = PlayerStatus.ACTIVE });
+        if (identity == "owner-alias")
+        {
+            db.Players.Add(new Player { Username = "Test_Player", Status = PlayerStatus.ACTIVE });
+            recorder.Wom.ExpectedName = "Test Player";
+        }
         if (identity == "duplicate") db.Players.Add(new Player { Username = "fixture", Status = PlayerStatus.ACTIVE });
         await db.SaveChangesAsync();
+        if (identity is "temple-destination" or "merge-destination")
+        {
+            var previous = await db.Players.SingleAsync();
+            db.Add(new LifecycleEvent
+            {
+                PlayerId = previous.Id,
+                EventType = identity == "temple-destination" ? TempleNameChangeReviewEventTypes.Required : "MERGE_ACTION_REQUIRED",
+                MetadataJson = identity == "temple-destination"
+                    ? JsonUtil.Serialize(new { PreviousPlayerId = previous.Id, PreviousUsername = previous.Username, NewUsername = "Fixture", WomOnlyEventId = 99 })
+                    : JsonUtil.Serialize(new { NewPlayer = "Fixture", SuggestedPrevious = previous.Username })
+            });
+            await db.SaveChangesAsync();
+        }
+        if (identity is "open-attempt" or "open-alias" or "resolved")
+        {
+            var ownerId = identity == "open-alias" ? 99 : (await db.Players.SingleAsync()).Id;
+            db.Add(new LifecycleEvent
+            {
+                PlayerId = ownerId, EventType = "PROMOTION_WOM_WRITE_ATTEMPT",
+                Status = identity == "resolved" ? "DONE" : "OPEN",
+                MetadataJson = JsonUtil.Serialize(new
+                {
+                    CandidateId = 123, PlayerId = ownerId, Player = identity == "open-alias" ? "fixture-" : "Fixture",
+                    OldRank = "Brassican", RequestedRole = "General", Outcome = "Unknown"
+                })
+            });
+            await db.SaveChangesAsync();
+        }
 
         var scopes = services.GetRequiredService<IServiceScopeFactory>();
         using var worker = new DiscordPromotionBotWorker(
@@ -309,7 +375,7 @@ public sealed class DiscordRankAuditPrivacyTests
         using var client = new DiscordSocketClient(new DiscordSocketConfig { RestClientProvider = _ => recorder });
         // No gateway connection: only the local IRestClient recorder is installed.
         await client.LoginAsync(TokenType.Bot, "fixture-only");
-        command = CreateCommand(client, name, member, target);
+        command = CreateCommand(client, name, member, target, recorder.Wom.ExpectedName);
         Assert.Equal(456UL, command.ChannelId);
         if (scenario == Scenario.PublicDeferral)
         {
@@ -326,7 +392,10 @@ public sealed class DiscordRankAuditPrivacyTests
         var events = await db.LifecycleEvents.OrderBy(x => x.Id).ToArrayAsync();
         recorder.Events = events.Select(x => x.EventType).ToArray();
         if (events.SingleOrDefault(x => x.EventType == "WOM_ROLE_UPDATE_APPLIED") is { } roleAudit)
+        {
             recorder.RoleAudit = System.Text.Json.JsonSerializer.Deserialize<JsonElement>(roleAudit.MetadataJson);
+            recorder.RoleAuditPlayerId = roleAudit.PlayerId;
+        }
         if (events.SingleOrDefault(x => x.EventType == "DISCORD_SLASH_COMMAND_USED") is { } audit)
         {
             using var metadata = JsonDocument.Parse(audit.MetadataJson);
@@ -339,7 +408,7 @@ public sealed class DiscordRankAuditPrivacyTests
 
     // Discord.Net's gateway entities have internal constructors. Feed their real command parser
     // a synthetic payload so we test the slash dispatcher, role gate and serialized REST flags together.
-    private static SocketSlashCommand CreateCommand(DiscordSocketClient client, string name, bool member, string target)
+    private static SocketSlashCommand CreateCommand(DiscordSocketClient client, string name, bool member, string target, string player)
     {
         static object New(Type type, params object[] args) =>
             Activator.CreateInstance(type, Instance, null, args, null)!;
@@ -361,7 +430,7 @@ public sealed class DiscordRankAuditPrivacyTests
         var options = name switch
         {
             "discord-rank-check" => """[{"name":"player","type":3,"value":"Fixture"}]""",
-            "wom-role-update" => $$"""[{"name":"player","type":3,"value":"Fixture"},{"name":"rank","type":3,"value":"{{target}}"}]""",
+            "wom-role-update" => $$"""[{"name":"player","type":3,"value":"{{player}}"},{"name":"rank","type":3,"value":"{{target}}"}]""",
             _ => "[]"
         };
         var json = $$"""
@@ -408,16 +477,17 @@ public sealed class DiscordRankAuditPrivacyTests
         public Task<string?> GetMemberRoleAsync(string username, CancellationToken ct) => throw new NotSupportedException();
         public Task<bool> IsImpAccountAsync(string username, CancellationToken ct) => throw new NotSupportedException();
         public string? Current { get; set; }
+        public string ExpectedName { get; set; } = "Fixture";
         public Task<string?> GetMemberRoleFreshAsync(string username, CancellationToken ct)
         {
-            Assert.Equal("Fixture", username);
+            Assert.Equal(ExpectedName, username);
             Calls.Add("fresh");
             return Current == "offline" ? throw new HttpRequestException() : Task.FromResult(Current);
         }
 
         public Task<WomRoleUpdateResult> UpdateMemberRoleAsync(string username, string role, CancellationToken ct, bool invalidateCache = true)
         {
-            Assert.Equal("Fixture", username);
+            Assert.Equal(ExpectedName, username);
             Calls.Add($"put:{role}");
             return Task.FromResult(new WomRoleUpdateResult(true, 200, "ok", role, null, username));
         }
@@ -433,6 +503,7 @@ public sealed class DiscordRankAuditPrivacyTests
         public string[] Events { get; set; } = [];
         public WomRecorder Wom { get; } = new();
         public JsonElement? RoleAudit { get; set; }
+        public int? RoleAuditPlayerId { get; set; }
         public (bool Responded, int Packets)? FirstDatabaseUse { get; set; }
         public (bool AdminLocked, bool Allowed)? Decision { get; set; }
 

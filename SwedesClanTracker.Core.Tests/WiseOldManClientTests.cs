@@ -18,6 +18,8 @@ public sealed class WiseOldManClientTests
     [InlineData("Test Player,unrecognized")]
     [InlineData("Test Player,Brassican\nTest_Player,IMP")]
     [InlineData("Test Player,Commander\ntest_player,Commander")]
+    [InlineData("Test Player,Commander\ntest-player,Member")]
+    [InlineData("Test Player,Commander\ntest\u00a0player,Imp")]
     [InlineData("Test Player,")]
     [InlineData("Other,Brassican")]
     [InlineData(null)]

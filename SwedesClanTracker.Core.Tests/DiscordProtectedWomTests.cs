@@ -47,6 +47,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
     [InlineData("changed-rank")]
     [InlineData("renamed")]
     [InlineData("duplicate")]
+    [InlineData("dash-duplicate")]
     [InlineData("open-attempt")]
     [InlineData("merge-during-read")]
     [InlineData("rank-during-read")]
@@ -103,6 +104,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         if (change == "changed-rank") player.CurrentRank = "General";
         if (change == "renamed") player.Username = "Someone Else";
         if (change == "duplicate") db.Add(new Player { Username = "test_player" });
+        if (change == "dash-duplicate") db.Add(new Player { Username = "test-player" });
         if (change == "open-attempt")
             db.Add(new LifecycleEvent
             {

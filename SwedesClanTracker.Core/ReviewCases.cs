@@ -96,10 +96,12 @@ public sealed class ReviewCases
     private readonly ILookup<int, LifecycleEvent> events;
     private readonly IReadOnlyList<OpenMergeReviewReference> references;
     private readonly HashSet<int> templeRenames;
+    private readonly IReadOnlyList<LifecycleEvent> openDecisions;
 
     private ReviewCases(List<ReviewIdentity> players, List<LifecycleEvent> open,
         IReadOnlyList<OpenMergeReviewReference> references)
     {
+        openDecisions = open;
         this.players = players.ToDictionary(x => x.Id);
         byName = players.ToLookup(x => Normalize(x.Username), StringComparer.OrdinalIgnoreCase);
         events = open.Where(x => x.EventType != TempleNameChangeReviewEventTypes.Required)
@@ -143,6 +145,27 @@ public sealed class ReviewCases
             !string.IsNullOrWhiteSpace(next) && !MatchesName(username, next) &&
             LifecycleMetadataMatcher.TryGetStringProperty(x.MetadataJson, "ConfirmedAt", out var confirmed) &&
             !string.IsNullOrWhiteSpace(confirmed));
+
+    private static readonly string[] WomReservationFields =
+        ["PreviousUsername", "NewUsername", "SuggestedPrevious", "PreviousPlayer", "NewPlayer", "Username", "Player"];
+
+    public (ReviewIdentity? Owner, bool Ambiguous, bool Reserved) WomRoleSubject(string username)
+    {
+        var key = UsernameRules.WomRoleKey(username);
+        bool Matches(string? name) => string.Equals(UsernameRules.WomRoleKey(name), key, StringComparison.OrdinalIgnoreCase);
+        var matches = players.Values.Where(x => Matches(x.Username)).Take(2).ToArray();
+        if (key.Length == 0 || matches.Length > 1) return (null, true, false);
+        var owner = matches.SingleOrDefault();
+
+        // The destination in a Temple handoff may exist only on WOM. It
+        // belongs to the review even when no Player row owns that name yet.
+        var reserved = openDecisions.Any(e =>
+            (e.EventType is TempleNameChangeReviewEventTypes.Required or "MERGE_SUGGESTED" or "MERGE_ACTION_REQUIRED") &&
+            (e.PlayerId == owner?.Id || WomReservationFields.Any(field =>
+                LifecycleMetadataMatcher.TryGetStringProperty(e.MetadataJson, field, out var value) && Matches(value))));
+        if (owner is null && references.Any(r => Matches(r.SuggestedPreviousUsername))) reserved = true;
+        return (owner, false, reserved);
+    }
 
     public bool IsAmbiguous(string name) => byName[Normalize(name)].Skip(1).Any();
 

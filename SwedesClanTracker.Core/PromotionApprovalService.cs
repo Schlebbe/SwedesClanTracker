@@ -60,11 +60,12 @@ public sealed class PromotionApprovalService(
         }, ct);
     }
 
-    // An outbound mismatch action is not approval recovery. Never let it
-    // overwrite a possibly accepted PUT while WOM is still catching up.
-    public static async Task<bool> HasUnresolvedWomAttemptAsync(TrackerDbContext db, Player player, CancellationToken ct)
+    // Neither a mismatch action nor an explicit command is approval recovery.
+    // The name can still have an open attempt after an ownership transfer.
+    public static async Task<bool> HasUnresolvedWomAttemptAsync(
+        TrackerDbContext db, int? playerId, string username, CancellationToken ct)
     {
-        var pending = await PromotionWomAttempt.FindAsync(db, null, player, ct);
+        var pending = await PromotionWomAttempt.FindAsync(db, null, playerId, username, ct);
         return pending.RequiresVerification || pending.Error is not null;
     }
 
@@ -144,9 +145,13 @@ public sealed class PromotionApprovalService(
         if (!RankRules.IsExactKnownClanRankMatch(RankEvaluator.Evaluate(latest).Rank, candidate.NewRank))
             return "The latest stats no longer support this promotion. Refresh the player.";
 
-        if ((verifyingWom || candidate.CandidateType != PromotionCandidateType.wom_already_at_new_rank) &&
-            (await ReviewCases.ReadAsync(db, ct)).IsAmbiguous(player.Username))
-            return "Multiple tracker identities match this Wise Old Man name. Verify the player before retrying.";
+        if (verifyingWom || candidate.CandidateType != PromotionCandidateType.wom_already_at_new_rank)
+        {
+            var subject = (await ReviewCases.ReadAsync(db, ct)).WomRoleSubject(player.Username);
+            if (subject.Ambiguous || subject.Owner?.Id != player.Id)
+                return "Multiple or changed tracker identities match this Wise Old Man name. Verify the player before retrying.";
+            if (subject.Reserved) return "Promotion paused while the rename review is open.";
+        }
 
         if (await MergeReviewPolicy.BlocksPromotionAsync(db, player.Id, player.Username, ct))
             return "Promotion paused while the rename review is open.";
