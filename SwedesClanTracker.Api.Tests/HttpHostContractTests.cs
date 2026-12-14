@@ -173,6 +173,8 @@ public sealed class HttpHostContractTests
             using var logout = await client.PostAsync("/api/auth/logout", null);
             Assert.Equal(HttpStatusCode.OK, logout.StatusCode);
             Assert.Empty(cookies.GetCookies(address));
+            using var secondLogout = await client.PostAsync("/api/auth/logout", null);
+            Assert.Equal(HttpStatusCode.Unauthorized, secondLogout.StatusCode);
             await AssertSignedOutAsync(client, player.Id);
 
             await using var check = await cluster.OpenAsync();

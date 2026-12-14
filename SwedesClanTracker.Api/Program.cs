@@ -95,7 +95,8 @@ public partial class Program
         app.MapPost("/api/auth/logout", [Authorize] async (HttpContext ctx) =>
         {
             await ctx.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
-            return Results.Ok();
+            // The typed result identifies this bodyless endpoint as an API for cookie challenges.
+            return TypedResults.Ok();
         });
     }
 }
