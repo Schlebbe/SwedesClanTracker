@@ -68,6 +68,13 @@ cannot be confirmed, the rename is not saved. Check the roster before retrying.
 A retry checks again, so a deletion that succeeded before a local rollback is
 not repeated if the name is already absent.
 
+A successful merge (including manual reassignment) retires the earlier Discord
+promotion cards for both identities immediately, even before Discord cleanup.
+The next scan posts fresh controls for remaining pending candidates. New posts
+bind the tracker ID and displayed name; older receipts cannot cross a completed
+merge. Aborting a review does not transfer either identity or invalidate an
+otherwise current promotion. This changes neither eligibility nor sync policy.
+
 ## Delayed Discord rank controls
 
 A promotion's Discord role confirmation is separate from the approval. It binds

@@ -10,9 +10,11 @@ public interface IPromotionApprovalService
         string handledBy,
         string source,
         CancellationToken ct,
-        Action<PromotionApprovalResult>? recordApproval = null);
+        Action<PromotionApprovalResult>? recordApproval = null,
+        Func<CancellationToken, Task<bool>>? isCurrentDelivery = null);
 
-    Task<bool> DismissAsync(PromotionCandidate candidate, Action recordDismissal, CancellationToken ct);
+    Task<bool> DismissAsync(PromotionCandidate candidate, Action recordDismissal, CancellationToken ct,
+        Func<CancellationToken, Task<bool>>? isCurrentDelivery = null);
 }
 
 public sealed record PromotionApprovalResult(
@@ -34,10 +36,13 @@ public sealed class PromotionApprovalService(
         string handledBy,
         string source,
         CancellationToken ct,
-        Action<PromotionApprovalResult>? recordApproval = null)
+        Action<PromotionApprovalResult>? recordApproval = null,
+        Func<CancellationToken, Task<bool>>? isCurrentDelivery = null)
     {
         return await WithDecisionLockAsync(candidate, async () =>
         {
+            if (isCurrentDelivery is not null && !await isCurrentDelivery(ct))
+                return new PromotionApprovalResult(false, false, candidate.CandidateType, ReviewCases.Stale);
             var rejection = await CheckEligibilityAsync(candidate, player, ct);
             if (rejection is not null)
             {
@@ -55,9 +60,11 @@ public sealed class PromotionApprovalService(
         }, ct);
     }
 
-    public Task<bool> DismissAsync(PromotionCandidate candidate, Action recordDismissal, CancellationToken ct) =>
+    public Task<bool> DismissAsync(PromotionCandidate candidate, Action recordDismissal, CancellationToken ct,
+        Func<CancellationToken, Task<bool>>? isCurrentDelivery = null) =>
         WithDecisionLockAsync(candidate, async () =>
         {
+            if (isCurrentDelivery is not null && !await isCurrentDelivery(ct)) return false;
             if (!await IsStillPendingAsync(candidate, ct)) return false;
 
             // Stale proposals can still be cleaned up without rechecking stats or WOM.

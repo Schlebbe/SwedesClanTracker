@@ -421,10 +421,12 @@ public sealed class PromotionsControllerTests
             string handledBy,
             string source,
             CancellationToken ct,
-            Action<PromotionApprovalResult>? recordApproval = null) =>
+            Action<PromotionApprovalResult>? recordApproval = null,
+            Func<CancellationToken, Task<bool>>? isCurrentDelivery = null) =>
             throw new InvalidOperationException("GET must not call the approval service.");
 
-        public Task<bool> DismissAsync(PromotionCandidate candidate, Action recordDismissal, CancellationToken ct) =>
+        public Task<bool> DismissAsync(PromotionCandidate candidate, Action recordDismissal, CancellationToken ct,
+            Func<CancellationToken, Task<bool>>? isCurrentDelivery = null) =>
             throw new InvalidOperationException("GET must not dismiss promotions.");
     }
 }

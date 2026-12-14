@@ -333,10 +333,7 @@ public class DiscordPromotionBotWorker(
         var reviewCases = pending.Count == 0 ? null : await ReviewCases.ReadAsync(db, ct);
         foreach (var c in pending)
         {
-            var postedEvents = await db.LifecycleEvents
-                .Where(x => x.EventType == "PROMOTION_DISCORD_POSTED" && x.PlayerId == c.PlayerId)
-                .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
-                .ToListAsync(ct);
+            var postedEvents = await ReadPromotionPostsAsync(db.LifecycleEvents, c.PlayerId, c.PlayerName, ct);
             postedEvents = postedEvents
                 .Where(x => MetadataIntEquals(x.MetadataJson, "CandidateId", c.Id))
                 .ToList();
@@ -535,6 +532,7 @@ public class DiscordPromotionBotWorker(
                     RecordMessagePatched(liveDiscordMessage.Id, renderFingerprint);
                     postedEvent.MetadataJson = BuildPromotionPostedMetadata(
                         c.Id,
+                        c.PlayerId,
                         c.PlayerName,
                         liveDiscordMessage.Id,
                         liveDiscordMessage.Channel.Id,
@@ -560,7 +558,7 @@ public class DiscordPromotionBotWorker(
                     }).SingleOrDefaultAsync(token);
                 return (live?.PlayerId, live?.Matches == true &&
                     !await MergeReviewPolicy.BlocksPromotionAsync(store, c.PlayerId, c.PlayerName, token) &&
-                    await PromotionPostSlotAvailableAsync(store, c.PlayerId, c.Id, postedEvent, token));
+                    await PromotionPostSlotAvailableAsync(store, c.PlayerId, c.PlayerName, c.Id, postedEvent, token));
             }
 
             // A retry can outlive the lease. A definite denial is terminal: the
@@ -618,6 +616,7 @@ public class DiscordPromotionBotWorker(
                             EventType = "PROMOTION_DISCORD_POSTED",
                             MetadataJson = BuildPromotionPostedMetadata(
                                 c.Id,
+                                c.PlayerId,
                                 c.PlayerName,
                                 msg.Id,
                                 channel.Id,
@@ -680,14 +679,11 @@ public class DiscordPromotionBotWorker(
     private const string StalePromotionDelivery = "stale-promotion-delivery";
 
     private static async Task<bool> PromotionPostSlotAvailableAsync(
-        TrackerDbContext db, int playerId, int candidateId, LifecycleEvent? replacing, CancellationToken ct)
+        TrackerDbContext db, int playerId, string playerName, int candidateId, LifecycleEvent? replacing, CancellationToken ct)
     {
         // A slow send can outlive a lease. Another poster may already have won
         // the race to replace a missing card.
-        var rows = await db.LifecycleEvents.AsNoTracking()
-            .Where(x => x.EventType == "PROMOTION_DISCORD_POSTED" && x.PlayerId == playerId)
-            .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
-            .ToListAsync(ct);
+        var rows = await ReadPromotionPostsAsync(db.LifecycleEvents.AsNoTracking(), playerId, playerName, ct);
         var latest = rows.FirstOrDefault(x =>
             MetadataIntEquals(x.MetadataJson, "CandidateId", candidateId) && !IsPromotionPostedSupersededByMerge(x));
         return latest?.Id == replacing?.Id && latest?.MetadataJson == replacing?.MetadataJson;
@@ -1098,13 +1094,24 @@ public class DiscordPromotionBotWorker(
 
         // A send may be in flight or awaiting cleanup after a transfer. Its
         // candidate ID alone must not approve or dismiss the replacement card.
-        var decisionCard = await FindPromotionPostedEventAsync(db, candidate.PlayerId, candidate.Id, component.Message.Id);
+        var decisionCard = await FindPromotionPostedEventAsync(
+            db.LifecycleEvents, player.Id, player.Username, candidate.Id, component.Message.Id, CancellationToken.None);
         if ((action is "approve" or "dismiss") &&
             (decisionCard is null || IsPromotionPostedSupersededByMerge(decisionCard) ||
              !MatchesPromotionCard(decisionCard, component, player.Username, allowLegacyChannel: true)))
         {
             await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
             return;
+        }
+        // A click can wait behind a rename of the canonical player without
+        // changing either the candidate ID or its owner ID. Recheck the exact
+        // receipt under the decision lock, not the pre-lock tracked instance.
+        async Task<bool> IsCurrentDeliveryAsync(CancellationToken ct)
+        {
+            var current = await FindPromotionPostedEventAsync(
+                db.LifecycleEvents.AsNoTracking(), player.Id, player.Username, candidate.Id, component.Message.Id, ct);
+            return current is not null && decisionCard is not null && current.Id == decisionCard.Id &&
+                current.MetadataJson == decisionCard.MetadataJson;
         }
         var promotionPostedEvent = action == "approve" ? decisionCard : null;
         if (promotionPostedEvent is not null &&
@@ -1171,7 +1178,7 @@ public class DiscordPromotionBotWorker(
                 component.User.Username,
                 "discord",
                 CancellationToken.None,
-                result => RecordAction(result.WomUpdate));
+                result => RecordAction(result.WomUpdate), IsCurrentDeliveryAsync);
             if (!approval.Approved)
             {
                 await RespondToComponentAsync(component, approval.Details, ephemeral: true);
@@ -1180,7 +1187,8 @@ public class DiscordPromotionBotWorker(
         }
         else if (action == "dismiss")
         {
-            if (!await promotionApprovalService.DismissAsync(candidate, () => RecordAction(null), CancellationToken.None))
+            if (!await promotionApprovalService.DismissAsync(
+                    candidate, () => RecordAction(null), CancellationToken.None, IsCurrentDeliveryAsync))
             {
                 await RespondToComponentAsync(component, "This promotion changed, was already handled, or is paused for rename review.", ephemeral: true);
                 return;
@@ -1246,7 +1254,8 @@ public class DiscordPromotionBotWorker(
 
         var history = await db.LifecycleEvents.AsNoTracking()
             .Where(x => x.PlayerId == player.Id && (x.EventType == "PROMOTION_DISCORD_POSTED" ||
-                x.EventType == "PROMOTION_DISCORD_ACTION_APPLIED" || x.EventType == "PROMOTION_DISCORD_RANK_ACTION_APPLIED"))
+                x.EventType == "MERGE_ACTION_APPLIED" || x.EventType == "PROMOTION_DISCORD_ACTION_APPLIED" ||
+                x.EventType == "PROMOTION_DISCORD_RANK_ACTION_APPLIED"))
             .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
             .ToListAsync();
         var approval = history.FirstOrDefault(x => x.EventType == "PROMOTION_DISCORD_ACTION_APPLIED" &&
@@ -1257,8 +1266,8 @@ public class DiscordPromotionBotWorker(
 
         // Private pickers have their own message ID. Their version still binds
         // the original public post; a final rank action must come from it.
-        var post = history.FirstOrDefault(x => x.EventType == "PROMOTION_DISCORD_POSTED" &&
-            MetadataIntEquals(x.MetadataJson, "CandidateId", candidate.Id));
+        var post = CurrentPromotionPosts(history, player.Id, player.Username)
+            .FirstOrDefault(x => MetadataIntEquals(x.MetadataJson, "CandidateId", candidate.Id));
         if (post is null || IsPromotionPostedSupersededByMerge(post) ||
             !MetadataUlongEquals(post.MetadataJson, "ChannelId", channelId) ||
             (publicMessageId.HasValue && !MetadataUlongEquals(post.MetadataJson, "DiscordMessageId", publicMessageId.Value)) ||
@@ -1753,16 +1762,50 @@ public class DiscordPromotionBotWorker(
                 MetadataStringEquals(post.MetadataJson, "PlayerName", username, StringComparison.Ordinal));
     }
 
-    private async Task<LifecycleEvent?> FindPromotionPostedEventAsync(
-        TrackerDbContext db,
-        int playerId,
-        int candidateId,
-        ulong messageId)
+    // Merge transfers the candidate AND its delivery history. The name can stay
+    // identical, and a delayed Discord edit cannot revoke an already sent click.
+    // Read both event kinds in one snapshot, including completed merge actions.
+    // Receipt registration and merge take the same player lock: earlier posts
+    // (also legacy ones without a rendered player ID) cannot cross that boundary.
+    private static async Task<List<LifecycleEvent>> ReadPromotionPostsAsync(
+        IQueryable<LifecycleEvent> events, int playerId, string? playerName, CancellationToken ct)
     {
-        var postedEvents = await db.LifecycleEvents
-            .Where(x => x.EventType == "PROMOTION_DISCORD_POSTED" && x.PlayerId == playerId)
+        var history = await events
+            .Where(x => x.PlayerId == playerId &&
+                (x.EventType == "PROMOTION_DISCORD_POSTED" || x.EventType == "MERGE_ACTION_APPLIED"))
             .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
-            .ToListAsync();
+            .ToListAsync(ct);
+        return CurrentPromotionPosts(history, playerId, playerName).ToList();
+    }
+
+    private static IEnumerable<LifecycleEvent> CurrentPromotionPosts(
+        IReadOnlyList<LifecycleEvent> history, int playerId, string? playerName)
+    {
+        var boundary = history.Where(x => x.PlayerId == playerId && x.EventType == "MERGE_ACTION_APPLIED" &&
+                LifecycleMetadataMatcher.TryGetStringProperty(x.MetadataJson, "Action", out var action) &&
+                IsIdentityMerge(action))
+            .Select(x => x.Id).DefaultIfEmpty().Max();
+        foreach (var post in history)
+        {
+            if (post.PlayerId != playerId || post.EventType != "PROMOTION_DISCORD_POSTED" || post.Id <= boundary)
+                continue;
+            var metadata = ReadLifecycleMetadata(post.MetadataJson);
+            var bound = metadata.ContainsKey("PostedPlayerId");
+            if (bound && !MetadataIntEquals(post.MetadataJson, "PostedPlayerId", playerId)) continue;
+            if (playerName is not null && (bound || metadata.ContainsKey("PlayerName")) &&
+                !MetadataStringEquals(post.MetadataJson, "PlayerName", playerName, StringComparison.Ordinal)) continue;
+            yield return post;
+        }
+    }
+
+    private static bool IsIdentityMerge(string action) =>
+        action.Trim().ToLowerInvariant() is "confirm" or "reassign" or "manual-reassign" or "merge";
+
+    private static async Task<LifecycleEvent?> FindPromotionPostedEventAsync(
+        IQueryable<LifecycleEvent> events, int playerId, string playerName, int candidateId,
+        ulong messageId, CancellationToken ct)
+    {
+        var postedEvents = await ReadPromotionPostsAsync(events, playerId, playerName, ct);
 
         var current = postedEvents.FirstOrDefault(x => MetadataIntEquals(x.MetadataJson, "CandidateId", candidateId));
         return current is not null && !IsPromotionPostedSupersededByMerge(current) &&
@@ -1827,6 +1870,7 @@ public class DiscordPromotionBotWorker(
 
     private static string BuildPromotionPostedMetadata(
         int candidateId,
+        int playerId,
         string playerName,
         ulong messageId,
         ulong channelId,
@@ -1837,6 +1881,7 @@ public class DiscordPromotionBotWorker(
         return JsonUtil.Serialize(new
         {
             CandidateId = candidateId,
+            PostedPlayerId = playerId,
             PlayerName = playerName,
             DiscordMessageId = messageId,
             ChannelId = channelId,
@@ -2866,14 +2911,15 @@ public class DiscordPromotionBotWorker(
             return;
         }
 
-        var postedEvents = await db.LifecycleEvents
-            .Where(x => x.EventType == "PROMOTION_DISCORD_POSTED")
-            .OrderByDescending(x => x.CreatedAt)
-            .ToListAsync();
-        var postedEvent = postedEvents.FirstOrDefault(x =>
-            MetadataIntEquals(x.MetadataJson, "CandidateId", candidateId) &&
-            ExtractUlong(x.MetadataJson, "DiscordMessageId") == messageId);
-        var channelId = postedEvent is null ? null : ExtractUlong(postedEvent.MetadataJson, "ChannelId");
+        var postedEvents = await ReadPromotionPostsAsync(
+            db.LifecycleEvents, candidate.PlayerId, owner.Player.Username, CancellationToken.None);
+        var postedEvent = postedEvents.FirstOrDefault(x => MetadataIntEquals(x.MetadataJson, "CandidateId", candidateId));
+        if (postedEvent is null || !MetadataUlongEquals(postedEvent.MetadataJson, "DiscordMessageId", messageId))
+        {
+            await RespondModalAsync(modal, ReviewCases.Stale, true);
+            return;
+        }
+        var channelId = ExtractUlong(postedEvent.MetadataJson, "ChannelId");
         if (!channelId.HasValue)
         {
             await RespondModalAsync(modal, "The promotion card could not be located.", true);
@@ -2959,10 +3005,8 @@ public class DiscordPromotionBotWorker(
 
         // A case version identifies the decision, not its delivery. A discarded
         // send can have the same menu and version as a later replacement.
-        var postedEvents = await db.LifecycleEvents
-            .Where(x => x.PlayerId == candidate.PlayerId && x.EventType == "PROMOTION_DISCORD_POSTED")
-            .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
-            .ToListAsync();
+        var postedEvents = await ReadPromotionPostsAsync(
+            db.LifecycleEvents, candidate.PlayerId, newPlayer.Username, CancellationToken.None);
         var promotionPosted = postedEvents.FirstOrDefault(x => MetadataIntEquals(x.MetadataJson, "CandidateId", candidate.Id));
         if (promotionPosted is null || !MatchesPromotionCard(promotionPosted, component, newPlayer.Username) ||
             IsPromotionPostedSupersededByMerge(promotionPosted) != owner.MergeRequiredId.HasValue)
@@ -6199,7 +6243,7 @@ public class DiscordPromotionBotWorker(
         if (updates.Count == 0) return;
 
         var posted = await db.LifecycleEvents
-            .Where(x => x.EventType == "PROMOTION_DISCORD_POSTED")
+            .Where(x => x.EventType == "PROMOTION_DISCORD_POSTED" || x.EventType == "MERGE_ACTION_APPLIED")
             .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
             .ToListAsync(ct);
 
@@ -6216,19 +6260,9 @@ public class DiscordPromotionBotWorker(
 
                 var candidate = await db.PromotionCandidates.AsNoTracking().Include(x => x.Player)
                     .SingleOrDefaultAsync(x => x.Id == candidateId, ct);
-                var candidatePostedEvents = posted
+                var candidatePostedEvents = CurrentPromotionPosts(posted, u.PlayerId, candidate?.Player.Username)
                     .Where(x => MetadataIntEquals(x.MetadataJson, "CandidateId", candidateId))
                     .ToList();
-                if (candidate is not null)
-                {
-                    var ownerSpecific = candidatePostedEvents
-                        .Where(x => x.PlayerId == candidate.PlayerId)
-                        .ToList();
-                    if (ownerSpecific.Count > 0)
-                    {
-                        candidatePostedEvents = ownerSpecific;
-                    }
-                }
 
                 var postEvent = candidatePostedEvents.FirstOrDefault(x => !IsPromotionPostedSupersededByMerge(x));
                 postEvent ??= candidatePostedEvents.FirstOrDefault();
@@ -8779,8 +8813,8 @@ public class DiscordPromotionBotWorker(
 
         var lookupKey = $"promotion-supersede:{postedEvent.Id}";
         var (lookupState, liveDiscordMessage, resolvedChannelId, resolvedMessageId) =
-            await TryGetPostedUserMessageAsync(postedEvent, lookupKey);
-        if (lookupState == PostedMessageLookupState.Unknown)
+            await TryGetPostedUserMessageAsync(postedEvent, lookupKey, requireConfirmedMissing: mergeActionEventId.HasValue);
+        if (lookupState == PostedMessageLookupState.Unknown && !mergeActionEventId.HasValue)
         {
             SetLookupBackoff(lookupKey);
             return;
@@ -8881,7 +8915,7 @@ public class DiscordPromotionBotWorker(
         if (LifecycleMetadataMatcher.TryGetIntProperty(mergeActionEvent.MetadataJson, "PreviousPlayerId", out var previousId))
             relatedPlayerIds.Add(previousId);
 
-        var pendingCandidates = await db.PromotionCandidates
+        var pendingCandidates = await db.PromotionCandidates.Include(x => x.Player)
             .Where(x => x.Status == PromotionStatus.PENDING && relatedPlayerIds.Contains(x.PlayerId) &&
                         x.CreatedAt <= mergeActionEvent.CreatedAt && x.Player.Status != PlayerStatus.MERGE_SUGGESTED)
             .OrderBy(x => x.CreatedAt)
@@ -8889,10 +8923,9 @@ public class DiscordPromotionBotWorker(
         if (pendingCandidates.Count == 0) return;
 
         var candidateIds = pendingCandidates.Select(x => x.Id).ToArray();
-        var postedEvents = await db.LifecycleEvents
-            .Where(x => x.EventType == "PROMOTION_DISCORD_POSTED")
-            .OrderByDescending(x => x.CreatedAt)
-            .ToListAsync(ct);
+        var postedEvents = new List<LifecycleEvent>();
+        foreach (var owner in pendingCandidates.Select(x => x.Player).DistinctBy(x => x.Id))
+            postedEvents.AddRange(await ReadPromotionPostsAsync(db.LifecycleEvents, owner.Id, owner.Username, ct));
         var scheduledDeletes = await db.LifecycleEvents
             .Where(x => (x.EventType == "PROMOTION_DISCORD_DELETE_SCHEDULED" ||
                          x.EventType == "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED") && x.Status == "OPEN")
@@ -8947,32 +8980,24 @@ public class DiscordPromotionBotWorker(
         {
             var updateMetadata = ReadLifecycleMetadata(update.MetadataJson);
             var mergeAction = (PickLifecycleValue(updateMetadata, "Action") ?? "").Trim().ToLowerInvariant();
-            if (mergeAction is "confirm" or "reassign")
+            if (IsIdentityMerge(mergeAction))
             {
-                var transferredPendingCandidateIds = ExtractIntArray(update.MetadataJson, "TransferredPendingCandidateIds");
-                if (transferredPendingCandidateIds.Count > 0)
+                // Both the incoming and the canonical player's pre-rename cards
+                // are stale. A replacement can already exist when cleanup runs.
+                var candidateIds = ExtractIntArray(update.MetadataJson, "TransferredPendingCandidateIds").ToHashSet();
+                candidateIds.UnionWith(await db.PromotionCandidates
+                    .Where(x => x.PlayerId == update.PlayerId && x.Status == PromotionStatus.PENDING)
+                    .Select(x => x.Id).ToListAsync(ct));
+                var priorPosts = await db.LifecycleEvents
+                    .Where(x => x.PlayerId == update.PlayerId && x.EventType == "PROMOTION_DISCORD_POSTED" && x.Id < update.Id)
+                    .ToListAsync(ct);
+                foreach (var post in priorPosts)
                 {
-                    foreach (var candidateId in transferredPendingCandidateIds)
-                    {
-                        var postedPromotionEvents = await db.LifecycleEvents
-                            .Where(x => x.EventType == "PROMOTION_DISCORD_POSTED")
-                            .OrderByDescending(x => x.CreatedAt)
-                            .ToListAsync(ct);
-                        postedPromotionEvents = postedPromotionEvents
-                            .Where(x => MetadataIntEquals(x.MetadataJson, "CandidateId", candidateId))
-                            .ToList();
-                        foreach (var postedPromotionEvent in postedPromotionEvents)
-                        {
-                            await SupersedePromotionCardForMergeAsync(
-                                db,
-                                postedPromotionEvent,
-                                candidateId,
-                                update.PlayerId,
-                                "merge-action-applied",
-                                update.Id,
-                                ct);
-                        }
-                    }
+                    if (!LifecycleMetadataMatcher.TryGetIntProperty(post.MetadataJson, "CandidateId", out var id) ||
+                        !candidateIds.Contains(id) || ExtractInt(post.MetadataJson, "SupersededByMergeActionEventId").HasValue)
+                        continue;
+                    await SupersedePromotionCardForMergeAsync(
+                        db, post, id, update.PlayerId, "merge-action-applied", update.Id, ct);
                 }
 
                 shouldRefreshPromotions = true;

@@ -291,7 +291,9 @@ public sealed partial class DiscordMissingActionBehaviorTests
     [Theory]
     [InlineData("Other", 321)]
     [InlineData("Fresh", 777)]
-    public async Task Promotion_delivery_rejects_an_explicit_name_or_channel_mismatch(string rendered, int channel)
+    [InlineData("Fresh", 321, true)]
+    public async Task Promotion_delivery_rejects_an_explicit_name_channel_or_owner_mismatch(
+        string rendered, int channel, bool wrongOwner = false)
     {
         await using var db = CreateDbContext();
         var owner = new Player { Username = "Fresh", Status = PlayerStatus.ACTIVE, EligibleRank = "Commander" };
@@ -307,7 +309,11 @@ public sealed partial class DiscordMissingActionBehaviorTests
         db.Add(new LifecycleEvent
         {
             PlayerId = owner.Id, EventType = "PROMOTION_DISCORD_POSTED", Status = "DONE",
-            MetadataJson = JsonUtil.Serialize(new { CandidateId = candidate.Id, PlayerName = rendered, ChannelId = channel, DiscordMessageId = 900 })
+            MetadataJson = JsonUtil.Serialize(new
+            {
+                CandidateId = candidate.Id, PlayerName = rendered, PostedPlayerId = wrongOwner ? previous.Id : owner.Id,
+                ChannelId = channel, DiscordMessageId = 900
+            })
         });
         await db.SaveChangesAsync();
         await using var provider = new ServiceCollection()

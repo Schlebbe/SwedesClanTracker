@@ -56,7 +56,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         var post = new LifecycleEvent
         {
             PlayerId = fixture.Player.Id, EventType = "PROMOTION_DISCORD_POSTED", Status = "DONE",
-            MetadataJson = (string)RankWorkerMethod("BuildPromotionPostedMetadata").Invoke(null, [candidate.Id, fixture.Player.Username, 900UL, 321UL, "test", guess])!
+            MetadataJson = (string)RankWorkerMethod("BuildPromotionPostedMetadata").Invoke(null, [candidate.Id, fixture.Player.Id, fixture.Player.Username, 900UL, 321UL, "test", guess])!
         };
         db.AddRange(post, new LifecycleEvent
         {
@@ -239,7 +239,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         {
             PlayerId = player.Id, EventType = "PROMOTION_DISCORD_POSTED", Status = "DONE",
             MetadataJson = (string)RankWorkerMethod("BuildPromotionPostedMetadata")
-                .Invoke(null, [candidate.Id, player.Username, 900UL, 321UL, "test", guess])!
+                .Invoke(null, [candidate.Id, player.Id, player.Username, 900UL, 321UL, "test", guess])!
         };
         db.Add(post);
         await db.SaveChangesAsync();
