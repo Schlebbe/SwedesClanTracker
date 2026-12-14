@@ -8,6 +8,7 @@ using Discord;
 using Discord.Net.Rest;
 using Discord.WebSocket;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -61,6 +62,8 @@ public sealed class DiscordRankAuditPrivacyTests
 
         Assert.Empty(trace.Packets);
         Assert.Null(trace.Csv);
+        Assert.Equal(["DISCORD_SLASH_COMMAND_USED"], trace.Events);
+        Assert.Equal((true, configuredRole == 991), trace.Decision);
     }
 
     [Theory]
@@ -73,6 +76,8 @@ public sealed class DiscordRankAuditPrivacyTests
         var request = Assert.Single(trace.Packets);
         Assert.Equal((int)expected, request.GetProperty("type").GetInt32());
         Assert.True(IsPrivate(request.GetProperty("data")));
+        Assert.Equal(1, trace.FirstDatabaseUse?.Packets);
+        Assert.Equal((true, configuredRole == 991), trace.Decision);
         Assert.Null(trace.Csv);
         Assert.Equal(["DISCORD_SLASH_COMMAND_USED"], trace.Events);
     }
@@ -104,6 +109,127 @@ public sealed class DiscordRankAuditPrivacyTests
         Assert.Equal(["DISCORD_SLASH_COMMAND_USED", "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED"], trace.Events);
     }
 
+    [Theory]
+    [InlineData("discord-rank-audit", 991, true, true, true)]
+    [InlineData("discord-rank-audit", 992, true, false, true)]
+    [InlineData("discord-rank-check", 991, true, true, false)]
+    [InlineData("rank-conditions", 992, false, true, true)]
+    [InlineData("wom-cache-refresh", 991, true, true, true)]
+    [InlineData("wom-cache-refresh", 992, true, false, true)]
+    public async Task Initial_response_precedes_database_access_and_slow_audit_is_awaited(
+        string name, int configuredRole, bool adminLocked, bool allowed, bool ephemeral)
+    {
+        var saving = new TaskCompletionSource<Recorder>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dispatch = DispatchAsync(name, (ulong)configuredRole, onAuditSave: (trace, ct) =>
+        {
+            saving.TrySetResult(trace);
+            return release.Task.WaitAsync(ct);
+        });
+
+        Recorder completed;
+        try
+        {
+            var pending = await saving.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal((true, 1), pending.FirstDatabaseUse);
+            var callback = Assert.Single(pending.Packets);
+            var response = allowed ? InteractionResponseType.DeferredChannelMessageWithSource : InteractionResponseType.ChannelMessageWithSource;
+            Assert.Equal((int)response, callback.GetProperty("type").GetInt32());
+            Assert.Equal(ephemeral, IsPrivate(callback.GetProperty("data")));
+            Assert.False(dispatch.IsCompleted);
+            Assert.Empty(pending.Wom.Calls);
+            Assert.Null(pending.Csv);
+        }
+        finally
+        {
+            release.TrySetResult();
+            completed = await dispatch;
+        }
+
+        Assert.Equal((adminLocked, allowed), completed.Decision);
+        Assert.Equal(allowed ? 2 : 1, completed.Packets.Count);
+        if (allowed && name == "wom-cache-refresh")
+            Assert.Equal(["invalidate", "read"], completed.Wom.Calls);
+        else
+            Assert.Empty(completed.Wom.Calls);
+    }
+
+    [Theory]
+    [InlineData(991)]
+    [InlineData(992)]
+    public async Task Lost_callback_still_records_permission_but_cannot_refresh_WOM(int configuredRole)
+    {
+        var trace = await DispatchAsync("wom-cache-refresh", (ulong)configuredRole, scenario: Scenario.LostAcknowledgement);
+
+        Assert.Single(trace.Packets);
+        Assert.Equal(1, trace.FirstDatabaseUse?.Packets);
+        Assert.Equal((true, configuredRole == 991), trace.Decision);
+        Assert.Equal(["DISCORD_SLASH_COMMAND_USED"], trace.Events);
+        Assert.Empty(trace.Wom.Calls);
+    }
+
+    [Theory]
+    [InlineData(991)]
+    [InlineData(992)]
+    public async Task Already_responded_ordinary_command_only_sends_its_existing_followup(int configuredRole)
+    {
+        var trace = await DispatchAsync("discord-rank-check", (ulong)configuredRole, scenario: Scenario.PublicDeferral);
+
+        var followup = Assert.Single(trace.Packets);
+        Assert.False(followup.TryGetProperty("type", out _));
+        Assert.Equal((true, configuredRole == 991), trace.Decision);
+        if (configuredRole == 991)
+            Assert.Equal("Discord Rank Check: Fixture", followup.GetProperty("embeds")[0].GetProperty("title").GetString());
+        else
+            Assert.Contains("admin Discord role", followup.GetProperty("content").GetString());
+    }
+
+    [Theory]
+    [InlineData(991)]
+    [InlineData(992)]
+    public async Task Failing_audit_does_not_change_permissions_or_duplicate_the_response(int configuredRole)
+    {
+        var attempts = 0;
+        var trace = await DispatchAsync("wom-cache-refresh", (ulong)configuredRole, onAuditSave: (_, _) =>
+        {
+            attempts++;
+            throw new InvalidOperationException("Synthetic audit failure.");
+        });
+
+        Assert.Equal(1, attempts);
+        Assert.Null(trace.Decision);
+        Assert.True(IsPrivate(trace.Packets[0].GetProperty("data")));
+        if (configuredRole == 991)
+        {
+            Assert.Equal(["invalidate", "read"], trace.Wom.Calls);
+            Assert.Equal(2, trace.Packets.Count);
+            Assert.Contains("cache refreshed", trace.Packets[1].GetProperty("content").GetString());
+        }
+        else
+        {
+            Assert.Empty(trace.Wom.Calls);
+            Assert.Contains("admin Discord role", Assert.Single(trace.Packets).GetProperty("data").GetProperty("content").GetString());
+        }
+    }
+
+    [Fact]
+    public async Task Audit_timeout_does_not_cancel_or_publish_the_private_rank_report()
+    {
+        CancellationToken auditToken = default;
+        var trace = await DispatchAsync(onAuditSave: (_, ct) =>
+        {
+            auditToken = ct;
+            return ct.CanBeCanceled ? Task.Delay(TimeSpan.FromSeconds(8), ct) : Task.CompletedTask;
+        });
+
+        Assert.True(auditToken.IsCancellationRequested);
+        Assert.Equal(["DISCORD_INTERACTION_RESPONSE_DELETE_SCHEDULED"], trace.Events);
+        Assert.Equal(2, trace.Packets.Count);
+        Assert.True(IsPrivate(trace.Packets[0].GetProperty("data")));
+        Assert.True(IsPrivate(trace.Packets[1]));
+        Assert.NotNull(trace.Csv);
+    }
+
     private static bool IsPrivate(JsonElement payload) =>
         payload.TryGetProperty("flags", out var flags) && (flags.GetInt32() & (int)MessageFlags.Ephemeral) != 0;
 
@@ -112,11 +238,22 @@ public sealed class DiscordRankAuditPrivacyTests
     private enum Scenario { Normal, PublicDeferral, LostAcknowledgement, RejectedUpload }
 
     private static async Task<Recorder> DispatchAsync(
-        string name = "discord-rank-audit", ulong configuredRole = 991, bool member = true, Scenario scenario = Scenario.Normal)
+        string name = "discord-rank-audit", ulong configuredRole = 991, bool member = true, Scenario scenario = Scenario.Normal,
+        Func<Recorder, CancellationToken, Task>? onAuditSave = null)
     {
+        var recorder = new Recorder(scenario);
+        SocketSlashCommand? command = null;
         var database = Guid.NewGuid().ToString();
         await using var services = new ServiceCollection()
-            .AddDbContext<TrackerDbContext>(o => o.UseInMemoryDatabase(database))
+            .AddSingleton<IWiseOldManClient>(recorder.Wom)
+            .AddDbContext<TrackerDbContext>(o =>
+            {
+                o.UseInMemoryDatabase(database);
+                if (command is null) return; // Fixture setup, not the dispatch.
+                recorder.FirstDatabaseUse ??= (command.HasResponded, recorder.Packets.Count);
+                if (onAuditSave is not null)
+                    o.AddInterceptors(new ObserveAudit(ct => onAuditSave(recorder, ct)));
+            })
             .BuildServiceProvider();
         using var scope = services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
@@ -130,11 +267,10 @@ public sealed class DiscordRankAuditPrivacyTests
             NullLogger<DiscordPromotionBotWorker>.Instance);
         typeof(DiscordPromotionBotWorker).GetField("_options", Instance)!.SetValue(worker,
             new DiscordBotOptions { GuildId = 123, ChannelId = 456, AdminRoleId = configuredRole });
-        var recorder = new Recorder(scenario);
         using var client = new DiscordSocketClient(new DiscordSocketConfig { RestClientProvider = _ => recorder });
         // No gateway connection: only the local IRestClient recorder is installed.
         await client.LoginAsync(TokenType.Bot, "fixture-only");
-        var command = CreateCommand(client, name, member);
+        command = CreateCommand(client, name, member);
         Assert.Equal(456UL, command.ChannelId);
         if (scenario == Scenario.PublicDeferral)
         {
@@ -148,7 +284,15 @@ public sealed class DiscordRankAuditPrivacyTests
             Assert.Contains("/synthetic-interaction", endpoint);
             Assert.DoesNotContain("channels/", endpoint);
         });
-        recorder.Events = await db.LifecycleEvents.OrderBy(x => x.Id).Select(x => x.EventType).ToArrayAsync();
+        var events = await db.LifecycleEvents.OrderBy(x => x.Id).ToArrayAsync();
+        recorder.Events = events.Select(x => x.EventType).ToArray();
+        if (events.SingleOrDefault(x => x.EventType == "DISCORD_SLASH_COMMAND_USED") is { } audit)
+        {
+            using var metadata = JsonDocument.Parse(audit.MetadataJson);
+            var root = metadata.RootElement;
+            Assert.Equal(name, root.GetProperty("Command").GetString());
+            recorder.Decision = (root.GetProperty("AdminLocked").GetBoolean(), root.GetProperty("Allowed").GetBoolean());
+        }
         return recorder;
     }
 
@@ -189,6 +333,40 @@ public sealed class DiscordRankAuditPrivacyTests
         return (SocketSlashCommand)create.Invoke(null, [client, data, channel, user])!;
     }
 
+    private sealed class ObserveAudit(Func<CancellationToken, Task> onSave) : SaveChangesInterceptor
+    {
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (eventData.Context!.ChangeTracker.Entries<LifecycleEvent>()
+                .Any(x => x.State == EntityState.Added && x.Entity.EventType == "DISCORD_SLASH_COMMAND_USED"))
+                await onSave(cancellationToken);
+            return result;
+        }
+    }
+
+    private sealed class WomRecorder : IWiseOldManClient
+    {
+        public List<string> Calls { get; } = [];
+
+        public Task InvalidateCacheAsync(CancellationToken ct)
+        {
+            Calls.Add("invalidate");
+            return Task.CompletedTask;
+        }
+
+        public Task<IReadOnlyDictionary<string, string>> GetMemberRolesAsync(CancellationToken ct)
+        {
+            Calls.Add("read");
+            return Task.FromResult<IReadOnlyDictionary<string, string>>(new Dictionary<string, string>());
+        }
+
+        public Task<string?> GetMemberRoleAsync(string username, CancellationToken ct) => throw new NotSupportedException();
+        public Task<bool> IsImpAccountAsync(string username, CancellationToken ct) => throw new NotSupportedException();
+        public Task<WomRoleUpdateResult> UpdateMemberRoleAsync(string username, string role, CancellationToken ct, bool invalidateCache = true) => throw new NotSupportedException();
+        public Task<(bool Success, string Details)> RemoveMemberAsync(string username, CancellationToken ct) => throw new NotSupportedException();
+    }
+
     private sealed class Recorder(Scenario scenario) : IRestClient
     {
         public List<JsonElement> Packets { get; } = [];
@@ -196,6 +374,9 @@ public sealed class DiscordRankAuditPrivacyTests
         public string? Csv { get; private set; }
         public string? FileName { get; private set; }
         public string[] Events { get; set; } = [];
+        public WomRecorder Wom { get; } = new();
+        public (bool Responded, int Packets)? FirstDatabaseUse { get; set; }
+        public (bool AdminLocked, bool Allowed)? Decision { get; set; }
 
         public void SetHeader(string key, string value) { }
         public void SetCancelToken(CancellationToken cancelToken) { }

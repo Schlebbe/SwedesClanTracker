@@ -9229,29 +9229,41 @@ public class DiscordPromotionBotWorker(
         {
             var adminLocked = IsAdminLockedSlashCommand(command.Data.Name);
             var allowed = !adminLocked || HasDiscordAdminRole(command.User);
-            await LogSlashCommandAsync(command, adminLocked, allowed);
-
-            // The first followup can inherit a public deferral. Don't send even a denial or
-            // error as an audit followup unless we confirmed our own private deferral.
-            var alreadyAcknowledged = command.HasResponded;
-            if (isDiscordRankAudit && alreadyAcknowledged)
+            try
             {
-                logger.LogWarning("Skipping an already acknowledged Discord rank audit.");
+                // A first followup can inherit a public deferral. Never inherit one for a rank audit.
+                var alreadyAcknowledged = command.HasResponded;
+                if (isDiscordRankAudit && alreadyAcknowledged)
+                {
+                    logger.LogWarning("Skipping an already acknowledged Discord rank audit.");
+                    return;
+                }
+
+                if (!allowed)
+                {
+                    await DenySlashCommandAsync(command, alreadyAcknowledged);
+                    return;
+                }
+
+                if (!alreadyAcknowledged)
+                {
+                    var deferEphemeral = IsEphemeralSlashCommand(command.Data.Name);
+                    await command.DeferAsync(ephemeral: deferEphemeral);
+                    deferredPrivately = deferEphemeral;
+                    logger.LogInformation("Discord slash deferred: {Command} ephemeral={Ephemeral}", command.Data.Name, deferEphemeral);
+                }
+            }
+            catch (Exception ex)
+            {
+                // Discord may have accepted the callback. Don't retry, follow up or run the command.
+                logger.LogError(ex, "Could not confirm acknowledgment for /{Command}.", command.Data.Name);
                 return;
             }
-
-            if (!allowed)
+            finally
             {
-                await DenySlashCommandAsync(command, alreadyAcknowledged);
-                return;
-            }
-
-            if (!alreadyAcknowledged)
-            {
-                var deferEphemeral = IsEphemeralSlashCommand(command.Data.Name);
-                await command.DeferAsync(ephemeral: deferEphemeral);
-                deferredPrivately = deferEphemeral;
-                logger.LogInformation("Discord slash deferred: {Command} ephemeral={Ephemeral}", command.Data.Name, deferEphemeral);
+                // Record the permission decision once, even on denial, skip or a lost callback.
+                // No database work belongs on the path to the initial Discord response.
+                await LogSlashCommandAsync(command, adminLocked, allowed);
             }
 
             if (string.Equals(command.Data.Name, "update", StringComparison.OrdinalIgnoreCase))
@@ -11479,11 +11491,12 @@ Shows all currently ignored players in:
 
     private async Task LogSlashCommandAsync(SocketSlashCommand command, bool adminLocked, bool allowed)
     {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
         try
         {
             await using var scope = scopeFactory.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-            var ownerId = await ResolveSlashCommandOwnerPlayerIdAsync(db, command, CancellationToken.None);
+            var ownerId = await ResolveSlashCommandOwnerPlayerIdAsync(db, command, timeout.Token);
             if (!ownerId.HasValue)
             {
                 logger.LogWarning("Unable to record slash command /{Command}; no valid player row exists for lifecycle ownership.", command.Data.Name);
@@ -11509,7 +11522,11 @@ Shows all currently ignored players in:
                 Status = "DONE",
                 CreatedAt = DateTimeOffset.UtcNow
             });
-            await db.SaveChangesAsync();
+            await db.SaveChangesAsync(timeout.Token);
+        }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+        {
+            logger.LogWarning("Timed out recording slash command /{Command}.", command.Data.Name);
         }
         catch (Exception ex)
         {
