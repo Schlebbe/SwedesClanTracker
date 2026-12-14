@@ -827,7 +827,7 @@ public sealed class DiscordMissingActionBehaviorTests
             await db.SaveChangesAsync();
         }
         if (scenario == "old-open-priority")
-            await ProcessQueuedPriorityRequestAsync(db, old, roles);
+            Assert.Equal("Anchor", await ProcessQueuedPriorityRequestAsync(db, old, roles));
         else
             await new TrackerSyncService(db, new FakeTempleRoster(["Anchor"]), roles).SyncRosterAndQueueAsync(default);
         Assert.False((await ReviewCases.ReadAsync(db, default)).Get(old.Id)!.HasMissingEvidence);
@@ -1364,7 +1364,8 @@ public sealed class DiscordMissingActionBehaviorTests
     private static DiscordPromotionBotWorker CreateWorker(
         IServiceProvider provider,
         IHttpClientFactory httpClientFactory,
-        DiscordPromotionBotWorkerTestHooks hooks)
+        DiscordPromotionBotWorkerTestHooks hooks,
+        IPlayerUpdateQueue? priorityQueue = null)
     {
         var configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
@@ -1382,7 +1383,7 @@ public sealed class DiscordMissingActionBehaviorTests
             configuration,
             httpClientFactory,
             new TempleRosterCache(),
-            new PlayerUpdateQueue(),
+            priorityQueue ?? new PlayerUpdateQueue(),
             reporter,
             NullLogger<DiscordPromotionBotWorker>.Instance,
             hooks);
@@ -1724,12 +1725,120 @@ public sealed class DiscordMissingActionBehaviorTests
         }
     }
 
-    private static async Task ProcessQueuedPriorityRequestAsync(TrackerDbContext db, Player old, IWiseOldManClient roles)
+    [Theory]
+    [InlineData("Test Name", " TEST_name ", PlayerStatus.ACTIVE)]
+    [InlineData("Test_Name", "test NAME", PlayerStatus.NEW_PENDING_REVIEW)]
+    [InlineData("Test_Name", "test name", PlayerStatus.MERGE_SUGGESTED)]
+    [InlineData("Test Name", "test__name", PlayerStatus.ACTIVE, false)]
+    public async Task Priority_roster_uses_same_name_as_regular_sync(
+        string stored, string observed, PlayerStatus status, bool present = true)
+    {
+        await using var db = CreateDbContext();
+        var player = new Player { Username = stored, Status = status };
+        db.AddRange(player, new Player { Username = "Anchor", Status = PlayerStatus.ACTIVE });
+        await db.SaveChangesAsync();
+        if (status == PlayerStatus.MERGE_SUGGESTED)
+        {
+            foreach (var type in new[] { "MERGE_SUGGESTED", "MERGE_ACTION_REQUIRED" })
+                db.Add(new LifecycleEvent { PlayerId = player.Id, EventType = type,
+                    MetadataJson = JsonUtil.Serialize(new { NewPlayer = stored, SuggestedPrevious = "Old" }) });
+        }
+        if (status == PlayerStatus.NEW_PENDING_REVIEW)
+            db.Add(new LifecycleEvent { PlayerId = player.Id, EventType = "NEW_PLAYER" });
+        await db.SaveChangesAsync();
+        var originalReviews = await db.LifecycleEvents.Select(x => x.Id).ToArrayAsync();
+        var observedName = UsernameRules.NormalizeUsername(observed);
+        var roles = new FakeWiseOldManClient(new Dictionary<string, string?>
+        {
+            ["Anchor"] = "Brassican", [observedName] = "Brassican"
+        });
+
+        var firstLookups = new List<string>();
+        for (var scan = 0; scan < 2; scan++)
+            firstLookups.Add(await ProcessQueuedPriorityRequestAsync(db, player, roles, ["Anchor", observed]));
+
+        db.ChangeTracker.Clear();
+        var persisted = await db.Players.SingleAsync(x => x.Id == player.Id);
+        Assert.Equal(stored, persisted.Username);
+        Assert.Equal(present ? status : PlayerStatus.MISSING_PENDING_REVIEW, persisted.Status);
+        Assert.Equal(present ? 2 : 3, await db.Players.CountAsync());
+        var events = await db.LifecycleEvents.Where(x => x.PlayerId == player.Id).ToListAsync();
+        Assert.Equal(2, events.Count(x => x.EventType == "PRIORITY_UPDATE_REQUEST" && x.Status == "DONE"));
+        Assert.All(originalReviews, id => Assert.Equal("OPEN", events.Single(x => x.Id == id).Status));
+        foreach (var type in new[] { "MISSING_IN_ROSTER", "TEMPLE_MISSING_ACTION_REQUIRED" })
+        {
+            // A regular scan can repair ACTIVE in the same cycle. Even a closed
+            // false episode would be evidence that the priority pass got it wrong.
+            var rows = events.Where(x => x.EventType == type);
+            if (present) Assert.Empty(rows);
+            else
+            {
+                var row = Assert.Single(rows);
+                Assert.Equal("OPEN", row.Status);
+                Assert.True(LifecycleMetadataMatcher.HasStringProperty(row.MetadataJson, "Source", "PRIORITY_UPDATE_REQUEST"));
+            }
+        }
+        if (!present)
+            Assert.Equal(PlayerStatus.NEW_PENDING_REVIEW, (await db.Players.SingleAsync(x => x.Username == observedName)).Status);
+        Assert.All(firstLookups, name => Assert.Equal(present ? stored : observedName, name));
+    }
+
+    [Theory]
+    [InlineData("Test_A B", null, "test a_b", "Test_A B")]
+    [InlineData("Test A B", null, "TEST_A_B", "Test A B")]
+    [InlineData("Test_A B", "Test A_B", "test_a_b", null)]
+    [InlineData("Test_A B", "test_a b", "TEST_A B", null)]
+    [InlineData("Test_A B", "Test A_B", "test a_b", "Test A_B")]
+    [InlineData("Test_A B", "Test A_B", "Test_A B", "Test_A B")]
+    [InlineData("Test_A B", null, "test__a_b", null)]
+    public async Task Priority_update_command_requires_a_unique_target(
+        string first, string? second, string input, string? expected)
+    {
+        await using var db = CreateDbContext();
+        db.Add(new Player { Username = first, Status = PlayerStatus.ACTIVE });
+        if (second is not null) db.Add(new Player { Username = second, Status = PlayerStatus.ACTIVE });
+        await db.SaveChangesAsync();
+        var http = new RecordingHttpClientFactory(["test_a_b"]);
+        var queue = new PlayerUpdateQueue();
+        await using var provider = BuildProvider(db, new FakeWiseOldManClient());
+        var worker = CreateWorker(provider, http, new DiscordPromotionBotWorkerTestHooks(), queue);
+        var method = typeof(DiscordPromotionBotWorker).GetMethod("QueuePriorityUpdateAsync",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var response = await (Task<string>)method.Invoke(worker, [input, "Tester"])!;
+
+        db.ChangeTracker.Clear();
+        var rows = await db.LifecycleEvents.ToListAsync();
+        Assert.All(await db.Players.ToListAsync(), x => Assert.Equal(PlayerStatus.ACTIVE, x.Status));
+        if (expected is null)
+        {
+            Assert.Contains(second is null ? "No player found" : "Multiple players", response);
+            Assert.Empty(rows);
+            Assert.Equal(0, http.RequestCount);
+            Assert.False(queue.TryDequeue(out _));
+            return;
+        }
+
+        var target = await db.Players.SingleAsync(x => x.Username == expected);
+        Assert.Contains(expected, response);
+        Assert.Equal(1, http.RequestCount);
+        Assert.True(queue.TryDequeue(out var queuedId));
+        Assert.Equal(target.Id, queuedId);
+        Assert.Equal(2, rows.Count);
+        foreach (var type in new[] { "PRIORITY_UPDATE_REQUEST", RenameReviewEventTypes.RecheckRequested })
+        {
+            var row = Assert.Single(rows, x => x.EventType == type);
+            Assert.Equal(target.Id, row.PlayerId);
+            Assert.True(LifecycleMetadataMatcher.HasStringProperty(row.MetadataJson, "Player", expected, StringComparison.Ordinal));
+        }
+    }
+
+    private static async Task<string> ProcessQueuedPriorityRequestAsync(TrackerDbContext db, Player old, IWiseOldManClient roles,
+        string[]? rosterNames = null)
     {
         var request = new LifecycleEvent { PlayerId = old.Id, EventType = "PRIORITY_UPDATE_REQUEST" };
         db.Add(request);
         await db.SaveChangesAsync();
-        var roster = new FakeTempleRoster(["Anchor"]);
+        var roster = new FakeTempleRoster(rosterNames ?? ["Anchor"]);
         await using var services = new ServiceCollection()
             .AddSingleton(db)
             .AddSingleton(roles)
@@ -1745,13 +1854,14 @@ public sealed class DiscordMissingActionBehaviorTests
         {
             // The first player lookup occurs after processing the priority batch
             // and the subsequent regular roster sync. Don't depend on a sleep.
-            Assert.Equal("Anchor", await roster.FirstLookup.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+            var firstLookup = await roster.FirstLookup.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal("DONE", request.Status);
+            return firstLookup;
         }
         finally
         {
             await tracker.StopAsync(default);
         }
-        Assert.Equal("DONE", request.Status);
     }
 
     private sealed class FakeTempleRoster(IReadOnlyList<string> names) : ITempleClient

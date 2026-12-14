@@ -43,11 +43,12 @@ public class TrackerWorker(
                         if (player is not null)
                         {
                             rosterSet ??= (await templeClient.GetRosterAsync(stoppingToken))
-                                .Select(x => x.Trim())
+                                .Select(UsernameRules.NormalizeUsername)
                                 .Where(x => !string.IsNullOrWhiteSpace(x))
                                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-                            if (!rosterSet.Contains(player.Username) && player.Status != PlayerStatus.REMOVED_CONFIRMED)
+                            if (!rosterSet.Contains(UsernameRules.NormalizeUsername(player.Username)) &&
+                                player.Status != PlayerStatus.REMOVED_CONFIRMED)
                             {
                                 player.Status = PlayerStatus.MISSING_PENDING_REVIEW;
                                 var previousIdentityIsControlledByMerge = MergeReviewPolicy.ControlsPreviousIdentity(

@@ -9129,6 +9129,108 @@ public class DiscordPromotionBotWorker(
         }
     }
 
+    private async Task<string> QueuePriorityUpdateAsync(string usernameRaw, string requestedBy)
+    {
+        await using var updateScope = scopeFactory.CreateAsyncScope();
+        var updateDb = updateScope.ServiceProvider.GetRequiredService<TrackerDbContext>();
+        // Preserve the usual case-insensitive spelling match. Fallback only
+        // when needed: distinct legacy IDs can share a normalized username.
+        var normalized = NormalizeUsername(usernameRaw);
+        if (normalized.Length == 0) return "Please provide a player username.";
+        var strict = await updateDb.Players
+            .Where(x => x.Username.ToLower() == usernameRaw.ToLower())
+            .Take(2).ToListAsync();
+        if (strict.Count > 1) return "Multiple players match that spelling. No update was queued.";
+        var foundPlayer = strict.SingleOrDefault();
+        if (foundPlayer is null)
+        {
+            var names = await updateDb.Players.Select(x => new { x.Id, x.Username }).ToListAsync();
+            var matches = names.Where(x =>
+                    string.Equals(NormalizeUsername(x.Username), normalized, StringComparison.OrdinalIgnoreCase))
+                .Take(2).ToArray();
+            if (matches.Length > 1)
+                return "Multiple players match that name. Use the stored spelling, including spaces and underscores.";
+            if (matches.SingleOrDefault() is { } match)
+                foundPlayer = await updateDb.Players.SingleOrDefaultAsync(x => x.Id == match.Id && x.Username == match.Username);
+        }
+        if (foundPlayer is null)
+        {
+            return $"No player found for `{usernameRaw}`.";
+        }
+
+        var wasActive = foundPlayer.Status == PlayerStatus.ACTIVE;
+        var templeGroupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
+        var inTemple = await IsPlayerInTempleGroupAsync(foundPlayer.Username, templeGroupId, CancellationToken.None);
+        if (inTemple is null)
+        {
+            return "Temple membership could not be verified; no missing decision was created.";
+        }
+        var suppressedByPendingMerge = await HasOpenMergePendingForPreviousUsernameAsync(updateDb, foundPlayer.Username, CancellationToken.None);
+        if (inTemple is false && foundPlayer.Status != PlayerStatus.REMOVED_CONFIRMED)
+        {
+            if (suppressedByPendingMerge)
+            {
+                // Keep the observed missing evidence open. The rename
+                // review suppresses the independent action; it does
+                // not erase or resolve the evidence.
+            }
+            else
+            {
+                foundPlayer.Status = PlayerStatus.MISSING_PENDING_REVIEW;
+                await MissingReviewLifecycle.EnsureOpenPairAsync(
+                    updateDb,
+                    foundPlayer,
+                    "discord-slash-update",
+                    CancellationToken.None);
+            }
+        }
+
+        if (wasActive && inTemple is true)
+        {
+            var hasOpenRenameRecheck = await updateDb.LifecycleEvents.AnyAsync(x =>
+                x.PlayerId == foundPlayer.Id &&
+                x.EventType == RenameReviewEventTypes.RecheckRequested &&
+                x.Status == "OPEN");
+            if (!hasOpenRenameRecheck)
+            {
+                updateDb.LifecycleEvents.Add(new LifecycleEvent
+                {
+                    PlayerId = foundPlayer.Id,
+                    EventType = RenameReviewEventTypes.RecheckRequested,
+                    MetadataJson = JsonUtil.Serialize(new
+                    {
+                        Player = foundPlayer.Username,
+                        RequestedBy = requestedBy,
+                        Source = "discord-slash-update"
+                    }),
+                    Status = "OPEN",
+                    CreatedAt = DateTimeOffset.UtcNow
+                });
+            }
+        }
+
+        updateDb.LifecycleEvents.Add(new LifecycleEvent
+        {
+            PlayerId = foundPlayer.Id,
+            EventType = "PRIORITY_UPDATE_REQUEST",
+            MetadataJson = JsonUtil.Serialize(new
+            {
+                Player = foundPlayer.Username,
+                RequestedBy = requestedBy,
+                Source = "discord-slash-update"
+            }),
+            Status = "OPEN",
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        await updateDb.SaveChangesAsync();
+        if (foundPlayer.Status is PlayerStatus.MISSING_PENDING_REVIEW or PlayerStatus.NEW_PENDING_REVIEW) queue.EnqueueMissingPriority(foundPlayer.Id);
+        else queue.EnqueueFront(foundPlayer.Id);
+
+        return foundPlayer.Status is PlayerStatus.MISSING_PENDING_REVIEW or PlayerStatus.NEW_PENDING_REVIEW
+            ? $"`{foundPlayer.Username}` was queued as high-priority review."
+            : $"Queued `{foundPlayer.Username}` for priority update.";
+    }
+
     private async Task HandleSlashCommandAsync(SocketSlashCommand command)
     {
         var sw = Stopwatch.StartNew();
@@ -9161,87 +9263,8 @@ public class DiscordPromotionBotWorker(
                     return;
                 }
 
-                await using var updateScope = scopeFactory.CreateAsyncScope();
-                var updateDb = updateScope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-                var foundPlayer = await updateDb.Players.FirstOrDefaultAsync(x => x.Username.ToLower() == usernameRaw.ToLower());
-                if (foundPlayer is null)
-                {
-                    await RespondAndAutoDeleteAsync(command, $"No player found for `{usernameRaw}`.");
-                    return;
-                }
-
-                var wasActive = foundPlayer.Status == PlayerStatus.ACTIVE;
-                var templeGroupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
-                var inTemple = await IsPlayerInTempleGroupAsync(foundPlayer.Username, templeGroupId, CancellationToken.None);
-                if (inTemple is null)
-                {
-                    await RespondAndAutoDeleteAsync(command, "Temple membership could not be verified; no missing decision was created.");
-                    return;
-                }
-                var suppressedByPendingMerge = await HasOpenMergePendingForPreviousUsernameAsync(updateDb, foundPlayer.Username, CancellationToken.None);
-                if (inTemple is false && foundPlayer.Status != PlayerStatus.REMOVED_CONFIRMED)
-                {
-                    if (suppressedByPendingMerge)
-                    {
-                        // Keep the observed missing evidence open. The rename
-                        // review suppresses the independent action; it does
-                        // not erase or resolve the evidence.
-                    }
-                    else
-                    {
-                        foundPlayer.Status = PlayerStatus.MISSING_PENDING_REVIEW;
-                        await MissingReviewLifecycle.EnsureOpenPairAsync(
-                            updateDb,
-                            foundPlayer,
-                            "discord-slash-update",
-                            CancellationToken.None);
-                    }
-                }
-
-                if (wasActive && inTemple is true)
-                {
-                    var hasOpenRenameRecheck = await updateDb.LifecycleEvents.AnyAsync(x =>
-                        x.PlayerId == foundPlayer.Id &&
-                        x.EventType == RenameReviewEventTypes.RecheckRequested &&
-                        x.Status == "OPEN");
-                    if (!hasOpenRenameRecheck)
-                    {
-                        updateDb.LifecycleEvents.Add(new LifecycleEvent
-                        {
-                            PlayerId = foundPlayer.Id,
-                            EventType = RenameReviewEventTypes.RecheckRequested,
-                            MetadataJson = JsonUtil.Serialize(new
-                            {
-                                Player = foundPlayer.Username,
-                                RequestedBy = command.User.Username,
-                                Source = "discord-slash-update"
-                            }),
-                            Status = "OPEN",
-                            CreatedAt = DateTimeOffset.UtcNow
-                        });
-                    }
-                }
-
-                updateDb.LifecycleEvents.Add(new LifecycleEvent
-                {
-                    PlayerId = foundPlayer.Id,
-                    EventType = "PRIORITY_UPDATE_REQUEST",
-                    MetadataJson = JsonUtil.Serialize(new
-                    {
-                        Player = foundPlayer.Username,
-                        RequestedBy = command.User.Username,
-                        Source = "discord-slash-update"
-                    }),
-                    Status = "OPEN",
-                    CreatedAt = DateTimeOffset.UtcNow
-                });
-                await updateDb.SaveChangesAsync();
-                if (foundPlayer.Status is PlayerStatus.MISSING_PENDING_REVIEW or PlayerStatus.NEW_PENDING_REVIEW) queue.EnqueueMissingPriority(foundPlayer.Id);
-                else queue.EnqueueFront(foundPlayer.Id);
-
-                await RespondAndAutoDeleteAsync(command, foundPlayer.Status is PlayerStatus.MISSING_PENDING_REVIEW or PlayerStatus.NEW_PENDING_REVIEW
-                    ? $"`{foundPlayer.Username}` was queued as high-priority review."
-                    : $"Queued `{foundPlayer.Username}` for priority update.");
+                var result = await QueuePriorityUpdateAsync(usernameRaw, command.User.Username);
+                await RespondAndAutoDeleteAsync(command, result);
                 return;
             }
 
