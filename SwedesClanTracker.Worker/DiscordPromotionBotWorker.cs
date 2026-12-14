@@ -6415,6 +6415,7 @@ public class DiscordPromotionBotWorker(
             .Select(x => new { x.Id, x.Username })
             .ToListAsync(ct);
         var templeGroupIdForSelfHeal = TempleRoster.GetGroupId(configuration);
+        var observed = missingPlayers.Count == 0 ? null : await ReviewCases.ReadAsync(db, ct);
         foreach (var mp in missingPlayers)
         {
             if (ReviewCases.AwaitingTempleHandoff(openTempleNameChanges, mp.Id, mp.Username)) continue;
@@ -6428,23 +6429,9 @@ public class DiscordPromotionBotWorker(
             var templeMembership = await IsPlayerInTempleGroupAsync(mp.Username, templeGroupIdForSelfHeal, ct);
             if (templeMembership is not false) continue;
 
-            var hasPendingAction = await db.LifecycleEvents.AnyAsync(x =>
-                x.PlayerId == mp.Id &&
-                x.EventType == "TEMPLE_MISSING_ACTION_REQUIRED" &&
-                x.Status == "OPEN", ct);
-            if (!hasPendingAction)
-            {
-                db.LifecycleEvents.Add(new LifecycleEvent
-                {
-                    PlayerId = mp.Id,
-                    EventType = "TEMPLE_MISSING_ACTION_REQUIRED",
-                    MetadataJson = JsonUtil.Serialize(new { mp.Username, MissingAt = DateTimeOffset.UtcNow, Source = "discord-self-heal" }),
-                    Status = "OPEN",
-                    CreatedAt = DateTimeOffset.UtcNow
-                });
-            }
+            if (observed?.Get(mp.Id) is { TempleRequiredId: null } review && review.Player.Username == mp.Username)
+                await RepairMissingRequirementAsync(db, review, "TEMPLE_MISSING_ACTION_REQUIRED", ct);
         }
-        if (missingPlayers.Count > 0) await db.SaveChangesAsync(ct);
 
         var pending = await db.LifecycleEvents
             .Where(x => x.EventType == "TEMPLE_MISSING_ACTION_REQUIRED" && x.Status == "OPEN")
@@ -6635,6 +6622,7 @@ public class DiscordPromotionBotWorker(
             .Where(x => x.Status == PlayerStatus.MISSING_PENDING_REVIEW)
             .Select(x => new { x.Id, x.Username })
             .ToListAsync(ct);
+        var observed = missingPlayers.Count == 0 ? null : await ReviewCases.ReadAsync(db, ct);
         foreach (var mp in missingPlayers)
         {
             if (ReviewCases.AwaitingTempleHandoff(openTempleNameChanges, mp.Id, mp.Username)) continue;
@@ -6648,23 +6636,9 @@ public class DiscordPromotionBotWorker(
             var inWom = await wiseOldManClient.IsMemberForReconciliationAsync(mp.Username, ct);
             if (inWom) continue;
 
-            var hasPendingAction = await db.LifecycleEvents.AnyAsync(x =>
-                x.PlayerId == mp.Id &&
-                x.EventType == "WOM_MISSING_ACTION_REQUIRED" &&
-                x.Status == "OPEN", ct);
-            if (!hasPendingAction)
-            {
-                db.LifecycleEvents.Add(new LifecycleEvent
-                {
-                    PlayerId = mp.Id,
-                    EventType = "WOM_MISSING_ACTION_REQUIRED",
-                    MetadataJson = JsonUtil.Serialize(new { mp.Username, MissingAt = DateTimeOffset.UtcNow, Source = "discord-self-heal" }),
-                    Status = "OPEN",
-                    CreatedAt = DateTimeOffset.UtcNow
-                });
-            }
+            if (observed?.Get(mp.Id) is { WomRequiredId: null } review && review.Player.Username == mp.Username)
+                await RepairMissingRequirementAsync(db, review, "WOM_MISSING_ACTION_REQUIRED", ct);
         }
-        if (missingPlayers.Count > 0) await db.SaveChangesAsync(ct);
 
         var pending = await db.LifecycleEvents
             .Where(x => x.EventType == "WOM_MISSING_ACTION_REQUIRED" && x.Status == "OPEN")
@@ -6710,24 +6684,7 @@ public class DiscordPromotionBotWorker(
             var womAdded = await wiseOldManClient.IsMemberForReconciliationAsync(player.Username, ct);
             if (womAdded)
             {
-                if (DeferredDiscovery.IsMarker(ev))
-                {
-                    // Do not defer this recovery until after later players' I/O,
-                    // or flush unrelated pending work from the posting scope.
-                    await using var recoveryScope = scopeFactory.CreateAsyncScope();
-                    var recoveryDb = recoveryScope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-                    await using var tx = await ReviewCases.LockAsync(recoveryDb, ct, player.Id);
-                    if (!await review.IsCurrentAsync(recoveryDb, ct)) continue;
-                    var current = await recoveryDb.Players.SingleAsync(p => p.Id == player.Id, ct);
-                    var required = await recoveryDb.LifecycleEvents.SingleAsync(e => e.Id == ev.Id, ct);
-                    await ResolveWomLiveCheckAsync(recoveryDb, current, required, review, templeAdded.Value);
-                    await recoveryDb.SaveChangesAsync(ct);
-                    if (tx is not null) await tx.CommitAsync(ct);
-                }
-                else
-                {
-                    await ResolveWomLiveCheckAsync(db, player, ev, review, templeAdded.Value);
-                }
+                await ResolveWomLiveCheckAsync(review, templeAdded.Value, ct);
                 continue;
             }
             var discordGuess = await GuessDiscordMemberForPlayerAsync(db, player.Id, player.Username, ct);
@@ -6853,20 +6810,50 @@ public class DiscordPromotionBotWorker(
         await db.SaveChangesAsync(ct);
     }
 
-    private static async Task ResolveWomLiveCheckAsync(TrackerDbContext db, Player player,
-        LifecycleEvent ev, ReviewCase review, bool templeAdded)
+    // Never recreate an episode an admin resolved during the provider lookup.
+    private static async Task RepairMissingRequirementAsync(
+        TrackerDbContext db, ReviewCase observed, string eventType, CancellationToken ct)
     {
-        await CloseOpenLifecycleEventsAsync(db, player.Id, "WOM_MISSING_ACTION_REQUIRED");
-        if (templeAdded is true && player.Status == PlayerStatus.MISSING_PENDING_REVIEW)
+        if (observed.Player.Status != PlayerStatus.MISSING_PENDING_REVIEW) return;
+        await using var tx = await ReviewCases.LockAsync(db, ct, observed.Player.Id);
+        if (!await observed.IsCurrentAsync(db, ct)) return;
+        var now = DateTimeOffset.UtcNow;
+        db.LifecycleEvents.Add(new LifecycleEvent
+        {
+            PlayerId = observed.Player.Id,
+            EventType = eventType,
+            MetadataJson = JsonUtil.Serialize(new { observed.Player.Username, MissingAt = now, Source = "discord-self-heal" }),
+            Status = "OPEN",
+            CreatedAt = now
+        });
+        await db.SaveChangesAsync(ct);
+        if (tx is not null) await tx.CommitAsync(ct);
+    }
+
+    private async Task ResolveWomLiveCheckAsync(ReviewCase review, bool templeAdded, CancellationToken ct)
+    {
+        // Both normal and deferred recoveries must commit before the next player's
+        // I/O, without flushing unrelated work or reusing the posting scope's player.
+        if (!review.IsMissing || review.WomRequiredId is not int requiredId) return;
+        await using var scope = scopeFactory.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
+        await using var tx = await ReviewCases.LockAsync(db, ct, review.Player.Id);
+        var player = await db.Players.SingleOrDefaultAsync(p => p.Id == review.Player.Id, ct);
+        if (player?.Status != PlayerStatus.MISSING_PENDING_REVIEW || player.Username != review.Player.Username) return;
+        var events = await db.LifecycleEvents.Where(e => e.PlayerId == player.Id && e.Status == "OPEN" &&
+            review.EventIds.Contains(e.Id)).ToListAsync(ct);
+        var required = events.SingleOrDefault(e => e.Id == requiredId && e.EventType == "WOM_MISSING_ACTION_REQUIRED");
+        if (required is null || !await review.IsCurrentAsync(db, ct)) return;
+
+        required.Status = "DONE";
+        if (templeAdded)
         {
             player.Status = PlayerStatus.ACTIVE;
-            await CloseOpenLifecycleEventsAsync(db, player.Id,
-                "MISSING_IN_ROSTER",
-                "TEMPLE_MISSING_ACTION_REQUIRED");
+            foreach (var row in events.Where(e => e.EventType is "MISSING_IN_ROSTER" or "TEMPLE_MISSING_ACTION_REQUIRED"))
+                row.Status = "DONE";
             if (review.EventIds.Length == 1)
-                DeferredDiscovery.Restore(db, player, ev, DateTimeOffset.UtcNow);
+                DeferredDiscovery.Restore(db, player, required, DateTimeOffset.UtcNow);
         }
-        ev.Status = "DONE";
         db.LifecycleEvents.Add(new LifecycleEvent
         {
             PlayerId = player.Id,
@@ -6881,6 +6868,8 @@ public class DiscordPromotionBotWorker(
             Status = "DONE",
             CreatedAt = DateTimeOffset.UtcNow
         });
+        await db.SaveChangesAsync(ct);
+        if (tx is not null) await tx.CommitAsync(ct);
     }
 
     private static async Task<bool> HasWomOnlyActionForScheduledDeleteAsync(
