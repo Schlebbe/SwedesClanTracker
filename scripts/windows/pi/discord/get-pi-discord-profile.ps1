@@ -41,6 +41,10 @@ try {
     $roleMap = Convert-RankRoleEntries -Entries @(Get-WorkerRankEntries $map)
     $ids = @("AdminRoleId", "GuildId", "ChannelId", "PetHiscoresChannelId")
     foreach ($id in $ids) {
+        # A section with children is invalid even when its scalar ID is optional.
+        if ($map.Keys -match "^DiscordBot__${id}(?:__|:)") {
+            throw 'Discord ID settings must be scalar values.'
+        }
         # Production supports channel-only posting. Absent is not an explicit
         # zero in worker.env, and cannot prove a named profile matches.
         if ($id -ne "ChannelId" -and -not $map.ContainsKey("DiscordBot__$id")) { continue }

@@ -157,7 +157,7 @@ try {
         }
     }
     Case 'inactive settings never echo invalid IDs or require role binding' {
-        $fixture.File = @('DiscordBot__Enabled=false', 'DiscordBot__ChannelId=bad-CANARY', 'DiscordBot__RankRoleIds__Old=invalid')
+        $fixture.File = @('DiscordBot__Enabled=false', 'DiscordBot__ChannelId=bad-CANARY', 'DiscordBot__GuildId__child=inactive-CANARY', 'DiscordBot__RankRoleIds__Old=invalid')
         if ((Invoke-Entry $get) -notmatch 'Enabled in file: False') { throw 'Inactive fields rejected' }
     }
     Case 'production channel-only file omits optional IDs' {
@@ -167,6 +167,16 @@ try {
             $report -notmatch 'ChannelId: 333' -or $report -notmatch 'GuildId: not set in file' -or
             $report -notmatch 'Running profile: not verified' -or $fixture.Uploads -or $fixture.Restarts) {
             throw 'Invalid channel-only diagnostic'
+        }
+    }
+    foreach ($id in 'GuildId', 'AdminRoleId', 'PetHiscoresChannelId', 'ChannelId') {
+        Case "enabled nested $id is not a scalar or an omitted ID" {
+            $fixture.File = @('DiscordBot__Enabled=true', 'DiscordBot__Token=existing-CANARY', 'DiscordBot__ChannelId=333',
+                "DiscordBot__${id}__child=invalid-CANARY")
+            $report = Invoke-Entry $get @{} 1
+            if ($report -notmatch 'FAIL:' -or $report -match 'Configured profile:' -or $fixture.Uploads -or $fixture.Restarts) {
+                throw 'Malformed ID structure accepted'
+            }
         }
     }
     foreach ($bad in 'ChannelId=0', 'GuildId=invalid-CANARY', 'Enabled=invalid-CANARY') {
