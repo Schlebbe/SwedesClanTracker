@@ -51,5 +51,11 @@ A merge rechecks both identities after loading history and closes only the
 reviewed decision IDs. Lifecycle events have no player foreign key, so row
 locks cannot prevent a separate writer from inserting a row after the last check.
 External writes are not part of the database transaction: a later
-failure cannot undo an already accepted Temple or WOM request. Existing
-provider verification and retry behavior still applies.
+failure cannot undo an already accepted Temple or WOM request.
+
+A merge checks the previous name against a fresh WOM roster. Only a current
+`Member` role triggers automatic removal. An absent name needs no removal;
+other roles are left to the operator. If the roster is unavailable or removal
+cannot be confirmed, the rename is not saved. Check the roster before retrying.
+A retry checks again, so a deletion that succeeded before a local rollback is
+not repeated if the name is already absent.

@@ -8353,7 +8353,7 @@ public class DiscordPromotionBotWorker(
             var embedBuilder = new EmbedBuilder()
                 .WithTitle("Possible Rename Review")
                 .WithColor(new Color(234, 179, 8))
-                .WithDescription($"New: `{newPlayer}`\nSuggested previous: `{suggested}`\nChoose how to resolve this rename review.\nIf confirmed/reassigned and the old name has unknown WOM role, old-name WOM cleanup is attempted automatically.");
+                .WithDescription($"New: `{newPlayer}`\nSuggested previous: `{suggested}`\nChoose how to resolve this rename review.\nConfirming or reassigning removes the old name from WOM only if a fresh check shows the Member role.");
             AddDiscordGuessField(embedBuilder, "New Player", newPlayerDiscordGuess);
             AddDiscordGuessField(embedBuilder, "Suggested Previous", previousPlayerDiscordGuess);
             var embed = embedBuilder.Build();

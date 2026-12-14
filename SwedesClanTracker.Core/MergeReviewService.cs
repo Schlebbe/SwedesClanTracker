@@ -133,17 +133,37 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
         var collided = await db.Players.AnyAsync(x => x.Id != oldPlayer.Id && x.Id != newPlayer.Id && x.Username.ToLower() == finalUsername.ToLower(), ct);
         if (collided) return new(false, $"Cannot merge because '{finalUsername}' already exists.");
 
-        var womCleanupSummary = "";
-        await wiseOldManClient.InvalidateCacheAsync(ct);
-        var oldWomRole = await wiseOldManClient.GetMemberRoleAsync(oldPlayer.Username, ct);
-        if (string.IsNullOrWhiteSpace(oldWomRole) ||
-            string.Equals(oldWomRole, "member", StringComparison.OrdinalIgnoreCase))
+        // Invalidating the cache alone still allows passive reads to fall back
+        // to an old role or absence. Neither authorizes a cleanup decision.
+        var unavailable = new MergeActionResult(false,
+            "Could not verify the old name in Wise Old Man. No rename was saved. Check the roster and retry.");
+        if (UsernameRules.NormalizeUsername(previousUsername).Length == 0) return unavailable;
+        string? oldWomRole;
+        try
+        {
+            await wiseOldManClient.InvalidateCacheAsync(ct);
+            oldWomRole = await wiseOldManClient.GetMemberRoleFreshAsync(previousUsername, ct);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or WiseOldManRateLimitException or
+            InvalidOperationException or NotSupportedException || ex is OperationCanceledException && !ct.IsCancellationRequested)
+        {
+            return unavailable;
+        }
+
+        string womCleanupSummary;
+        if (oldWomRole is null)
+        {
+            // A previous attempt may already have removed the name before a local rollback.
+            womCleanupSummary = " WOM cleanup skipped: the old name is already absent.";
+        }
+        else if (string.IsNullOrWhiteSpace(oldWomRole)) return unavailable;
+        else if (string.Equals(oldWomRole, "member", StringComparison.OrdinalIgnoreCase))
         {
             if (!await review.IsCurrentAsync(db, ct, selected)) return MergeActionResult.Changed;
-            var womCleanup = await wiseOldManClient.RemoveMemberAsync(oldPlayer.Username, ct);
-            womCleanupSummary = womCleanup.Success
-                ? $" WOM cleanup: attempted old-name removal ({womCleanup.Details})"
-                : $" WOM cleanup warning: attempted old-name removal but failed ({womCleanup.Details})";
+            var womCleanup = await wiseOldManClient.RemoveMemberAsync(previousUsername, ct);
+            if (!womCleanup.Success)
+                return new(false, "Wise Old Man removal could not be confirmed. No rename was saved. Check the roster before retrying.");
+            womCleanupSummary = $" WOM cleanup: {womCleanup.Details}";
         }
         else
         {

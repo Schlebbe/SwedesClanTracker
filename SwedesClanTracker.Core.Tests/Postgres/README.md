@@ -11,16 +11,16 @@ those variables; do not change machine or user settings.
 $previous = $env:SCT_TEST_POSTGRES
 try {
     $env:SCT_TEST_POSTGRES = '1'
-    dotnet test SwedesClanTracker.Core.Tests -c Release --filter 'FullyQualifiedName~PostgresRegressionTests|FullyQualifiedName~Postgres_discovery'
+    dotnet test SwedesClanTracker.Core.Tests -c Release --filter 'FullyQualifiedName~PostgresRegressionTests|FullyQualifiedName~Postgres_discovery|FullyQualifiedName~Postgres_merge'
 } finally {
     $env:SCT_TEST_POSTGRES = $previous
 }
 ```
 
-Expect **three passes, no skips**: migrate a legacy promotion through the current
-schema, verify competing approvals block and produce only one fake WOM
-write, and check that failed discovery evidence rolls back player inserts while
-a later WOM failure preserves both records. Opting in without the required tools fails.
+Expect **no skips**. These tests cover migration of a legacy promotion,
+competing approvals issuing only one fake WOM write, discovery rollback and
+recovery, and retrying a merge after local rollback without repeating a
+successful fake WOM deletion. Opting in without the required tools fails.
 
 Each test creates a SCRAM-protected cluster under its own Local AppData
 subdirectory, bound only to `127.0.0.1` on an ephemeral port. No external

@@ -750,7 +750,10 @@ public class MergeReviewServiceTests
     {
         public int Calls { get; private set; }
 
-        public Task<string?> GetMemberRoleAsync(string username, CancellationToken ct)
+        public Task<string?> GetMemberRoleAsync(string username, CancellationToken ct) =>
+            throw new InvalidDataException("Merge decisions must not use a passive WOM lookup.");
+
+        public Task<string?> GetMemberRoleFreshAsync(string username, CancellationToken ct)
         {
             Calls++;
             return Task.FromResult<string?>(null);
