@@ -501,6 +501,7 @@ public class DiscordPromotionBotWorker(
                     RecordMessagePatched(liveDiscordMessage.Id, renderFingerprint);
                     postedEvent.MetadataJson = BuildPromotionPostedMetadata(
                         c.Id,
+                        c.PlayerName,
                         liveDiscordMessage.Id,
                         liveDiscordMessage.Channel.Id,
                         renderFingerprint,
@@ -524,6 +525,7 @@ public class DiscordPromotionBotWorker(
                     EventType = "PROMOTION_DISCORD_POSTED",
                     MetadataJson = BuildPromotionPostedMetadata(
                         c.Id,
+                        c.PlayerName,
                         msg.Id,
                         _options.ChannelId,
                         renderFingerprint,
@@ -732,7 +734,7 @@ public class DiscordPromotionBotWorker(
             var isMissingRenameManual = parts.Length >= 2 &&
                 string.Equals(parts[0], "missingrename", StringComparison.OrdinalIgnoreCase) &&
                 string.Equals(parts[1], "manual", StringComparison.OrdinalIgnoreCase);
-            var isPromoButton = parts.Length == 3 &&
+            var isPromoButton = parts.Length >= 3 &&
                 string.Equals(parts[0], "promo", StringComparison.OrdinalIgnoreCase);
 
             // Acknowledge every non-manual interaction before any database, Discord, or WOM work.
@@ -856,27 +858,19 @@ public class DiscordPromotionBotWorker(
             await HandleDiscordRankReviewButtonAsync(component, parts);
             return;
         }
-        if (parts[0] != "promo" || parts.Length != 3) return;
+        if (parts[0] != "promo" || !int.TryParse(parts[2], out var candidateId)) return;
         var action = parts[1];
-        if (!int.TryParse(parts[2], out var candidateId)) return;
-
-        if (string.Equals(action, "discord-select", StringComparison.OrdinalIgnoreCase))
+        if (action is "discord-rank" or "discord-select" or "discord-user-select")
         {
-            await HandlePromotionDiscordMemberPickerButtonAsync(component, candidateId);
+            if (parts.Length != 4 || parts[3].Length != 32)
+                await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
+            else if (action == "discord-rank")
+                await HandlePromotionDiscordRankButtonAsync(component, candidateId, parts[3]);
+            else
+                await HandlePromotionDiscordPickerButtonAsync(component, candidateId, parts[3], action == "discord-user-select");
             return;
         }
-
-        if (string.Equals(action, "discord-user-select", StringComparison.OrdinalIgnoreCase))
-        {
-            await HandlePromotionDiscordUserPickerButtonAsync(component, candidateId);
-            return;
-        }
-
-        if (string.Equals(action, "discord-rank", StringComparison.OrdinalIgnoreCase))
-        {
-            await HandlePromotionDiscordRankButtonAsync(component, candidateId);
-            return;
-        }
+        if (parts.Length != 3) return;
 
         if (string.Equals(action, "rename", StringComparison.OrdinalIgnoreCase))
         {
@@ -956,6 +950,10 @@ public class DiscordPromotionBotWorker(
         var promotionPostedEvent = action == "approve"
             ? await FindPromotionPostedEventAsync(db, candidate.PlayerId, candidate.Id, component.Message.Id)
             : null;
+        if (promotionPostedEvent is not null &&
+            (!MetadataStringEquals(promotionPostedEvent.MetadataJson, "PlayerName", player.Username, StringComparison.Ordinal) ||
+             !MetadataUlongEquals(promotionPostedEvent.MetadataJson, "ChannelId", component.Channel.Id)))
+            promotionPostedEvent = null;
         // Legacy cards may need a member lookup. Keep network reads outside the
         // decision lock, but don't write match metadata on a rejected approval.
         var legacyGuess = promotionPostedEvent is not null &&
@@ -1052,486 +1050,274 @@ public class DiscordPromotionBotWorker(
             handledText += ". No likely Discord match was found; use /discord-rank-set manually.";
         }
 
-        var handledComponents = action != "approve"
-            ? null
-            : promotionDiscordRankTargetUserId.HasValue
-                ? BuildPromotionDiscordRankActionComponents(candidate.Id, candidate.NewRank)
-                : promotionDiscordMatchOptions.Count > 0
-                    ? BuildPromotionDiscordMemberPickerButtonComponents(candidate.Id)
-                    : null;
+        MessageComponent? handledComponents = null;
+        if (action == "approve" && promotionPostedEvent is not null && promotionDiscordMatchOptions.Count > 0)
+        {
+            var version = PromotionRankVersion(candidate, player.Username, promotionPostedEvent);
+            handledComponents = promotionDiscordRankTargetUserId.HasValue
+                ? BuildPromotionDiscordRankActionComponents(candidate.Id, candidate.NewRank, version)
+                : BuildPromotionDiscordMemberPickerButtonComponents(candidate.Id, version);
+        }
         await TryUpdatePromotionCardHandledAsync(component, handledText, action, handledComponents);
         // Background reconciliation still runs for web/admin-originated updates and retry/delete scheduling.
     }
 
-    private async Task HandlePromotionDiscordMemberPickerButtonAsync(SocketMessageComponent component, int candidateId)
+    private string PromotionRankVersion(PromotionCandidate candidate, string playerName, LifecycleEvent post)
+    {
+        TryGetConfiguredRankRoleId(candidate.NewRank, out var roleId);
+        TryGetConfiguredRankRoleId(candidate.OldRank, out var oldRoleId);
+        // Includes the exact public message, available/completed state and member
+        // selection. Selecting another member invalidates every earlier confirmation.
+        return ReviewCases.Fingerprint(new
+        {
+            candidate.Id, candidate.PlayerId, candidate.OldRank, candidate.NewRank, playerName,
+            PostId = post.Id, post.MetadataJson, roleId, oldRoleId
+        });
+    }
+
+    private sealed record PromotionRankAction(PromotionCandidate Candidate, Player Player, LifecycleEvent Post);
+
+    private async Task<PromotionRankAction?> ReadPromotionRankActionAsync(
+        TrackerDbContext db, int candidateId, string version, ulong channelId, ulong? publicMessageId)
+    {
+        var candidate = await db.PromotionCandidates.AsNoTracking().SingleOrDefaultAsync(x => x.Id == candidateId);
+        if (candidate?.Status != PromotionStatus.APPROVED) return null;
+        var player = await ReadRankPlayerAsync(db, candidate.PlayerId);
+        if (player is null || !RankRules.IsExactKnownClanRankMatch(candidate.NewRank, player.CurrentRank) ||
+            (RankRules.IsKnownClanRank(candidate.OldRank) &&
+             RankRules.RankOrder(candidate.OldRank) >= RankRules.RankOrder(candidate.NewRank))) return null;
+
+        var history = await db.LifecycleEvents.AsNoTracking()
+            .Where(x => x.PlayerId == player.Id && (x.EventType == "PROMOTION_DISCORD_POSTED" ||
+                x.EventType == "PROMOTION_DISCORD_ACTION_APPLIED" || x.EventType == "PROMOTION_DISCORD_RANK_ACTION_APPLIED"))
+            .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
+            .ToListAsync();
+        var approval = history.FirstOrDefault(x => x.EventType == "PROMOTION_DISCORD_ACTION_APPLIED" &&
+            MetadataStringEquals(x.MetadataJson, "Action", "approve"));
+        if (approval is null || !MetadataIntEquals(approval.MetadataJson, "CandidateId", candidate.Id) ||
+            history.Any(x => x.EventType == "PROMOTION_DISCORD_RANK_ACTION_APPLIED" &&
+                MetadataIntEquals(x.MetadataJson, "CandidateId", candidate.Id))) return null;
+
+        // Private pickers have their own message ID. Their version still binds
+        // the original public post; a final rank action must come from it.
+        var post = history.FirstOrDefault(x => x.EventType == "PROMOTION_DISCORD_POSTED" &&
+            MetadataIntEquals(x.MetadataJson, "CandidateId", candidate.Id));
+        if (post is null || IsPromotionPostedSupersededByMerge(post) ||
+            !MetadataUlongEquals(post.MetadataJson, "ChannelId", channelId) ||
+            (publicMessageId.HasValue && !MetadataUlongEquals(post.MetadataJson, "DiscordMessageId", publicMessageId.Value)) ||
+            !MetadataStringEquals(post.MetadataJson, "PlayerName", player.Username, StringComparison.Ordinal) ||
+            !MetadataStringEquals(post.MetadataJson, "DiscordRankActionAvailable", "true") ||
+            !MetadataStringEquals(post.MetadataJson, "DiscordRankActionCompleted", "false") ||
+            PromotionRankVersion(candidate, player.Username, post) != version) return null;
+        return new(candidate, player, post);
+    }
+
+    private async Task HandlePromotionDiscordPickerButtonAsync(
+        SocketMessageComponent component, int candidateId, string version, bool custom)
     {
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-        var candidate = await db.PromotionCandidates.FirstOrDefaultAsync(x => x.Id == candidateId);
-        if (candidate is null)
+        var action = await ReadPromotionRankActionAsync(db, candidateId, version, component.Channel.Id,
+            custom && component.Message.Flags?.HasFlag(MessageFlags.Ephemeral) == true ? null : component.Message.Id);
+        if (action is null)
         {
-            await RespondToComponentAsync(component, "Promotion candidate not found.", ephemeral: true);
+            await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
             return;
         }
 
-        if (candidate.Status != PromotionStatus.APPROVED)
+        var rank = RankRules.NormalizeRankName(action.Candidate.NewRank);
+        var matches = ReadPromotionDiscordMatchCandidates(action.Post.MetadataJson);
+        if (!custom && matches.Count == 0)
         {
-            await RespondToComponentAsync(component, "This promotion is not approved, so its Discord rank action is no longer valid.", ephemeral: true);
-            return;
-        }
-
-        var player = await db.Players.FirstOrDefaultAsync(x => x.Id == candidate.PlayerId);
-        if (player is null)
-        {
-            await RespondToComponentAsync(component, "Player not found.", ephemeral: true);
-            return;
-        }
-
-        var postedEvent = await FindPromotionPostedEventAsync(db, candidate.PlayerId, candidate.Id, component.Message.Id);
-        if (postedEvent is null)
-        {
-            await RespondToComponentAsync(component, "The promotion card could not be matched to its tracked Discord message.", ephemeral: true);
-            return;
-        }
-
-        var postedMetadata = ReadLifecycleMetadata(postedEvent.MetadataJson);
-        if (string.Equals(PickLifecycleValue(postedMetadata, "DiscordRankActionCompleted"), "true", StringComparison.OrdinalIgnoreCase))
-        {
-            await RespondToComponentAsync(component, "The Discord rank action on this promotion card has already been handled.", ephemeral: true);
-            return;
-        }
-
-        var matchOptions = await ResolvePromotionDiscordMatchOptionsAsync(
-            db,
-            postedEvent,
-            player.Username,
-            CancellationToken.None);
-        if (matchOptions.Count == 0)
-        {
-            await db.SaveChangesAsync();
             await RespondToComponentAsync(component, "No Discord match candidates are available. Use /discord-rank-set manually.", ephemeral: true);
             return;
         }
 
-        await db.SaveChangesAsync();
-        var rank = RankRules.NormalizeRankName(candidate.NewRank);
-        var picker = BuildPromotionDiscordMemberPickerMenu(candidate.Id, rank, matchOptions);
-        var pickerText = $"Choose the Discord member whose rank should be set to {rank} for {player.Username}.";
-        if (component.HasResponded)
-        {
-            await component.FollowupAsync(text: pickerText, components: picker, ephemeral: true);
-        }
+        var picker = custom ? BuildPromotionDiscordUserPickerMenu(candidateId, rank, version)
+            : BuildPromotionDiscordMemberPickerMenu(candidateId, rank, matches, version);
+        var text = $"Choose the Discord member whose rank should be set to {rank} for {action.Player.Username}.";
+        if (testHooks?.RenderPromotionControls is { } render)
+            render(picker);
+        else if (component.HasResponded)
+            await component.FollowupAsync(text: text, components: picker, ephemeral: true);
         else
-        {
-            await component.RespondAsync(text: pickerText, components: picker, ephemeral: true);
-        }
+            await component.RespondAsync(text: text, components: picker, ephemeral: true);
     }
 
-    private async Task HandlePromotionDiscordUserPickerButtonAsync(SocketMessageComponent component, int candidateId)
-    {
-        await using var scope = scopeFactory.CreateAsyncScope();
-        var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-        var candidate = await db.PromotionCandidates.FirstOrDefaultAsync(x => x.Id == candidateId);
-        if (candidate is null)
-        {
-            await RespondToComponentAsync(component, "Promotion candidate not found.", ephemeral: true);
-            return;
-        }
-
-        if (candidate.Status != PromotionStatus.APPROVED)
-        {
-            await RespondToComponentAsync(component, "This promotion is not approved, so its Discord rank action is no longer valid.", ephemeral: true);
-            return;
-        }
-
-        var player = await db.Players.FirstOrDefaultAsync(x => x.Id == candidate.PlayerId);
-        if (player is null)
-        {
-            await RespondToComponentAsync(component, "Player not found.", ephemeral: true);
-            return;
-        }
-
-        var postedEvent = await FindPromotionPostedEventAsync(db, candidate.PlayerId, candidate.Id, component.Message.Id);
-        if (postedEvent is null)
-        {
-            await RespondToComponentAsync(component, "The promotion card could not be matched to its tracked Discord message.", ephemeral: true);
-            return;
-        }
-
-        var postedMetadata = ReadLifecycleMetadata(postedEvent.MetadataJson);
-        if (string.Equals(PickLifecycleValue(postedMetadata, "DiscordRankActionCompleted"), "true", StringComparison.OrdinalIgnoreCase))
-        {
-            await RespondToComponentAsync(component, "The Discord rank action on this promotion card has already been handled.", ephemeral: true);
-            return;
-        }
-
-        var rank = RankRules.NormalizeRankName(candidate.NewRank);
-        var picker = BuildPromotionDiscordUserPickerMenu(candidate.Id, rank);
-        var pickerText = $"Choose any guild member whose rank should be set to {rank} for {player.Username}.";
-        if (component.HasResponded)
-        {
-            await component.FollowupAsync(text: pickerText, components: picker, ephemeral: true);
-        }
-        else
-        {
-            await component.RespondAsync(text: pickerText, components: picker, ephemeral: true);
-        }
-    }
-
-    private async Task HandlePromotionDiscordMemberSelectAsync(SocketMessageComponent component, string customId)
+    private async Task HandlePromotionDiscordSelectionAsync(SocketMessageComponent component, string customId)
     {
         var parts = customId.Split(':');
-        if (parts.Length != 3 ||
-            !string.Equals(parts[0], "promo", StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(parts[1], "discord-member", StringComparison.OrdinalIgnoreCase) ||
-            !int.TryParse(parts[2], out var candidateId))
+        if (parts.Length != 4 || parts[0] != "promo" || parts[1] is not ("discord-user" or "discord-member") ||
+            !int.TryParse(parts[2], out var candidateId) || !ulong.TryParse(component.Data.Values.FirstOrDefault(), out var selectedUserId))
         {
-            await RespondToComponentAsync(component, "Malformed Discord member selection.", ephemeral: true);
+            await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
             return;
         }
 
-        var selectedValue = component.Data.Values.FirstOrDefault();
-        if (!ulong.TryParse(selectedValue, NumberStyles.None, CultureInfo.InvariantCulture, out var selectedUserId))
-        {
-            await RespondToComponentAsync(component, "No valid Discord member was selected.", ephemeral: true);
-            return;
-        }
-
+        var custom = parts[1] == "discord-user";
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-        var candidate = await db.PromotionCandidates.FirstOrDefaultAsync(x => x.Id == candidateId);
-        if (candidate is null)
-        {
-            await RespondToComponentAsync(component, "Promotion candidate not found.", ephemeral: true);
-            return;
-        }
-
-        if (candidate.Status != PromotionStatus.APPROVED)
-        {
-            await RespondToComponentAsync(component, "This promotion is not approved, so its Discord rank action is no longer valid.", ephemeral: true);
-            return;
-        }
-
-        var player = await db.Players.FirstOrDefaultAsync(x => x.Id == candidate.PlayerId);
-        if (player is null)
-        {
-            await RespondToComponentAsync(component, "Player not found.", ephemeral: true);
-            return;
-        }
-
-        var postedEvent = await FindPromotionPostedEventAsync(db, candidate.PlayerId, candidate.Id, component.Message.Id);
-        if (postedEvent is null)
-        {
-            await RespondToComponentAsync(component, "The promotion card could not be matched to its tracked Discord message.", ephemeral: true);
-            return;
-        }
-
-        var postedMetadata = ReadLifecycleMetadata(postedEvent.MetadataJson);
-        if (string.Equals(PickLifecycleValue(postedMetadata, "DiscordRankActionCompleted"), "true", StringComparison.OrdinalIgnoreCase))
-        {
-            await RespondToComponentAsync(component, "The Discord rank action on this promotion card has already been handled.", ephemeral: true);
-            return;
-        }
-
-        var matchOptions = await ResolvePromotionDiscordMatchOptionsAsync(
-            db,
-            postedEvent,
-            player.Username,
-            CancellationToken.None);
-        var selectedMatch = matchOptions.FirstOrDefault(x => x.UserId == selectedUserId);
-        if (selectedMatch is null)
-        {
-            await RespondToComponentAsync(component, "That Discord member is not one of the tracked match candidates.", ephemeral: true);
-            return;
-        }
-
-        SetPromotionDiscordRankActionSelectionMetadata(
-            postedEvent,
-            selectedMatch.UserId,
-            selectedMatch.DisplayLabel,
-            isCustomSelection: false);
-        SetPromotionDiscordRankActionMetadata(
-            postedEvent,
-            available: true,
-            completed: false,
-            success: null,
-            details: null);
-        await db.SaveChangesAsync();
-
-        var rank = RankRules.NormalizeRankName(candidate.NewRank);
-        var handledText = $"Discord member selected: {selectedMatch.DisplayLabel}. Use the button below to set the {rank} role.";
-        var publicMessageId = ExtractUlong(postedEvent.MetadataJson, "DiscordMessageId");
-        if (publicMessageId is ulong resolvedPublicMessageId)
-        {
-            await TryUpdatePromotionCardHandledAsync(
-                component.Channel,
-                resolvedPublicMessageId,
-                handledText,
-                "approve",
-                BuildPromotionDiscordRankActionComponents(candidate.Id, candidate.NewRank, allowAlternateSelection: true));
-        }
-        await RespondToComponentAsync(
-            component,
-            $"Selected {selectedMatch.DisplayLabel}. Confirm the {rank} role update with the button on the promotion card.",
-            ephemeral: true);
-    }
-
-    private async Task HandlePromotionDiscordUserSelectAsync(SocketMessageComponent component, string customId)
-    {
-        var parts = customId.Split(':');
-        if (parts.Length != 3 ||
-            !string.Equals(parts[0], "promo", StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(parts[1], "discord-user", StringComparison.OrdinalIgnoreCase) ||
-            !int.TryParse(parts[2], out var candidateId))
-        {
-            await RespondToComponentAsync(component, "Malformed Discord user selection.", ephemeral: true);
-            return;
-        }
-
-        var selectedValue = component.Data.Values.FirstOrDefault();
-        if (!ulong.TryParse(selectedValue, NumberStyles.None, CultureInfo.InvariantCulture, out var selectedUserId))
-        {
-            await RespondToComponentAsync(component, "No valid Discord user was selected.", ephemeral: true);
-            return;
-        }
-
-        await using var scope = scopeFactory.CreateAsyncScope();
-        var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-        var candidate = await db.PromotionCandidates.FirstOrDefaultAsync(x => x.Id == candidateId);
-        if (candidate is null)
-        {
-            await RespondToComponentAsync(component, "Promotion candidate not found.", ephemeral: true);
-            return;
-        }
-
-        if (candidate.Status != PromotionStatus.APPROVED)
-        {
-            await RespondToComponentAsync(component, "This promotion is not approved, so its Discord rank action is no longer valid.", ephemeral: true);
-            return;
-        }
-
-        var player = await db.Players.FirstOrDefaultAsync(x => x.Id == candidate.PlayerId);
-        if (player is null)
-        {
-            await RespondToComponentAsync(component, "Player not found.", ephemeral: true);
-            return;
-        }
-
-        var postedEvent = await FindPromotionPostedEventAsync(db, candidate.PlayerId, candidate.Id, component.Message.Id);
-        if (postedEvent is null)
-        {
-            await RespondToComponentAsync(component, "The promotion card could not be matched to its tracked Discord message.", ephemeral: true);
-            return;
-        }
-
-        var postedMetadata = ReadLifecycleMetadata(postedEvent.MetadataJson);
-        if (string.Equals(PickLifecycleValue(postedMetadata, "DiscordRankActionCompleted"), "true", StringComparison.OrdinalIgnoreCase))
-        {
-            await RespondToComponentAsync(component, "The Discord rank action on this promotion card has already been handled.", ephemeral: true);
-            return;
-        }
-
-        var guild = _client?.GetGuild(_options.GuildId);
-        if (guild is null)
-        {
-            await RespondToComponentAsync(component, "Discord guild is not available in the bot cache.", ephemeral: true);
-            return;
-        }
-
-        var guildUser = await ResolveGuildUserAsync(guild, selectedUserId, CancellationToken.None);
-        if (guildUser is null)
+        var owner = await db.PromotionCandidates.Where(x => x.Id == candidateId).Select(x => x.PlayerId).SingleOrDefaultAsync();
+        var guild = testHooks?.RankGuild ?? _client?.GetGuild(_options.GuildId);
+        if (guild is null || await ReadRankMemberAsync(guild, selectedUserId) is not { } member)
         {
             await RespondToComponentAsync(component, "The selected Discord user is not a member of this guild.", ephemeral: true);
             return;
         }
-
-        var selectedLabel = FormatPromotionDiscordUserLabel(guildUser);
-        SetPromotionDiscordRankActionSelectionMetadata(
-            postedEvent,
-            selectedUserId,
-            selectedLabel,
-            isCustomSelection: true);
-        SetPromotionDiscordRankActionMetadata(
-            postedEvent,
-            available: true,
-            completed: false,
-            success: null,
-            details: null);
-        await db.SaveChangesAsync();
-
-        var rank = RankRules.NormalizeRankName(candidate.NewRank);
-        var handledText = $"Discord member selected: {selectedLabel}. Use the button below to set the {rank} role.";
-        var publicMessageId = ExtractUlong(postedEvent.MetadataJson, "DiscordMessageId");
-        if (publicMessageId is ulong resolvedPublicMessageId)
+        await using var tx = await ReviewCases.LockAsync(db, CancellationToken.None, owner);
+        var action = await ReadPromotionRankActionAsync(db, candidateId, parts[3], component.Channel.Id, null);
+        if (action is null || action.Player.Id != owner ||
+            (!custom && !ReadPromotionDiscordMatchCandidates(action.Post.MetadataJson).Any(x => x.UserId == selectedUserId)))
         {
-            await TryUpdatePromotionCardHandledAsync(
-                component.Channel,
-                resolvedPublicMessageId,
-                handledText,
-                "approve",
-                BuildPromotionDiscordRankActionComponents(candidate.Id, candidate.NewRank, allowAlternateSelection: true));
+            await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
+            return;
         }
 
-        await RespondToComponentAsync(
-            component,
-            $"Selected {selectedLabel}. Confirm the {rank} role update with the button on the promotion card.",
-            ephemeral: true);
+        var post = await db.LifecycleEvents.SingleAsync(x => x.Id == action.Post.Id);
+        if (post.MetadataJson != action.Post.MetadataJson ||
+            ExtractUlong(post.MetadataJson, "DiscordMessageId") is not ulong messageId)
+        {
+            await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
+            return;
+        }
+        var label = FormatPromotionDiscordUserLabel(member);
+        SetPromotionDiscordRankActionSelectionMetadata(post, selectedUserId, label, custom);
+        await db.SaveChangesAsync();
+        if (tx is not null) await tx.CommitAsync();
+
+        var rank = RankRules.NormalizeRankName(action.Candidate.NewRank);
+        var version = PromotionRankVersion(action.Candidate, action.Player.Username, post);
+        await TryUpdatePromotionCardHandledAsync(component.Channel, messageId,
+            $"Discord member selected: {label}. Use the button below to set the {rank} role.",
+            "approve", BuildPromotionDiscordRankActionComponents(candidateId, rank, version, allowAlternateSelection: true));
+        await RespondToComponentAsync(component,
+            $"Selected {label}. Confirm the {rank} role update with the button on the promotion card.", ephemeral: true);
     }
 
-    private async Task HandlePromotionDiscordRankButtonAsync(SocketMessageComponent component, int candidateId)
+    private async Task HandlePromotionDiscordRankButtonAsync(SocketMessageComponent component, int candidateId, string version)
     {
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-        var candidate = await db.PromotionCandidates.FirstOrDefaultAsync(x => x.Id == candidateId);
-        if (candidate is null)
+        var shown = await ReadPromotionRankActionAsync(db, candidateId, version, component.Channel.Id, component.Message.Id);
+        if (shown is null)
         {
-            await RespondToComponentAsync(component, "Promotion candidate not found.", ephemeral: true);
+            await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
             return;
         }
 
-        if (candidate.Status != PromotionStatus.APPROVED)
+        // Serialize the fresh member read with other decisions on this player.
+        // Another click may have completed while waiting for the lock.
+        await using var tx = await ReviewCases.LockAsync(db, CancellationToken.None, shown.Player.Id);
+        var selected = ExtractUlong(shown.Post.MetadataJson, "DiscordRankActionSelectedUserId");
+        var target = selected ?? (MetadataStringEquals(shown.Post.MetadataJson, "DiscordMatchIsUniqueExact", "true")
+            ? ExtractUlong(shown.Post.MetadataJson, "DiscordMatchUserId") : null);
+        var guild = testHooks?.RankGuild ?? _client?.GetGuild(_options.GuildId);
+        if (guild is null || target is null || await ReadRankMemberAsync(guild, target.Value) is not { } guildUser)
         {
-            await RespondToComponentAsync(component, "This promotion is not approved, so its Discord rank action is no longer valid.", ephemeral: true);
+            await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
             return;
         }
 
-        var player = await db.Players.FirstOrDefaultAsync(x => x.Id == candidate.PlayerId);
-        if (player is null)
+        // Re-read untracked evidence after the external lookup, before any role write.
+        var current = await ReadPromotionRankActionAsync(db, candidateId, version, component.Channel.Id, component.Message.Id);
+        if (current is null)
         {
-            await RespondToComponentAsync(component, "Player not found.", ephemeral: true);
+            await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
+            return;
+        }
+        var (candidate, player, post) = current;
+        if (!selected.HasValue || !MetadataStringEquals(post.MetadataJson, "DiscordRankActionSelectionIsCustom", "true"))
+        {
+            var matches = await CurrentRankMatchesAsync(db, player, guild, guildUser);
+            if (selected.HasValue ? !matches.Matches.Any(x => x.UserId == target)
+                : PromotionDiscordActionRules.FindUniqueExactMatch(matches)?.UserId != target)
+            {
+                await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
+                return;
+            }
+        }
+
+        var postedEvent = await db.LifecycleEvents.SingleAsync(x => x.Id == post.Id);
+        var rankRoles = BuildDiscordRankRoleConfiguration(guild);
+        var normalizedNewRank = RankRules.NormalizeRankName(candidate.NewRank);
+        if (postedEvent.MetadataJson != post.MetadataJson ||
+            !rankRoles.RolesByRank.TryGetValue(normalizedNewRank, out var selectedRole) || guild.GetRole(selectedRole.RoleId) is null)
+        {
+            await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
             return;
         }
 
-        var postedEvent = await FindPromotionPostedEventAsync(db, candidate.PlayerId, candidate.Id, component.Message.Id);
-        if (postedEvent is null)
-        {
-            await RespondToComponentAsync(component, "The promotion card could not be matched to its tracked Discord message.", ephemeral: true);
-            return;
-        }
-
-        var postedMetadata = ReadLifecycleMetadata(postedEvent.MetadataJson);
-        if (string.Equals(PickLifecycleValue(postedMetadata, "DiscordRankActionCompleted"), "true", StringComparison.OrdinalIgnoreCase))
-        {
-            await RespondToComponentAsync(component, "The Discord rank action on this promotion card has already been handled.", ephemeral: true);
-            return;
-        }
-
-        var targetUserId = await ResolvePromotionDiscordRankTargetUserIdAsync(
-            db,
-            postedEvent,
-            player.Username,
-            ct: CancellationToken.None);
-        if (!targetUserId.HasValue)
-        {
-            await TryUpdatePromotionCardHandledAsync(
-                component,
-                "Discord rank was not changed. The exact Discord match is no longer available; use /discord-rank-set manually.",
-                "approve");
-            await RespondToComponentAsync(component, "No unique exact Discord match is available for the automatic action. Use /discord-rank-set manually.", ephemeral: true);
-            return;
-        }
-
+        PromotionDiscordRankRoleUpdateResult update;
         try
         {
-            var guild = _client?.GetGuild(_options.GuildId);
-            if (guild is null)
-            {
-                throw new InvalidOperationException("Discord guild is not available in the bot cache.");
-            }
-
-            var rankRoles = BuildDiscordRankRoleConfiguration(guild);
-            var normalizedNewRank = RankRules.NormalizeRankName(candidate.NewRank);
-            if (rankRoles.MissingRanks.Contains(normalizedNewRank, StringComparer.OrdinalIgnoreCase))
-            {
-                throw new InvalidOperationException($"No configured Discord role ID exists for `{EscapeInlineCode(normalizedNewRank)}`.");
-            }
-
-            var selectedRole = rankRoles.RolesByRank[normalizedNewRank];
-            if (guild.GetRole(selectedRole.RoleId) is null)
-            {
-                throw new InvalidOperationException($"The configured Discord role for `{EscapeInlineCode(normalizedNewRank)}` was not found in this guild.");
-            }
-
-            var guildUser = await ResolveGuildUserAsync(guild, targetUserId.Value, CancellationToken.None);
-            if (guildUser is null)
-            {
-                throw new InvalidOperationException("The selected Discord member could not be resolved in this guild.");
-            }
-
-            var update = await ApplyPromotionDiscordRankRoleAsync(
-                guildUser,
-                candidate.OldRank,
-                candidate.NewRank,
-                selectedRole,
-                rankRoles,
-                guild);
-            var roleName = string.IsNullOrWhiteSpace(selectedRole.RoleName)
-                ? normalizedNewRank
-                : selectedRole.RoleName;
-            var removedText = update.RemovedRoles.Count == 0
-                ? "none"
-                : string.Join(", ", update.RemovedRoles.Select(x => x.RoleName));
-            var details = update.Success
-                ? update.AlreadyCorrect
-                    ? $"{player.Username} already has the {roleName} role. No role changes were needed."
-                    : $"Set {player.Username} to the {roleName} role. Removed: {removedText}."
-                : $"No roles were changed for {player.Username}. {update.Details} Use /discord-rank-set manually.";
-
-            SetPromotionDiscordRankActionMetadata(
-                postedEvent,
-                available: false,
-                completed: true,
-                success: update.Success,
-                details: details);
-            db.LifecycleEvents.Add(new LifecycleEvent
-            {
-                PlayerId = player.Id,
-                EventType = "PROMOTION_DISCORD_RANK_ACTION_APPLIED",
-                MetadataJson = JsonUtil.Serialize(new
-                {
-                    CandidateId = candidate.Id,
-                    DiscordUserId = targetUserId.Value,
-                    Action = "set",
-                    RequestedRank = candidate.NewRank,
-                    AcceptedRank = update.Success ? candidate.NewRank : null,
-                    PreviousRank = candidate.OldRank,
-                    Success = update.Success,
-                    AlreadyCorrect = update.AlreadyCorrect,
-                    Details = update.Details,
-                    RemovedRoles = update.RemovedRoles.Select(x => x.Rank).ToArray(),
-                    HandledBy = component.User.Username,
-                    HandledByDiscordUserId = component.User.Id,
-                    Source = "discord",
-                    ChannelId = component.Channel.Id,
-                    DiscordMessageId = component.Message.Id
-                }),
-                Status = "DONE",
-                CreatedAt = DateTimeOffset.UtcNow
-            });
-            await db.SaveChangesAsync();
-
-            await TryUpdatePromotionCardHandledAsync(component, details, "approve");
-            await RespondToComponentAsync(
-                component,
-                update.Success
-                    ? $"Discord rank action completed: {details}"
-                    : $"Discord rank action stopped safely: {details}",
-                ephemeral: true);
+            update = await ApplyPromotionDiscordRankRoleAsync(
+                guildUser, candidate.OldRank, candidate.NewRank, selectedRole, rankRoles, guild);
         }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Failed applying automatic Discord rank action for promotion candidate {CandidateId}.", candidateId);
-            var details = $"Discord rank update for {player.Username} to {RankRules.NormalizeRankName(candidate.NewRank)} did not complete. Verify the member's rank roles before retrying, then use /discord-rank-set manually if needed. {ex.Message}";
-            SetPromotionDiscordRankActionMetadata(
-                postedEvent,
-                available: false,
-                completed: true,
-                success: false,
-                details: details);
+            var failure = $"Discord rank update for {player.Username} to {normalizedNewRank} did not complete. Verify the member's rank roles before retrying, then use /discord-rank-set manually if needed.";
+            SetPromotionDiscordRankActionMetadata(postedEvent, available: false, completed: true, success: false, details: failure);
             await db.SaveChangesAsync();
-            await TryUpdatePromotionCardHandledAsync(component, details, "approve");
-            await RespondToComponentAsync(component, details, ephemeral: true);
+            if (tx is not null) await tx.CommitAsync();
+            await TryUpdatePromotionCardHandledAsync(component, failure, "approve");
+            await RespondToComponentAsync(component, failure, ephemeral: true);
+            return;
         }
+
+        var roleName = string.IsNullOrWhiteSpace(selectedRole.RoleName)
+            ? normalizedNewRank
+            : selectedRole.RoleName;
+        var removedText = update.RemovedRoles.Count == 0
+            ? "none"
+            : string.Join(", ", update.RemovedRoles.Select(x => x.RoleName));
+        var details = update.Success
+            ? update.AlreadyCorrect
+                ? $"{player.Username} already has the {roleName} role. No role changes were needed."
+                : $"Set {player.Username} to the {roleName} role. Removed: {removedText}."
+            : $"No roles were changed for {player.Username}. {update.Details} Use /discord-rank-set manually.";
+
+        SetPromotionDiscordRankActionMetadata(
+            postedEvent,
+            available: false,
+            completed: true,
+            success: update.Success,
+            details: details);
+        db.LifecycleEvents.Add(new LifecycleEvent
+        {
+            PlayerId = player.Id,
+            EventType = "PROMOTION_DISCORD_RANK_ACTION_APPLIED",
+            MetadataJson = JsonUtil.Serialize(new
+            {
+                CandidateId = candidate.Id,
+                DiscordUserId = target.Value,
+                Action = "set",
+                RequestedRank = candidate.NewRank,
+                AcceptedRank = update.Success ? candidate.NewRank : null,
+                PreviousRank = candidate.OldRank,
+                Success = update.Success,
+                AlreadyCorrect = update.AlreadyCorrect,
+                Details = update.Details,
+                RemovedRoles = update.RemovedRoles.Select(x => x.Rank).ToArray(),
+                HandledBy = component.User.Username,
+                HandledByDiscordUserId = component.User.Id,
+                Source = "discord",
+                ChannelId = component.Channel.Id,
+                DiscordMessageId = component.Message.Id
+            }),
+            Status = "DONE",
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync();
+        if (tx is not null) await tx.CommitAsync();
+
+        await TryUpdatePromotionCardHandledAsync(component, details, "approve");
+        await RespondToComponentAsync(
+            component,
+            update.Success
+                ? $"Discord rank action completed: {details}"
+                : $"Discord rank action stopped safely: {details}",
+            ephemeral: true);
     }
 
     private sealed record PromotionDiscordRankRoleUpdateResult(
@@ -1546,7 +1332,7 @@ public class DiscordPromotionBotWorker(
         string newRank,
         DiscordRankRole selectedRole,
         DiscordRankRoleConfiguration rankRoles,
-        SocketGuild guild)
+        IGuild guild)
     {
         var existingRankRoles = GetDiscordRankRolesForUser(guildUser, rankRoles);
         var existingRoleNames = existingRankRoles
@@ -1708,54 +1494,53 @@ public class DiscordPromotionBotWorker(
             .Build();
     }
 
-    private static MessageComponent BuildPromotionDiscordRankActionComponents(int candidateId, string newRank) =>
-        BuildPromotionDiscordRankActionComponents(candidateId, newRank, allowAlternateSelection: false);
-
     private static MessageComponent BuildPromotionDiscordRankActionComponents(
         int candidateId,
         string newRank,
-        bool allowAlternateSelection)
+        string version,
+        bool allowAlternateSelection = false)
     {
         var builder = new ComponentBuilder()
             .WithButton(
                 $"Set Discord rank: {RankRules.NormalizeRankName(newRank)}",
-                $"promo:discord-rank:{candidateId}",
+                $"promo:discord-rank:{candidateId}:{version}",
                 ButtonStyle.Primary);
 
         if (allowAlternateSelection)
         {
             builder.WithButton(
                 "Choose suggested match",
-                $"promo:discord-select:{candidateId}",
+                $"promo:discord-select:{candidateId}:{version}",
                 ButtonStyle.Secondary);
             builder.WithButton(
                 "Choose any Discord user",
-                $"promo:discord-user-select:{candidateId}",
+                $"promo:discord-user-select:{candidateId}:{version}",
                 ButtonStyle.Secondary);
         }
 
         return builder.Build();
     }
 
-    private static MessageComponent BuildPromotionDiscordMemberPickerButtonComponents(int candidateId) =>
+    private static MessageComponent BuildPromotionDiscordMemberPickerButtonComponents(int candidateId, string version) =>
         new ComponentBuilder()
             .WithButton(
                 "Choose suggested Discord user",
-                $"promo:discord-select:{candidateId}",
+                $"promo:discord-select:{candidateId}:{version}",
                 ButtonStyle.Secondary)
             .WithButton(
                 "Choose any Discord user",
-                $"promo:discord-user-select:{candidateId}",
+                $"promo:discord-user-select:{candidateId}:{version}",
                 ButtonStyle.Secondary)
             .Build();
 
     private static MessageComponent BuildPromotionDiscordMemberPickerMenu(
         int candidateId,
         string newRank,
-        IReadOnlyList<DiscordMemberGuessMatch> matches)
+        IReadOnlyList<DiscordMemberGuessMatch> matches,
+        string version)
     {
         var menu = new SelectMenuBuilder()
-            .WithCustomId($"promo:discord-member:{candidateId}")
+            .WithCustomId($"promo:discord-member:{candidateId}:{version}")
             .WithPlaceholder($"Choose Discord user for {RankRules.NormalizeRankName(newRank)}")
             .WithMinValues(1)
             .WithMaxValues(1);
@@ -1778,16 +1563,16 @@ public class DiscordPromotionBotWorker(
             .WithSelectMenu(menu)
             .WithButton(
                 "Choose a different Discord user",
-                $"promo:discord-user-select:{candidateId}",
+                $"promo:discord-user-select:{candidateId}:{version}",
                 ButtonStyle.Secondary)
             .Build();
     }
 
-    private static MessageComponent BuildPromotionDiscordUserPickerMenu(int candidateId, string newRank) =>
+    private static MessageComponent BuildPromotionDiscordUserPickerMenu(int candidateId, string newRank, string version) =>
         new ComponentBuilder()
             .WithSelectMenu(
                 new SelectMenuBuilder()
-                    .WithCustomId($"promo:discord-user:{candidateId}")
+                    .WithCustomId($"promo:discord-user:{candidateId}:{version}")
                     .WithType(ComponentType.UserSelect)
                     .WithPlaceholder($"Choose any Discord user for {RankRules.NormalizeRankName(newRank)}")
                     .WithMinValues(1)
@@ -1812,13 +1597,12 @@ public class DiscordPromotionBotWorker(
     {
         var postedEvents = await db.LifecycleEvents
             .Where(x => x.EventType == "PROMOTION_DISCORD_POSTED" && x.PlayerId == playerId)
-            .OrderByDescending(x => x.CreatedAt)
+            .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
             .ToListAsync();
 
-        return postedEvents.FirstOrDefault(x =>
-                   MetadataIntEquals(x.MetadataJson, "CandidateId", candidateId) &&
-                   ExtractUlong(x.MetadataJson, "DiscordMessageId") == messageId) ??
-               postedEvents.FirstOrDefault(x => MetadataIntEquals(x.MetadataJson, "CandidateId", candidateId));
+        var current = postedEvents.FirstOrDefault(x => MetadataIntEquals(x.MetadataJson, "CandidateId", candidateId));
+        return current is not null && !IsPromotionPostedSupersededByMerge(current) &&
+            MetadataUlongEquals(current.MetadataJson, "DiscordMessageId", messageId) ? current : null;
     }
 
     private async Task<ulong?> ResolvePromotionDiscordRankTargetUserIdAsync(
@@ -1879,6 +1663,7 @@ public class DiscordPromotionBotWorker(
 
     private static string BuildPromotionPostedMetadata(
         int candidateId,
+        string playerName,
         ulong messageId,
         ulong channelId,
         string renderFingerprint,
@@ -1888,6 +1673,7 @@ public class DiscordPromotionBotWorker(
         return JsonUtil.Serialize(new
         {
             CandidateId = candidateId,
+            PlayerName = playerName,
             DiscordMessageId = messageId,
             ChannelId = channelId,
             RenderFingerprint = renderFingerprint,
@@ -2070,6 +1856,11 @@ public class DiscordPromotionBotWorker(
     {
         var embed = BuildHandledEmbed(component.Message.Embeds.FirstOrDefault(), handledText, action);
         var resolvedComponents = components ?? new ComponentBuilder().Build();
+        if (testHooks?.RenderPromotionControls is { } render)
+        {
+            render(resolvedComponents);
+            return;
+        }
         try
         {
             if (!component.HasResponded)
@@ -2105,6 +1896,11 @@ public class DiscordPromotionBotWorker(
         MessageComponent? components = null)
     {
         var resolvedComponents = components ?? new ComponentBuilder().Build();
+        if (testHooks?.RenderPromotionControls is { } render)
+        {
+            render(resolvedComponents);
+            return;
+        }
         try
         {
             var message = await channel.GetMessageAsync(messageId);
@@ -2746,18 +2542,6 @@ public class DiscordPromotionBotWorker(
             }
 
             if (!component.HasResponded) await component.DeferAsync(ephemeral: true);
-            if (customId.StartsWith("promo:discord-user:", StringComparison.OrdinalIgnoreCase))
-            {
-                if (!HasDiscordAdminRole(component.User))
-                {
-                    await RespondToComponentAsync(component, "You need the admin role for this action.", ephemeral: true);
-                    return;
-                }
-
-                await HandlePromotionDiscordUserSelectAsync(component, customId);
-                return;
-            }
-
             if (customId.StartsWith("promo:", StringComparison.OrdinalIgnoreCase))
             {
                 if (!HasDiscordAdminRole(component.User))
@@ -2766,7 +2550,7 @@ public class DiscordPromotionBotWorker(
                     return;
                 }
 
-                await HandlePromotionDiscordMemberSelectAsync(component, customId);
+                await HandlePromotionDiscordSelectionAsync(component, customId);
                 return;
             }
 
@@ -6270,7 +6054,7 @@ public class DiscordPromotionBotWorker(
 
         var posted = await db.LifecycleEvents
             .Where(x => x.EventType == "PROMOTION_DISCORD_POSTED")
-            .OrderByDescending(x => x.CreatedAt)
+            .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
             .ToListAsync(ct);
 
         foreach (var u in updates)
@@ -6284,16 +6068,8 @@ public class DiscordPromotionBotWorker(
                 var handledBy = ud.RootElement.TryGetProperty("HandledBy", out var h) ? h.GetString() ?? "web-admin" : "web-admin";
                 var source = ud.RootElement.TryGetProperty("Source", out var s) ? s.GetString() ?? "web" : "web";
 
-                var candidate = await db.PromotionCandidates
-                    .Where(x => x.Id == candidateId)
-                    .Select(x => new
-                    {
-                        x.PlayerId,
-                        x.Status,
-                        x.NewRank,
-                        x.Player.Username
-                    })
-                    .FirstOrDefaultAsync(ct);
+                var candidate = await db.PromotionCandidates.AsNoTracking().Include(x => x.Player)
+                    .SingleOrDefaultAsync(x => x.Id == candidateId, ct);
                 var candidatePostedEvents = posted
                     .Where(x => MetadataIntEquals(x.MetadataJson, "CandidateId", candidateId))
                     .ToList();
@@ -6318,8 +6094,11 @@ public class DiscordPromotionBotWorker(
                 var completedDiscordRankAction = false;
                 string? completedDiscordRankActionDetails = null;
                 if (string.Equals(action, "approve", StringComparison.OrdinalIgnoreCase) &&
-                    candidate is not null &&
-                    candidate.Status == PromotionStatus.APPROVED)
+                    candidate is not null && candidate.PlayerId == u.PlayerId && postEvent.PlayerId == u.PlayerId &&
+                    candidate.Status == PromotionStatus.APPROVED && candidate.Player.Status == PlayerStatus.ACTIVE &&
+                    RankRules.IsExactKnownClanRankMatch(candidate.Player.CurrentRank, candidate.NewRank) &&
+                    !IsPromotionPostedSupersededByMerge(postEvent) &&
+                    MetadataStringEquals(postEvent.MetadataJson, "PlayerName", candidate.Player.Username, StringComparison.Ordinal))
                 {
                     completedDiscordRankAction = string.Equals(
                         PickLifecycleValue(ReadLifecycleMetadata(postEvent.MetadataJson), "DiscordRankActionCompleted"),
@@ -6333,12 +6112,12 @@ public class DiscordPromotionBotWorker(
                         discordMatchOptions = await ResolvePromotionDiscordMatchOptionsAsync(
                             db,
                             postEvent,
-                            candidate.Username,
+                            candidate.Player.Username,
                             ct);
                         discordRankTargetUserId = await ResolvePromotionDiscordRankTargetUserIdAsync(
                             db,
                             postEvent,
-                            candidate.Username,
+                            candidate.Player.Username,
                             ct);
                         hasDiscordRankAction = discordMatchOptions.Count > 0;
                         SetPromotionDiscordRankActionMetadata(
@@ -6358,7 +6137,7 @@ public class DiscordPromotionBotWorker(
                     continue;
                 }
 
-                var channel = _client.GetChannel(channelIdProp.GetUInt64()) as IMessageChannel;
+                var channel = await ResolveMessageChannelAsync(channelIdProp.GetUInt64());
                 if (channel is null) { u.Status = "DONE"; continue; }
                 var msg = await channel.GetMessageAsync(messageIdProp.GetUInt64());
                 var deleteNow = DateTimeOffset.UtcNow;
@@ -6381,13 +6160,16 @@ public class DiscordPromotionBotWorker(
                 if (msg is IUserMessage userMessage)
                 {
                     var handled = $"Handled by {handledBy} ({action}) via {source}";
+                    var selectedLabel = ExtractString(postEvent.MetadataJson, "DiscordRankActionSelectedLabel");
                     if (completedDiscordRankAction && !string.IsNullOrWhiteSpace(completedDiscordRankActionDetails))
                     {
                         handled += $". {completedDiscordRankActionDetails}";
                     }
                     else if (hasDiscordRankAction && discordRankTargetUserId.HasValue)
                     {
-                        handled += ". Exact Discord match selected; use the button below to set the rank role.";
+                        handled += selectedLabel is not null
+                            ? $". Discord member selected: {selectedLabel}. Use the button below to set the rank role."
+                            : ". Exact Discord match selected; use the button below to set the rank role.";
                     }
                     else if (hasDiscordRankAction)
                     {
@@ -6398,11 +6180,14 @@ public class DiscordPromotionBotWorker(
                         handled += ". No likely Discord match was found; use /discord-rank-set manually.";
                     }
 
-                    var components = discordRankTargetUserId.HasValue
-                        ? BuildPromotionDiscordRankActionComponents(candidateId, candidate?.NewRank ?? "Unknown")
-                        : hasDiscordRankAction
-                            ? BuildPromotionDiscordMemberPickerButtonComponents(candidateId)
-                        : new ComponentBuilder().Build();
+                    var components = new ComponentBuilder().Build();
+                    if (hasDiscordRankAction && candidate is not null)
+                    {
+                        var version = PromotionRankVersion(candidate, candidate.Player.Username, postEvent);
+                        components = discordRankTargetUserId.HasValue
+                            ? BuildPromotionDiscordRankActionComponents(candidateId, candidate.NewRank, version, selectedLabel is not null)
+                            : BuildPromotionDiscordMemberPickerButtonComponents(candidateId, version);
+                    }
                     try
                     {
                         await userMessage.ModifyAsync(props =>
@@ -10217,12 +10002,12 @@ public class DiscordPromotionBotWorker(
         catch (OperationCanceledException) when (timeout.IsCancellationRequested)
         {
             logger.LogWarning("Discord rank set slash command timed out.");
-            await RespondAndAutoDeleteAsync(command, "Discord rank update timed out. Try again in a moment.", ephemeral: false);
+            await RespondAndAutoDeleteAsync(command, "Discord rank update timed out. Verify the member's roles before retrying.", ephemeral: false);
         }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Discord rank set slash command failed.");
-            await RespondAndAutoDeleteAsync(command, $"Discord rank update failed: {EscapeInlineCode(ex.Message)}", ephemeral: false);
+            await RespondAndAutoDeleteAsync(command, "Discord rank update did not complete. Verify the member's roles before retrying.", ephemeral: false);
         }
     }
 
@@ -10270,7 +10055,7 @@ public class DiscordPromotionBotWorker(
             return DiscordRankAuditResult.Skipped(player, "UnknownDatabaseRank", $"Database rank `{normalizedRank}` is not a known clan rank.");
         }
 
-        var guild = _client?.GetGuild(_options.GuildId);
+        var guild = testHooks?.RankGuild ?? _client?.GetGuild(_options.GuildId);
         if (guild is null)
         {
             return DiscordRankAuditResult.Skipped(player, "DiscordGuildUnavailable", "Discord guild is not available in the bot cache.");
@@ -10316,7 +10101,16 @@ public class DiscordPromotionBotWorker(
                 match);
         }
 
-        var foundRankRoles = GetDiscordRankRolesForUser(guildUser, rankRoles);
+        return EvaluateDiscordRankMatch(player, expectedRole, GetDiscordRankRolesForUser(guildUser, rankRoles), match);
+    }
+
+    private static DiscordRankAuditResult EvaluateDiscordRankMatch(
+        DiscordRankAuditPlayer player,
+        DiscordRankRole expectedRole,
+        IReadOnlyList<DiscordRankRole> foundRankRoles,
+        DiscordMemberGuessMatch match)
+    {
+        var normalizedRank = RankRules.NormalizeRankName(player.CurrentRank);
         var verdict = foundRankRoles.Count switch
         {
             0 => "MissingExpectedRankRole",
@@ -10345,7 +10139,7 @@ public class DiscordPromotionBotWorker(
             x.Status == "OPEN",
             ct);
 
-    private DiscordRankRoleConfiguration BuildDiscordRankRoleConfiguration(SocketGuild guild)
+    private DiscordRankRoleConfiguration BuildDiscordRankRoleConfiguration(IGuild guild)
     {
         var rolesByRank = new Dictionary<string, DiscordRankRole>(StringComparer.OrdinalIgnoreCase);
         var missing = new List<string>();
@@ -10397,7 +10191,7 @@ public class DiscordPromotionBotWorker(
 
     private static IReadOnlyList<string> GetDiscordRoleNamesForUser(
         IGuildUser guildUser,
-        SocketGuild guild)
+        IGuild guild)
     {
         var roleIds = guildUser is SocketGuildUser socketUser
             ? socketUser.Roles.Select(x => x.Id)
@@ -10406,14 +10200,14 @@ public class DiscordPromotionBotWorker(
         return roleIds
             .Distinct()
             .Select(guild.GetRole)
-            .OfType<SocketRole>()
+            .OfType<IRole>()
             .Select(x => x.Name)
             .ToList();
     }
 
     private static IReadOnlyList<DiscordRankRole> GetDiscordGuestRolesForUser(
         IGuildUser guildUser,
-        SocketGuild guild,
+        IGuild guild,
         DiscordRankRoleConfiguration rankRoles)
     {
         var rankRoleIds = rankRoles.RankByRoleId.Keys.ToHashSet();
@@ -10425,7 +10219,7 @@ public class DiscordPromotionBotWorker(
             .Where(x => !rankRoleIds.Contains(x))
             .Distinct()
             .Select(guild.GetRole)
-            .OfType<SocketRole>()
+            .OfType<IRole>()
             .Where(x => string.Equals(x.Name, PromotionDiscordActionRules.GuestRoleName, StringComparison.OrdinalIgnoreCase))
             .Select(x => new DiscordRankRole(PromotionDiscordActionRules.GuestRoleName, x.Id, x.Name))
             .ToList();
@@ -10447,14 +10241,16 @@ public class DiscordPromotionBotWorker(
             : guildUser.RoleIds.ToHashSet();
         var addRole = !userRoleIds.Contains(selectedRole.RoleId);
 
-        foreach (var roleId in removeRoleIds)
-        {
-            await guildUser.RemoveRoleAsync(roleId);
-        }
-
+        // Discord role changes are separate requests. An add failure must never
+        // leave a member without their previous role.
         if (addRole)
         {
             await guildUser.AddRoleAsync(selectedRole.RoleId);
+        }
+
+        foreach (var roleId in removeRoleIds)
+        {
+            await guildUser.RemoveRoleAsync(roleId);
         }
 
         var removedRoles = existingRankRoles
@@ -10463,12 +10259,11 @@ public class DiscordPromotionBotWorker(
         return new DiscordRankRoleUpdateResult(removedRoles, addRole);
     }
 
-    private static async Task<IGuildUser?> ResolveGuildUserAsync(SocketGuild guild, ulong userId, CancellationToken ct)
+    private static async Task<IGuildUser?> ResolveGuildUserAsync(IGuild guild, ulong userId, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        var socketUser = guild.GetUser(userId);
-        if (socketUser is not null) return socketUser;
-        return await ((IGuild)guild).GetUserAsync(userId, CacheMode.AllowDownload);
+        if (guild is SocketGuild socket && socket.GetUser(userId) is { } socketUser) return socketUser;
+        return await guild.GetUserAsync(userId, CacheMode.AllowDownload);
     }
 
     private static async Task<IGuildUser?> ResolveSelectedGuildUserAsync(SocketSlashCommand command, SocketGuild guild, CancellationToken ct)
@@ -10484,102 +10279,145 @@ public class DiscordPromotionBotWorker(
         };
     }
 
+    private const string StaleDiscordRank =
+        "This Discord rank review changed or can no longer be verified. No roles were changed. Run /discord-rank-review-post again or use /discord-rank-set manually.";
+
+    // A cached suggestion is useful for discovery, not evidence for a role write.
+    // Read the selected member's current identity and roles directly from Discord.
+    private async Task<IGuildUser?> ReadRankMemberAsync(IGuild guild, ulong userId)
+    {
+        if (guild.Id != _options.GuildId || userId == 0) return null;
+        IGuildUser? member = testHooks?.RankGuild is not null
+            ? await guild.GetUserAsync(userId)
+            : await _client!.Rest.GetGuildUserAsync(guild.Id, userId, new RequestOptions { Timeout = 12000 });
+        return member?.Id == userId && member.GuildId == guild.Id ? member : null;
+    }
+
+    private async Task<DiscordMemberGuessResult> CurrentRankMatchesAsync(
+        TrackerDbContext db, Player player, IGuild guild, IGuildUser member)
+    {
+        // Use the gateway's current full roster, not the ten-minute guess cache.
+        // Never allow an older cache entry for this member to outscore the REST read.
+        if (member.IsBot || guild is SocketGuild { HasAllMembers: false }) return new([]);
+        var roster = await guild.GetUsersAsync(CacheMode.CacheOnly);
+        var members = roster.Where(x => !x.IsBot && x.Id != member.Id)
+            .Select(x => ToLookupCandidate(x, false)).Append(ToLookupCandidate(member, false));
+        var aliases = await GetDiscordGuessPlayerNamesAsync(db, player.Id, player.Username, CancellationToken.None);
+        return DiscordMemberGuessing.Guess(aliases, members);
+    }
+
+    private static async Task<Player?> ReadRankPlayerAsync(TrackerDbContext db, int playerId)
+    {
+        var player = await db.Players.AsNoTracking().SingleOrDefaultAsync(x => x.Id == playerId);
+        if (player is null || player.Status != PlayerStatus.ACTIVE || !RankRules.IsKnownClanRank(player.CurrentRank))
+            return null;
+        var cases = await ReviewCases.ReadAsync(db, CancellationToken.None);
+        var review = cases.Get(player.Id);
+        return review is null || review.Player.Status != player.Status || review.Player.Username != player.Username ||
+            cases.IsAmbiguous(player.Username) || cases.IsControlled(review.Player) || review.HasMissingEvidence
+            ? null : player;
+    }
+
+    private static string DiscordRankReviewVersion(DiscordRankAuditResult card) =>
+        ReviewCases.Fingerprint(new
+        {
+            card.PlayerId, card.Username, card.PlayerStatus, card.DatabaseRank, card.WomRankMismatchIgnored,
+            card.DiscordUserId, card.PlayerAlias, card.MatchedField, card.MatchedValue, card.ExpectedRoleId,
+            FoundRoleIds = card.FoundRoleIds.Order()
+        });
+
     private async Task HandleDiscordRankReviewButtonAsync(SocketMessageComponent component, string[] parts)
     {
-        var action = parts[1];
-        if (string.Equals(action, "dismiss", StringComparison.OrdinalIgnoreCase))
+        if (parts[1] == "dismiss")
         {
             await RespondToComponentAsync(component, "Dismissed Discord rank review card.", ephemeral: true);
             await DeleteDiscordRankReviewCardAsync(component);
             return;
         }
-
-        if (!string.Equals(action, "accept", StringComparison.OrdinalIgnoreCase) ||
-            parts.Length != 4 ||
-            !ulong.TryParse(parts[2], out var userId))
+        if (parts[1] != "accept")
         {
             await RespondToComponentAsync(component, "Unknown action.", ephemeral: true);
             return;
         }
-
-        var rank = parts[3];
-        await ApplyDiscordRankReviewRoleAsync(component, userId, rank, "Accepted");
+        await ApplyDiscordRankReviewRoleAsync(component, parts, manualRank: null);
     }
 
     private async Task HandleDiscordRankReviewManualSelectAsync(SocketMessageComponent component, string customId)
     {
         var parts = customId.Split(':');
-        if (parts.Length != 3 ||
-            !string.Equals(parts[0], "drankreview", StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(parts[1], "manual", StringComparison.OrdinalIgnoreCase) ||
-            !ulong.TryParse(parts[2], out var userId))
+        var rank = component.Data.Values.FirstOrDefault();
+        if (parts.Length < 2 || parts[0] != "drankreview" || parts[1] != "manual" ||
+            !DiscordRankNames.Contains(rank, StringComparer.OrdinalIgnoreCase))
         {
             await RespondToComponentAsync(component, "Malformed rank selection.", ephemeral: true);
             return;
         }
+        await ApplyDiscordRankReviewRoleAsync(component, parts, rank);
+    }
 
-        var rank = component.Data.Values.FirstOrDefault();
-        if (string.IsNullOrWhiteSpace(rank))
+    private async Task ApplyDiscordRankReviewRoleAsync(SocketMessageComponent component, string[] parts, string? manualRank)
+    {
+        if (parts.Length != 5 || !int.TryParse(parts[2], out var playerId) ||
+            !ulong.TryParse(parts[3], out var userId) || parts[4].Length != 32)
         {
-            await RespondToComponentAsync(component, "No rank selected.", ephemeral: true);
+            await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
             return;
         }
 
-        await ApplyDiscordRankReviewRoleAsync(component, userId, rank, "Manual rank");
-    }
-
-    private async Task ApplyDiscordRankReviewRoleAsync(SocketMessageComponent component, ulong userId, string rank, string actionLabel)
-    {
         try
         {
-            var guild = _client?.GetGuild(_options.GuildId);
-            if (guild is null)
+            await using var scope = scopeFactory.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
+            await using var tx = await ReviewCases.LockAsync(db, CancellationToken.None, playerId);
+            var guild = testHooks?.RankGuild ?? _client?.GetGuild(_options.GuildId);
+            if (guild is null || await ReadRankMemberAsync(guild, userId) is not { } member)
             {
-                await RespondToComponentAsync(component, "Discord guild is not available in the bot cache.", ephemeral: true);
+                await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
+                return;
+            }
+            var player = await ReadRankPlayerAsync(db, playerId);
+            var roles = BuildDiscordRankRoleConfiguration(guild);
+            if (player is null ||
+                !roles.RolesByRank.TryGetValue(RankRules.NormalizeRankName(player.CurrentRank), out var expected) ||
+                PromotionDiscordActionRules.FindUniqueExactMatch(await CurrentRankMatchesAsync(db, player, guild, member)) is not { } match ||
+                match.UserId != member.Id)
+            {
+                await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
                 return;
             }
 
-            if (!DiscordRankNames.Contains(rank, StringComparer.OrdinalIgnoreCase))
+            var audit = new DiscordRankAuditPlayer(player.Id, player.Username, player.CurrentRank, player.Status,
+                await HasOpenWomRankMismatchIgnoreAsync(db, player.Id, CancellationToken.None));
+            var found = GetDiscordRankRolesForUser(member, roles);
+            var current = EvaluateDiscordRankMatch(audit, expected, found, match);
+            // The manual menu may intentionally choose another rank, but never
+            // another player or a changed review. /discord-rank-set is independent.
+            if (!IsActionableDiscordRankReviewResult(current) || DiscordRankReviewVersion(current) != parts[4] ||
+                (manualRank is null && audit.WomRankMismatchIgnored &&
+                    found.Any(x => RankRules.RankOrder(x.Rank) > RankRules.RankOrder(player.CurrentRank))) ||
+                !roles.RolesByRank.TryGetValue(manualRank ?? expected.Rank, out var selectedRole) ||
+                guild.GetRole(selectedRole.RoleId) is null)
             {
-                await RespondToComponentAsync(component, "Selected rank is not a configured clan rank.", ephemeral: true);
+                await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
                 return;
             }
 
-            var rankRoles = BuildDiscordRankRoleConfiguration(guild);
-            if (rankRoles.MissingRanks.Contains(rank, StringComparer.OrdinalIgnoreCase))
-            {
-                await RespondToComponentAsync(component, $"No configured Discord role ID for `{EscapeInlineCode(rank)}`.", ephemeral: true);
-                return;
-            }
-
-            var selectedRole = rankRoles.RolesByRank[rank];
-            if (guild.GetRole(selectedRole.RoleId) is null)
-            {
-                await RespondToComponentAsync(component, $"Configured Discord role for `{EscapeInlineCode(rank)}` was not found in this guild.", ephemeral: true);
-                return;
-            }
-
-            var guildUser = await ResolveGuildUserAsync(guild, userId, CancellationToken.None);
-            if (guildUser is null)
-            {
-                await RespondToComponentAsync(component, "Discord member could not be resolved.", ephemeral: true);
-                return;
-            }
-
-            var update = await ApplyDiscordRankRoleAsync(guildUser, selectedRole, rankRoles);
+            var update = await ApplyDiscordRankRoleAsync(member, selectedRole, roles);
+            if (tx is not null) await tx.CommitAsync();
+            var actionLabel = manualRank is null ? "Accepted" : "Manual rank";
             var removedText = update.RemovedRoles.Count == 0
                 ? "none"
                 : string.Join(", ", update.RemovedRoles.Select(x => x.RoleName));
             await RespondToComponentAsync(
                 component,
-                $"{actionLabel}: set {guildUser.Mention} to {FormatDiscordRoleMention(selectedRole.RoleId, selectedRole.RoleName)}. Removed: {removedText}.",
+                $"{actionLabel}: set {member.Mention} to {FormatDiscordRoleMention(selectedRole.RoleId, selectedRole.RoleName)}. Removed: {removedText}.",
                 ephemeral: true);
             await DeleteDiscordRankReviewCardAsync(component);
         }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Failed applying Discord rank review action.");
-            await RespondToComponentAsync(component, $"Discord rank update failed: {EscapeInlineCode(ex.Message)}", ephemeral: true);
+            await RespondToComponentAsync(component, "Discord rank update did not complete. Verify the member's roles before retrying.", ephemeral: true);
         }
     }
 
@@ -10596,7 +10434,7 @@ public class DiscordPromotionBotWorker(
     }
 
     private static bool IsActionableDiscordRankReviewResult(DiscordRankAuditResult result) =>
-        result.DiscordUserId.HasValue &&
+        result.PlayerStatus == PlayerStatus.ACTIVE && result.DiscordUserId.HasValue &&
         result.Verdict is "WrongRankRole" or "MultipleRankRoles" or "MissingExpectedRankRole";
 
     private static Embed BuildDiscordRankReviewEmbed(DiscordRankAuditResult result)
@@ -10619,9 +10457,9 @@ public class DiscordPromotionBotWorker(
     private static MessageComponent BuildDiscordRankReviewComponents(DiscordRankAuditResult result)
     {
         var userId = result.DiscordUserId!.Value;
-        var rank = RankRules.NormalizeRankName(result.DatabaseRank);
+        var evidence = $"{result.PlayerId}:{userId}:{DiscordRankReviewVersion(result)}";
         var menu = new SelectMenuBuilder()
-            .WithCustomId($"drankreview:manual:{userId}")
+            .WithCustomId($"drankreview:manual:{evidence}")
             .WithPlaceholder("Manual rank")
             .WithMinValues(1)
             .WithMaxValues(1);
@@ -10632,7 +10470,7 @@ public class DiscordPromotionBotWorker(
         }
 
         return new ComponentBuilder()
-            .WithButton("Accept", $"drankreview:accept:{userId}:{rank}", ButtonStyle.Success)
+            .WithButton("Accept", $"drankreview:accept:{evidence}", ButtonStyle.Success)
             .WithButton("Dismiss", $"drankreview:dismiss:{userId}", ButtonStyle.Secondary)
             .WithSelectMenu(menu)
             .Build();

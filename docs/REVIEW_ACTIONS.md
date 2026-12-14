@@ -62,3 +62,22 @@ other roles are left to the operator. If the roster is unavailable or removal
 cannot be confirmed, the rename is not saved. Check the roster before retrying.
 A retry checks again, so a deletion that succeeded before a local rollback is
 not repeated if the name is already absent.
+
+## Delayed Discord rank controls
+
+A promotion's Discord role confirmation is separate from the approval. It binds
+the latest approval, active tracker identity, original public post, role mapping
+and selected member. A later selection invalidates the old confirmation. An
+automatic match must still be unique and exact. A deliberately chosen Discord
+member need not be an exact name match; the promotion's previous-role protection
+still applies. Unversioned controls or legacy posts without an identity binding
+require a fresh audit or an explicit `/discord-rank-set`.
+
+Audit **Accept** and **Manual rank** recheck the active tracker identity, exact
+member, rank, ignore state and displayed rank roles. The menu can deliberately
+choose a different rank on a current card. The standalone `/discord-rank-set`
+remains a direct officer override, independent of tracker standing. An add is
+attempted before any removal. Discord and the database are not transactional:
+if a write or acknowledgement fails, verify the member's roles before retrying.
+A fresh check reads the selected member directly; ambiguity checks use the
+gateway roster and fail closed if the guild cache reports incomplete membership.
