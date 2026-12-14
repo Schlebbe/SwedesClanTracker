@@ -123,6 +123,33 @@ public sealed class PromotionsControllerTests
         Assert.Empty(await db.LifecycleEvents.ToArrayAsync());
     }
 
+    [Fact]
+    public async Task Failed_prefetch_and_bulk_role_drift_do_not_mark_a_promotion_handled()
+    {
+        await using var db = CreateDbContext();
+        var (controller, player, _, higher, wom) = await SeedCompetingPromotionsAsync(db, higherFirst: true);
+
+        wom.ReadUnavailable = true;
+        Assert.Equal(503, Assert.IsAssignableFrom<ObjectResult>(await controller.Approve(higher.Id, default)).StatusCode);
+        wom.ReadUnavailable = false;
+        wom.Role = "General";
+        var bulk = Assert.IsType<OkObjectResult>(await controller.ApproveAll(default));
+        Assert.Equal(0, JsonSerializer.SerializeToElement(bulk.Value).GetProperty("approved").GetInt32());
+        Assert.Equal(409, Assert.IsAssignableFrom<ObjectResult>(await controller.Approve(higher.Id, default)).StatusCode);
+
+        Assert.Empty(wom.Updates);
+        Assert.Equal("Brassican", player.CurrentRank);
+        Assert.Equal(PromotionStatus.PENDING, higher.Status);
+        Assert.Empty(await db.LifecycleEvents.ToArrayAsync());
+
+        wom.Role = "Captain";
+        Assert.IsType<OkObjectResult>(await controller.Approve(higher.Id, default));
+        Assert.Equal("Captain", player.CurrentRank);
+        Assert.Equal(PromotionStatus.APPROVED, higher.Status);
+        Assert.Empty(wom.Updates);
+        Assert.Equal(2, await db.LifecycleEvents.CountAsync());
+    }
+
     private static async Task AssertOnlyHigherApprovedAsync(TrackerDbContext db, int playerId, int lowerId, int higherId)
     {
         db.ChangeTracker.Clear();
@@ -169,6 +196,11 @@ public sealed class PromotionsControllerTests
     {
         public List<string> Updates { get; } = [];
         public bool Timeout { get; set; }
+        public string Role { get; set; } = "Member";
+        public bool ReadUnavailable { get; set; }
+        public Task<string?> GetMemberRoleFreshAsync(string username, CancellationToken ct) =>
+            ReadUnavailable ? throw new HttpRequestException() : Task.FromResult<string?>(Role);
+
         public Task<WomRoleUpdateResult> UpdateMemberRoleAsync(string username, string role, CancellationToken ct, bool invalidateCache = true)
         {
             Updates.Add(role);

@@ -140,18 +140,6 @@ public sealed class PromotionApprovalService(
         var candidateType = candidate.CandidateType;
         var womRoleBefore = candidate.WomRoleAtEvaluation;
 
-        if (candidateType == PromotionCandidateType.unknown_wom_role)
-        {
-            var resolution = await ResolveUnknownCandidateAsync(candidate, player, ct);
-            if (!resolution.Success)
-            {
-                return resolution.Result!;
-            }
-
-            candidateType = candidate.CandidateType;
-            womRoleBefore = candidate.WomRoleAtEvaluation;
-        }
-
         if (candidateType != RankRules.ClassifyPromotionCandidate(candidate.NewRank, womRoleBefore) ||
             RankRules.RankOrder(womRoleBefore ?? "") > RankRules.RankOrder(candidate.NewRank))
         {
@@ -159,19 +147,49 @@ public sealed class PromotionApprovalService(
                 "The observed Wise Old Man role is higher or inconsistent with this promotion. Review the role separately.");
         }
 
+        // A stored exact match is a local-only decision. Every path that may
+        // change WOM (including retries) must first obtain a current role.
+        var storedMatch = candidateType == PromotionCandidateType.wom_already_at_new_rank;
         WomRoleUpdateResult? womUpdate = null;
-        if (candidateType == PromotionCandidateType.needs_wom_rank_update)
+        if (!storedMatch)
         {
-            womUpdate = await UpdateWomRoleAsync(player.Username, candidate.NewRank, ct);
-            if (!womUpdate.Success)
+            // Share the existing approval budget across the read and possible PUT.
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(WomApprovalTimeout);
+            var observation = await ReadFreshRoleAsync(player.Username, candidateType, timeout.Token, ct);
+            if (observation.Error is not null) return observation.Error;
+
+            womRoleBefore = observation.Role;
+            candidateType = RankRules.ClassifyPromotionCandidate(candidate.NewRank, womRoleBefore);
+            if (candidateType == PromotionCandidateType.unknown_wom_role)
+                return new(false, false, candidate.CandidateType,
+                    "The current Wise Old Man role is missing or protected. Check the roster before approving.");
+            if (RankRules.RankOrder(womRoleBefore ?? "") > RankRules.RankOrder(candidate.NewRank))
+                return new(false, false, candidate.CandidateType,
+                    "Wise Old Man already shows a higher role than this promotion. Review the role separately.");
+
+            // Lifecycle inserts do not require the player's lock. A rename can
+            // become actionable while the fresh roster request is in flight.
+            var rejection = await CheckEligibilityAsync(candidate, player, ct);
+            if (rejection is not null) return new(false, false, candidate.CandidateType, rejection);
+
+            ct.ThrowIfCancellationRequested();
+            if (timeout.IsCancellationRequested) return Unavailable(candidate.CandidateType, "The role check timed out.");
+            if (candidateType == PromotionCandidateType.needs_wom_rank_update)
             {
-                await db.SaveChangesAsync(ct);
-                return new PromotionApprovalResult(
-                    Approved: false,
-                    Retryable: IsRetryableWomFailure(womUpdate),
-                    candidateType,
-                    "Wise Old Man did not accept the required role update. The promotion remains pending and can be retried.",
-                    womUpdate);
+                womUpdate = await wiseOldManClient.UpdateMemberRoleAsync(player.Username, candidate.NewRank, timeout.Token);
+                if (!womUpdate.Success)
+                    return new(false, IsRetryableWomFailure(womUpdate), candidateType,
+                        "Wise Old Man did not confirm the role update. The promotion remains pending. Retry to recheck the role.",
+                        womUpdate);
+            }
+
+            // Resolve legacy unknowns, but keep known evaluation evidence intact.
+            // The action event below records what actually determined this decision.
+            if (candidate.CandidateType == PromotionCandidateType.unknown_wom_role)
+            {
+                candidate.WomRoleAtEvaluation = womRoleBefore;
+                candidate.CandidateType = candidateType;
             }
         }
 
@@ -182,9 +200,9 @@ public sealed class PromotionApprovalService(
             "WOM_RANK_MISMATCH_REQUIRED",
             "WOM_RANK_MISMATCH_IGNORED");
 
-        var details = candidateType == PromotionCandidateType.wom_already_at_new_rank
+        var details = womUpdate?.Details ?? (storedMatch
             ? "Wise Old Man already matched the candidate when it was evaluated; database rank updated without a Wise Old Man request."
-            : womUpdate?.Details ?? "Wise Old Man role update completed.";
+            : "A fresh Wise Old Man check matched the target. Database rank updated without a role write.");
 
         db.LifecycleEvents.Add(new LifecycleEvent
         {
@@ -220,77 +238,30 @@ public sealed class PromotionApprovalService(
             womUpdate ?? new WomRoleUpdateResult(true, 0, details, womRoleBefore, null, null));
     }
 
-    private async Task<(bool Success, PromotionApprovalResult? Result)> ResolveUnknownCandidateAsync(
-        PromotionCandidate candidate,
-        Player player,
-        CancellationToken ct)
+    private async Task<(string? Role, PromotionApprovalResult? Error)> ReadFreshRoleAsync(
+        string username, PromotionCandidateType type, CancellationToken timeout, CancellationToken ct)
     {
         try
         {
-            using var timeout = CreateWomTimeout(ct);
-            var womRole = await wiseOldManClient.GetMemberRoleAsync(player.Username, timeout.Token);
-            if (RankRules.RankOrder(womRole ?? "") > RankRules.RankOrder(candidate.NewRank))
-            {
-                return (false, new PromotionApprovalResult(false, false, candidate.CandidateType,
-                    "The observed Wise Old Man role is higher than this promotion. Review the role separately."));
-            }
-
-            candidate.WomRoleAtEvaluation = NormalizeObservedRole(womRole);
-            candidate.CandidateType = RankRules.ClassifyPromotionCandidate(candidate.NewRank, womRole);
-
-            if (candidate.CandidateType == PromotionCandidateType.unknown_wom_role)
-            {
-                await db.SaveChangesAsync(ct);
-                return (false, new PromotionApprovalResult(
-                    Approved: false,
-                    Retryable: false,
-                    candidate.CandidateType,
-                    "Wise Old Man returned no recognized clan role for this candidate. The promotion remains pending for review."));
-            }
-
-            return (true, null);
+            var role = await wiseOldManClient.GetMemberRoleFreshAsync(username, timeout);
+            return (NormalizeObservedRole(role), null);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            return (false, new PromotionApprovalResult(
-                Approved: false,
-                Retryable: true,
-                candidate.CandidateType,
-                "Wise Old Man did not respond in time. The promotion remains pending and can be retried."));
+            return (null, Unavailable(type, "Wise Old Man did not respond in time."));
         }
         catch (WiseOldManRateLimitException)
         {
-            return (false, new PromotionApprovalResult(
-                Approved: false,
-                Retryable: true,
-                candidate.CandidateType,
-                "Wise Old Man is rate limited. The promotion remains pending and can be retried."));
+            return (null, Unavailable(type, "Wise Old Man is rate limited."));
         }
-        catch (HttpRequestException)
+        catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or NotSupportedException)
         {
-            return (false, new PromotionApprovalResult(
-                Approved: false,
-                Retryable: true,
-                candidate.CandidateType,
-                "Wise Old Man is currently unavailable. The promotion remains pending and can be retried."));
+            return (null, Unavailable(type, "A fresh Wise Old Man role could not be verified."));
         }
     }
 
-    private async Task<WomRoleUpdateResult> UpdateWomRoleAsync(
-        string username,
-        string role,
-        CancellationToken ct)
-    {
-        using var timeout = CreateWomTimeout(ct);
-        return await wiseOldManClient.UpdateMemberRoleAsync(username, role, timeout.Token);
-    }
-
-    private static CancellationTokenSource CreateWomTimeout(CancellationToken ct)
-    {
-        var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(WomApprovalTimeout);
-        return timeout;
-    }
+    private static PromotionApprovalResult Unavailable(PromotionCandidateType type, string reason) =>
+        new(false, true, type, $"{reason} The promotion remains pending and can be retried.");
 
     private static string? NormalizeObservedRole(string? role) =>
         string.IsNullOrWhiteSpace(role) ? null : RankRules.NormalizeRankName(role);

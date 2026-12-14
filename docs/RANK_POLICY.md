@@ -74,8 +74,18 @@ ID) with the current pet value, without changing that snapshot. An open
 rename review involving the player can block approval.
 
 Approval can update Wise Old Man (WOM) as well as local standing. A stored
-observation (`WomRoleAtEvaluation`) is not proof of the live role. An
-approved promotion does not verify an in-game change or a Discord role.
+exact match remains a database-only approval with no WOM request. A stored
+observation (`WomRoleAtEvaluation`) is not permission to overwrite a live
+role. Any approval that might write to WOM, including a retry or a candidate
+with an unknown role, first checks a fresh roster.
+
+- A fresh match needs no role write. Only `Member` or a known lower clan
+  rank permits a promotion write.
+- An unavailable roster, absent member, higher rank, or protected role leaves
+  the promotion pending. Ignoring a mismatch does not authorize a downgrade.
+- The approval event records the role used for the decision. A fresh check
+  and a role write are separate requests, not a conditional update. Neither
+  verifies an in-game change or a Discord role.
 
 ## WOM and legacy values
 

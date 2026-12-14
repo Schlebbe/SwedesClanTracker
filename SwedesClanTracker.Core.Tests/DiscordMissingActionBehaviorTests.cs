@@ -2099,12 +2099,20 @@ public sealed partial class DiscordMissingActionBehaviorTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Stale_promotion_button_does_not_record_an_action_or_offer_a_discord_rank_change(bool legacy)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task Stale_promotion_button_does_not_record_an_action_or_offer_a_discord_rank_change(
+        bool legacy, bool higherWomRole)
     {
         await using var db = CreateDbContext();
         var player = new Player { Username = "Synthetic", CurrentRank = "Captain", EligibleRank = "Captain", Status = PlayerStatus.ACTIVE };
+        if (higherWomRole)
+        {
+            player.CurrentRank = "Brassican";
+            player.EligibleRank = "Commander";
+            player.Snapshots.Add(new PlayerSnapshot { TotalLevel = 2200, Timestamp = DateTimeOffset.UtcNow });
+        }
         var candidate = new PromotionCandidate
         {
             Player = player, OldRank = "Brassican", NewRank = "Commander",
@@ -2120,9 +2128,10 @@ public sealed partial class DiscordMissingActionBehaviorTests
 
         var responses = new List<string>();
         var http = new RecordingHttpClientFactory();
+        var wom = new FakeWiseOldManClient(new Dictionary<string, string?> { [player.Username] = "Captain" });
         await using var provider = new ServiceCollection()
             .AddSingleton(db)
-            .AddSingleton<IPromotionApprovalService>(new PromotionApprovalService(db, new FakeWiseOldManClient()))
+            .AddSingleton<IPromotionApprovalService>(new PromotionApprovalService(db, wom))
             .BuildServiceProvider();
         var worker = CreateWorker(provider, http, new DiscordPromotionBotWorkerTestHooks
         {
@@ -2135,11 +2144,11 @@ public sealed partial class DiscordMissingActionBehaviorTests
 
         await InvokeHandlerAsync(worker, "ProcessButtonActionAsync", CreateComponent(), ["promo", "approve", candidate.Id.ToString()]);
 
-        Assert.Contains("upward promotion", Assert.Single(responses), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(higherWomRole ? "higher" : "upward promotion", Assert.Single(responses), StringComparison.OrdinalIgnoreCase);
         Assert.Equal(0, http.RequestCount);
         Assert.False(db.ChangeTracker.HasChanges());
         db.ChangeTracker.Clear();
-        Assert.Equal("Captain", (await db.Players.SingleAsync()).CurrentRank);
+        Assert.Equal(higherWomRole ? "Brassican" : "Captain", (await db.Players.SingleAsync()).CurrentRank);
         Assert.Equal(PromotionStatus.PENDING, (await db.PromotionCandidates.SingleAsync()).Status);
         Assert.Equal(metadata, (await db.LifecycleEvents.SingleAsync()).MetadataJson);
     }

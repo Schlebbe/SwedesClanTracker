@@ -95,6 +95,7 @@ public class PostgresRegressionTests
 
         Assert.True((await a).Approved);
         Assert.False((await b).Approved);
+        Assert.Equal(1, wom.Reads);
         Assert.Equal(1, wom.Writes);
         await using var check = await cluster.OpenAsync();
         Assert.Equal("Commander", (await check.Players.SingleAsync()).CurrentRank);
@@ -108,7 +109,14 @@ public class PostgresRegressionTests
     {
         public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int Reads;
         public int Writes;
+
+        public Task<string?> GetMemberRoleFreshAsync(string username, CancellationToken ct)
+        {
+            Interlocked.Increment(ref Reads);
+            return Task.FromResult<string?>("Brassican");
+        }
 
         public async Task<WomRoleUpdateResult> UpdateMemberRoleAsync(
             string username, string role, CancellationToken ct, bool invalidateCache = true)

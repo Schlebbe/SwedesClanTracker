@@ -136,6 +136,7 @@ public sealed class PromotionApprovalServiceTests
         var result = await service.ApproveAsync(candidate, player, "tester", "web", CancellationToken.None);
 
         Assert.False(result.Approved);
+        Assert.Equal(observed is null ? 1 : 0, wom.GetMemberRoleCalls);
         Assert.Equal(0, wom.UpdateMemberRoleCalls);
         Assert.Equal("Brassican", player.CurrentRank);
         Assert.Equal(PromotionStatus.PENDING, candidate.Status);
@@ -187,24 +188,143 @@ public sealed class PromotionApprovalServiceTests
             x.MetadataJson.Contains("\"Skipped\":true", StringComparison.Ordinal));
     }
 
-    [Fact]
-    public async Task Known_wom_update_approval_sends_direct_put_without_role_lookup()
+    [Theory]
+    [InlineData("Member", "brassican")]
+    [InlineData("Brassican", "member")]
+    [InlineData(null, "Member")]
+    public async Task Approval_checks_a_fresh_lower_role_once_and_audits_the_actual_pre_write_role(
+        string? stored, string current)
     {
         await using var db = CreateDbContext();
-        var (player, candidate) = AddPromotion(db, PromotionCandidateType.needs_wom_rank_update, "Member");
-        var wom = new FakeWiseOldManClient
-        {
-            UpdateResult = new WomRoleUpdateResult(true, 200, "updated", "Commander", 123, "Gynofobi")
-        };
+        var (player, candidate) = AddPromotion(db, RankRules.ClassifyPromotionCandidate("Commander", stored), stored);
+        var wom = new FakeWiseOldManClient { Role = current };
         var service = new PromotionApprovalService(db, wom);
 
-        var result = await service.ApproveAsync(candidate, player, "tester", "test", CancellationToken.None);
+        var result = await service.ApproveAsync(candidate, player, "tester", "test", default);
 
         Assert.True(result.Approved);
-        Assert.Equal(0, wom.GetMemberRoleCalls);
+        Assert.Equal(1, wom.GetMemberRoleCalls);
         Assert.Equal(1, wom.UpdateMemberRoleCalls);
         Assert.Equal(PromotionStatus.APPROVED, candidate.Status);
         Assert.Equal("Commander", player.CurrentRank);
+        Assert.Equal(stored ?? current, candidate.WomRoleAtEvaluation);
+        var applied = await db.LifecycleEvents.AsNoTracking().SingleAsync();
+        Assert.True(LifecycleMetadataMatcher.HasStringProperty(applied.MetadataJson, "PreviousWomRole", current));
+        Assert.Contains("\"Skipped\":false", applied.MetadataJson);
+    }
+
+    [Theory]
+    [InlineData("Captain", false)]
+    [InlineData("Captain", true)]
+    [InlineData("Recruit", false)]
+    [InlineData("Imp", false)]
+    [InlineData("unrecognized", false)]
+    [InlineData(" ", false)]
+    [InlineData(null, false)]
+    public async Task Fresh_higher_special_or_absent_role_blocks_the_put_even_for_an_ignored_mismatch(
+        string? current, bool ignored)
+    {
+        await using var db = CreateDbContext();
+        var (player, candidate) = AddPromotion(db, PromotionCandidateType.needs_wom_rank_update, "Member");
+        var mismatch = new LifecycleEvent
+        {
+            PlayerId = player.Id,
+            EventType = ignored ? "WOM_RANK_MISMATCH_IGNORED" : "WOM_RANK_MISMATCH_REQUIRED"
+        };
+        db.Add(mismatch);
+        await db.SaveChangesAsync();
+        var wom = new FakeWiseOldManClient { Role = current };
+        var service = new PromotionApprovalService(db, wom);
+
+        var result = await service.ApproveAsync(candidate, player, "tester", "discord", default,
+            _ => Assert.Fail("A blocked promotion must not mark the Discord card handled."));
+
+        Assert.False(result.Approved);
+        Assert.False(result.Retryable);
+        Assert.Equal(1, wom.GetMemberRoleCalls);
+        Assert.Equal(0, wom.UpdateMemberRoleCalls);
+        Assert.False(db.ChangeTracker.HasChanges());
+        db.ChangeTracker.Clear();
+        var pending = await db.PromotionCandidates.SingleAsync();
+        Assert.Equal(PromotionStatus.PENDING, pending.Status);
+        Assert.Equal("Member", pending.WomRoleAtEvaluation);
+        Assert.Equal("Brassican", (await db.Players.SingleAsync()).CurrentRank);
+        Assert.Equal("OPEN", (await db.LifecycleEvents.SingleAsync()).Status);
+    }
+
+    [Theory]
+    [InlineData("timeout")]
+    [InlineData("invalidated")]
+    [InlineData("unsupported")]
+    public async Task Failed_fresh_read_is_not_authorization_to_use_the_stored_lower_role(string failure)
+    {
+        await using var db = CreateDbContext();
+        var (player, candidate) = AddPromotion(db, PromotionCandidateType.needs_wom_rank_update, "Brassican");
+        var wom = new FakeWiseOldManClient
+        {
+            GetMemberRoleException = failure switch
+            {
+                "timeout" => new TaskCanceledException(),
+                "invalidated" => new InvalidOperationException(),
+                _ => new NotSupportedException()
+            }
+        };
+        var service = new PromotionApprovalService(db, wom);
+        var result = await service.ApproveAsync(candidate, player, "tester", "web", default);
+
+        Assert.False(result.Approved);
+        Assert.True(result.Retryable);
+        Assert.Equal(1, wom.GetMemberRoleCalls);
+        Assert.Equal(0, wom.UpdateMemberRoleCalls);
+        Assert.Equal(PromotionStatus.PENDING, candidate.Status);
+        Assert.Equal("Brassican", player.CurrentRank);
+        Assert.False(db.ChangeTracker.HasChanges());
+        Assert.Empty(await db.LifecycleEvents.ToArrayAsync());
+    }
+
+    [Fact]
+    public async Task Caller_cancellation_during_a_role_read_is_not_a_retryable_provider_failure()
+    {
+        await using var db = CreateDbContext();
+        var (player, candidate) = AddPromotion(db, PromotionCandidateType.needs_wom_rank_update, "Member");
+        using var request = new CancellationTokenSource();
+        var wom = new FakeWiseOldManClient
+        {
+            OnFreshRead = request.Cancel,
+            GetMemberRoleException = new OperationCanceledException(request.Token)
+        };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            new PromotionApprovalService(db, wom).ApproveAsync(candidate, player, "tester", "web", request.Token));
+
+        Assert.Equal(0, wom.UpdateMemberRoleCalls);
+        Assert.False(db.ChangeTracker.HasChanges());
+        Assert.Empty(await db.LifecycleEvents.ToArrayAsync());
+    }
+
+    [Fact]
+    public async Task A_new_rename_review_during_the_fresh_read_blocks_the_role_write()
+    {
+        var options = new DbContextOptionsBuilder<TrackerDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new TrackerDbContext(options);
+        var (player, candidate) = AddPromotion(db, PromotionCandidateType.needs_wom_rank_update, "Member");
+        var wom = new FakeWiseOldManClient
+        {
+            OnFreshRead = () =>
+            {
+                using var other = new TrackerDbContext(options);
+                other.Add(new LifecycleEvent { PlayerId = player.Id, EventType = "MERGE_ACTION_REQUIRED" });
+                other.SaveChanges();
+            }
+        };
+        var result = await new PromotionApprovalService(db, wom).ApproveAsync(candidate, player, "tester", "web", default);
+
+        Assert.False(result.Approved);
+        Assert.Contains("rename review", result.Details);
+        Assert.Equal(0, wom.UpdateMemberRoleCalls);
+        Assert.Equal(PromotionStatus.PENDING, candidate.Status);
+        Assert.Equal("Brassican", player.CurrentRank);
+        Assert.Equal("MERGE_ACTION_REQUIRED", (await db.LifecycleEvents.SingleAsync()).EventType);
     }
 
     [Fact]
@@ -239,10 +359,25 @@ public sealed class PromotionApprovalServiceTests
 
         Assert.False(result.Approved);
         Assert.True(result.Retryable);
-        Assert.Equal(0, wom.GetMemberRoleCalls);
+        Assert.Equal(1, wom.GetMemberRoleCalls);
         Assert.Equal(1, wom.UpdateMemberRoleCalls);
         Assert.Equal(PromotionStatus.PENDING, candidate.Status);
         Assert.Equal("Brassican", player.CurrentRank);
+        Assert.Empty(await db.LifecycleEvents.ToArrayAsync());
+
+        // The timed-out PUT may have succeeded externally. A retry must not repeat it.
+        wom.Role = "Commander";
+        var retry = await service.ApproveAsync(candidate, player, "tester", "test", default);
+        Assert.True(retry.Approved);
+        Assert.Equal(PromotionCandidateType.wom_already_at_new_rank, retry.CandidateType);
+        Assert.Equal(2, wom.GetMemberRoleCalls);
+        Assert.Equal(1, wom.UpdateMemberRoleCalls);
+        Assert.Equal("Commander", player.CurrentRank);
+        Assert.Equal("Member", candidate.WomRoleAtEvaluation);
+        var applied = await db.LifecycleEvents.AsNoTracking().SingleAsync();
+        Assert.True(LifecycleMetadataMatcher.HasStringProperty(applied.MetadataJson, "PreviousWomRole", "Commander"));
+        Assert.Contains("\"Skipped\":true", applied.MetadataJson);
+        Assert.DoesNotContain("without a Wise Old Man request", retry.Details);
     }
 
     [Fact]
@@ -366,7 +501,8 @@ public sealed class PromotionApprovalServiceTests
 
     private sealed class FakeWiseOldManClient : IWiseOldManClient
     {
-        public string? Role { get; init; }
+        public string? Role { get; set; } = "Member";
+        public Action? OnFreshRead { get; init; }
         public Exception? GetMemberRoleException { get; init; }
         public WomRoleUpdateResult UpdateResult { get; init; } = new(true, 200, "updated", "Commander", null, null);
         public int GetMemberRoleCalls { get; private set; }
@@ -375,6 +511,13 @@ public sealed class PromotionApprovalServiceTests
         public Task<string?> GetMemberRoleAsync(string username, CancellationToken ct)
         {
             GetMemberRoleCalls++;
+            return Task.FromResult<string?>("Member"); // A passive lookup can return a stale lower role.
+        }
+
+        public Task<string?> GetMemberRoleFreshAsync(string username, CancellationToken ct)
+        {
+            GetMemberRoleCalls++;
+            OnFreshRead?.Invoke();
             if (GetMemberRoleException is not null)
             {
                 return Task.FromException<string?>(GetMemberRoleException);
