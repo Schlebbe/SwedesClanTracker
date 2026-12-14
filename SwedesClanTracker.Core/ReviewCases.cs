@@ -85,11 +85,16 @@ public sealed class ReviewCases
 {
     public const string Stale = "This review changed or is no longer actionable. Refresh the queue or use the latest Discord card after the next scan. If no current review appears, check for conflicting evidence.";
     public const string ChangedDuringRequest = "The review changed during a provider request. No decision was saved. Check provider membership and reopen the review.";
-    internal static readonly string[] DecisionTypes =
+    private static readonly string[] DecisionTypes =
     [
         "NEW_PLAYER", "DISCORD_MARK_RENAME_SUSPECT", "MISSING_IN_ROSTER", "TEMPLE_MISSING_ACTION_REQUIRED",
         "WOM_MISSING_ACTION_REQUIRED", "MERGE_SUGGESTED", "MERGE_ACTION_REQUIRED",
         TempleNameChangeReviewEventTypes.Required
+    ];
+    internal static readonly string[] SyncTypes =
+    [
+        .. DecisionTypes, "WOM_RANK_MISMATCH_REQUIRED", "WOM_RANK_MISMATCH_IGNORED",
+        "WOM_ONLY_ACTION_REQUIRED", "WOM_ONLY_IGNORED", PlayerSnapshotContaminationGuard.EventType
     ];
     private readonly Dictionary<int, ReviewIdentity> players;
     private readonly ILookup<string, ReviewIdentity> byName;
@@ -285,6 +290,33 @@ public sealed class ReviewCases
     // 128 bits leaves room for action + IDs in Discord's 100-character custom IDs.
     public static string Fingerprint(object evidence) =>
         Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(evidence)).AsSpan(0, 16));
+
+    // Sync never waits behind a manual review's provider call. The caller
+    // must keep its short transaction through the outcome save. Acquire player
+    // rows in the decision order, then skip owners with a busy case row too.
+    public static async Task<Dictionary<int, Player>> LockAvailableForSyncAsync(
+        TrackerDbContext db, int[] ids, CancellationToken ct)
+    {
+        if (!db.Database.IsNpgsql())
+            return await db.Players.AsNoTracking().Where(p => ids.Contains(p.Id)).ToDictionaryAsync(p => p.Id, ct);
+        if (db.Database.CurrentTransaction is null)
+            throw new InvalidOperationException("Sync locks require an active transaction.");
+
+        var live = await db.Players.FromSqlInterpolated($"""
+            SELECT * FROM "Players" WHERE "Id" = ANY ({ids}) ORDER BY "Id" FOR UPDATE SKIP LOCKED
+            """).AsNoTracking().ToDictionaryAsync(p => p.Id, ct);
+        var locked = live.Keys.ToArray();
+        var busyOwners = await db.Database.SqlQuery<int>($"""
+            WITH available AS (
+                SELECT "Id" FROM "LifecycleEvents" WHERE "PlayerId" = ANY ({locked})
+                AND "Status" = 'OPEN' AND "EventType" = ANY ({SyncTypes}) ORDER BY "Id" FOR UPDATE SKIP LOCKED
+            )
+            SELECT DISTINCT "PlayerId" AS "Value" FROM "LifecycleEvents" WHERE "PlayerId" = ANY ({locked})
+            AND "Status" = 'OPEN' AND "EventType" = ANY ({SyncTypes}) AND "Id" NOT IN (SELECT "Id" FROM available)
+            """).ToListAsync(ct);
+        foreach (var id in busyOwners) live.Remove(id);
+        return live;
+    }
 
     // Serialize competing API and Discord decisions on these players only. Callers
     // must read the authoritative case AFTER acquiring the locks, before any provider

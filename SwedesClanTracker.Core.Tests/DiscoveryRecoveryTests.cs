@@ -80,6 +80,52 @@ public sealed partial class DiscordMissingActionBehaviorTests
     }
 
     [Postgres.PostgresFact]
+    public async Task Postgres_busy_deferred_discovery_preserves_requirement_and_allows_unrelated_recovery()
+    {
+        await using var cluster = new Postgres.DisposablePostgres();
+        await cluster.StartAsync();
+        await using var admin = await cluster.OpenAsync();
+        await admin.Database.MigrateAsync();
+        var discovery = new TrackerSyncService(admin, new FakeTempleRoster(["New Name"]), new FakeWiseOldManClient());
+        var id = Assert.Single(await discovery.SyncRosterAndQueueAsync(default));
+        admin.ChangeTracker.Clear();
+        await discovery.SyncRosterAndQueueAsync(default); // Defer this genuine discovery while WOM is missing.
+        admin.ChangeTracker.Clear();
+        var before = await admin.Players.AsNoTracking().SingleAsync();
+        var required = await admin.LifecycleEvents.AsNoTracking().SingleAsync(e =>
+            e.PlayerId == id && e.EventType == "WOM_MISSING_ACTION_REQUIRED" && e.Status == "OPEN");
+        Assert.True(DeferredDiscovery.IsMarker(required));
+        var free = new Player { Username = "Normal", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        admin.Add(free);
+        await admin.SaveChangesAsync();
+
+        await using var roster = await cluster.OpenAsync();
+        var service = new TrackerSyncService(roster, new FakeTempleRoster(["New Name", "Normal"]),
+            new FakeWiseOldManClient(new Dictionary<string, string?> { ["New Name"] = "Brassican", ["Normal"] = "Brassican" }));
+        await using (var held = await ReviewCases.LockAsync(admin, default, id))
+        {
+            Assert.NotNull(held);
+            Assert.Equal([free.Id], await service.SyncRosterAndQueueAsync(default));
+            var saved = await admin.Players.AsNoTracking().ToDictionaryAsync(p => p.Id);
+            Assert.Equal(PlayerStatus.ACTIVE, saved[free.Id].Status);
+            Assert.NotEqual(default, saved[free.Id].LastSeen);
+            Assert.Equal(PlayerStatus.MISSING_PENDING_REVIEW, saved[id].Status);
+            Assert.Equal(before.LastSeen, saved[id].LastSeen);
+            var open = await admin.LifecycleEvents.AsNoTracking().SingleAsync(e => e.PlayerId == id && e.Status == "OPEN");
+            Assert.Equal(required.Id, open.Id);
+            Assert.Equal(required.MetadataJson, open.MetadataJson);
+        }
+
+        // A later unlocked pass must consume that same requirement exactly once.
+        roster.ChangeTracker.Clear();
+        Assert.Contains(id, await service.SyncRosterAndQueueAsync(default));
+        Assert.Equal("DONE", (await admin.LifecycleEvents.AsNoTracking().SingleAsync(e => e.Id == required.Id)).Status);
+        var recheck = await admin.LifecycleEvents.AsNoTracking().SingleAsync(e => e.PlayerId == id &&
+            e.EventType == RenameReviewEventTypes.RecheckRequested && e.Status == "OPEN");
+        Assert.Equal(required.MetadataJson, recheck.MetadataJson);
+    }
+
+    [Postgres.PostgresFact]
     public async Task Postgres_discovery_abort_during_last_WOM_read_wins_and_player_is_locked_through_save()
     {
         await using var cluster = new Postgres.DisposablePostgres();

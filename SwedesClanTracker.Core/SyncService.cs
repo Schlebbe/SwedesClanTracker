@@ -217,10 +217,11 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
             ct);
 
         await using var commit = db.Database.IsNpgsql() ? await db.Database.BeginTransactionAsync(ct) : null;
-        var stale = await evidence.DiscardSupersededAsync(db, observed, discoveredPlayers, ct);
-        queue.RemoveAll(stale.Contains);
-        discoveredPlayers.RemoveAll(p => stale.Contains(p.Id));
-        if (recoveries.Any(x => stale.Contains(x.Player.Id)))
+        var (discarded, busy) = await evidence.DiscardSupersededAsync(db, observed, discoveredPlayers, ct);
+        queue.RemoveAll(discarded.Contains);
+        discoveredPlayers.RemoveAll(p => discarded.Contains(p.Id));
+        recoveries.RemoveAll(x => busy.Contains(x.Player.Id));
+        if (recoveries.Any(x => discarded.Contains(x.Player.Id)))
             throw new DbUpdateConcurrencyException("WOM discovery changed during roster recovery. Retry the roster.");
         if (recoveries.Count > 0) await DeferredDiscovery.RestoreRosterAsync(db, recoveries, now, ct);
         await db.SaveChangesAsync(ct);

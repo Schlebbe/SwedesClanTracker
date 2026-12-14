@@ -129,6 +129,9 @@ public class TrackerWorker(
         attempted.IntersectWith(ids);
         if (pending.Count == 0) return;
 
+        var playerIds = pending.Select(e => e.PlayerId).Distinct().ToArray();
+        var lastSeen = await db.Players.AsNoTracking().Where(p => playerIds.Contains(p.Id))
+            .ToDictionaryAsync(p => p.Id, p => p.LastSeen, ct);
         var before = await ReviewCases.ReadAsync(db, ct);
         var roster = (await templeClient.GetRosterAsync(ct))
             .Select(UsernameRules.NormalizeUsername).Where(name => name.Length > 0)
@@ -136,13 +139,16 @@ public class TrackerWorker(
 
         // A transfer can keep the request ID, and a removal can keep the
         // player ID. Check both ownership and the same episode after I/O.
-        var playerIds = pending.Select(e => e.PlayerId).Distinct().ToArray();
-        await using var decision = await ReviewCases.LockAsync(db, ct, playerIds);
+        await using var decision = db.Database.IsNpgsql() ? await db.Database.BeginTransactionAsync(ct) : null;
+        var available = await ReviewCases.LockAvailableForSyncAsync(db, playerIds, ct);
         var current = await ReviewCases.ReadAsync(db, ct);
         var players = await db.Players.Where(p => playerIds.Contains(p.Id)).ToDictionaryAsync(p => p.Id, ct);
         // Decide once per player, before an earlier request in this same
         // batch can stage that player's transition to MISSING.
-        var owners = players.Values.Select(p => new ReviewIdentity(p.Id, p.Username, p.Status))
+        var owners = players.Values
+            .Where(p => available.TryGetValue(p.Id, out var live) && lastSeen.TryGetValue(p.Id, out var seen) &&
+                live.LastSeen == seen)
+            .Select(p => new ReviewIdentity(p.Id, p.Username, p.Status))
             .Where(p => current.HasSameSyncEvidence(before, p)).ToDictionary(p => p.Id);
         var requests = await db.LifecycleEvents.Where(e => ids.Contains(e.Id) &&
             e.EventType == "PRIORITY_UPDATE_REQUEST" && e.Status == "OPEN").ToDictionaryAsync(e => e.Id, ct);
@@ -151,7 +157,7 @@ public class TrackerWorker(
             if (!requests.TryGetValue(item.Id, out var req) || req.PlayerId != item.PlayerId) continue;
             if (!players.TryGetValue(item.PlayerId, out var player))
             {
-                if (before.Get(item.PlayerId) is null) req.Status = "DONE";
+                if (!lastSeen.ContainsKey(item.PlayerId)) req.Status = "DONE";
                 continue;
             }
             if (!owners.TryGetValue(item.PlayerId, out var owner)) continue;
