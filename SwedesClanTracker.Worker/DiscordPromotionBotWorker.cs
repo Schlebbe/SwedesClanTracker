@@ -14,7 +14,7 @@ using SwedesClanTracker.Core;
 
 namespace SwedesClanTracker.Worker;
 
-public class DiscordPromotionBotWorker(
+public partial class DiscordPromotionBotWorker(
     IServiceScopeFactory scopeFactory,
     IConfiguration configuration,
     IHttpClientFactory httpClientFactory,
@@ -798,10 +798,7 @@ public class DiscordPromotionBotWorker(
             var showIgnored = new SlashCommandBuilder()
                 .WithName("show-ignored")
                 .WithDescription("Show all currently ignored players for WOM-only and WOM rank mismatch.");
-            var requeueReviewCard = new SlashCommandBuilder()
-                .WithName("requeue-review-card")
-                .WithDescription("Force requeue of review Discord card(s) for a player.")
-                .AddOption("player", ApplicationCommandOptionType.String, "Player username", isRequired: true);
+            var requeueReviewCard = BuildRequeueCommand();
             var setPets = new SlashCommandBuilder()
                 .WithName("set-pets")
                 .WithDescription("Manually set a player's pet count override.")
@@ -3187,14 +3184,21 @@ public class DiscordPromotionBotWorker(
             return;
         }
 
+        var latest = await LatestReviewPostAsync(db, requiredEvent, "WOM_ONLY_DISCORD_POSTED", default);
+        if (latest is null || WasRequeued(latest) ||
+            !MetadataUlongEquals(latest.MetadataJson, "ChannelId", component.Channel.Id) ||
+            !MetadataUlongEquals(latest.MetadataJson, "DiscordMessageId", component.Message.Id))
+        {
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
+            return;
+        }
+
         var metadata = ReadLifecycleMetadata(requiredEvent.MetadataJson);
         var username = PickLifecycleValue(metadata, "Username", "Player");
         var actualWomRole = PickLifecycleValue(metadata, "ActualWomRole") ?? "Unknown";
         if (string.IsNullOrWhiteSpace(username))
         {
-            requiredEvent.Status = "DONE";
-            await db.SaveChangesAsync();
-            await RespondToComponentAsync(component, "This alert is malformed and was closed.", ephemeral: true);
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
             return;
         }
 
@@ -3214,6 +3218,14 @@ public class DiscordPromotionBotWorker(
         if (renameDetection is not null)
         {
             await BlockSensitiveActionForRenameAsync(db, component, renameDetection, requiredEvent.PlayerId, CancellationToken.None);
+            return;
+        }
+
+        var (current, transaction) = await LockReviewSlotAsync(db, requiredEvent, latest.EventType, latest, default);
+        await using var tx = transaction;
+        if (!current)
+        {
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
             return;
         }
 
@@ -3294,6 +3306,7 @@ public class DiscordPromotionBotWorker(
             });
 
         await db.SaveChangesAsync();
+        if (tx is not null) await tx.CommitAsync();
     }
 
     private sealed record PendingTempleRename(LifecycleEvent Required, TempleNameChangeDetection Detection,
@@ -3665,7 +3678,7 @@ public class DiscordPromotionBotWorker(
 
         // A roster scan may replace the role on the same open row. Read both
         // sides under the same locks used for other review decisions.
-        await using var tx = syncing && db.Database.IsNpgsql()
+        await using var tx = db.Database.IsNpgsql()
             ? await db.Database.BeginTransactionAsync() : null;
         async Task RejectAsync(string message)
         {
@@ -3705,13 +3718,15 @@ public class DiscordPromotionBotWorker(
             .ToListAsync();
         var clickedPostedEvent = FindLifecycleEventByDiscordMessageId(postedEvents, component.Message.Id);
         var latestPostedEvent = postedEvents.FirstOrDefault();
-        var isLegacyStaleClick = requiredEventId is null &&
-            latestPostedEvent is not null &&
-            clickedPostedEvent?.Id != latestPostedEvent.Id;
-
-        var matchingOpenMismatches = requiredEventId.HasValue
-            ? openMismatches.Where(x => x.Id == requiredEventId.Value).ToList()
-            : isLegacyStaleClick ? [] : openMismatches;
+        if (requiredEventId is null || clickedPostedEvent is null || clickedPostedEvent != latestPostedEvent ||
+            WasRequeued(clickedPostedEvent) ||
+            ExtractInt(clickedPostedEvent.MetadataJson, "RequiredEventId") != requiredEventId ||
+            ExtractUlong(clickedPostedEvent.MetadataJson, "ChannelId") != component.Channel.Id)
+        {
+            await RejectAsync(ReviewCases.Stale);
+            return;
+        }
+        var matchingOpenMismatches = openMismatches.Where(x => x.Id == requiredEventId.Value).ToList();
 
         if (!DiscordPromotionInteractionRules.ShouldApplyWomRankMismatchAction(matchingOpenMismatches.Count > 0))
         {
@@ -3738,10 +3753,6 @@ public class DiscordPromotionBotWorker(
         {
             if (requiredEventId is not int id || player is null ||
                 GetWomRankImport(player, id, metadata) is not { } import || import.Version != parts[4] ||
-                clickedPostedEvent is null || clickedPostedEvent != latestPostedEvent ||
-                ExtractInt(clickedPostedEvent.MetadataJson, "RequiredEventId") != id ||
-                ExtractUlong(clickedPostedEvent.MetadataJson, "ChannelId") != component.Channel.Id ||
-                WasRequeued(clickedPostedEvent) ||
                 GetWomRankImport(player, id, ReadLifecycleMetadata(clickedPostedEvent.MetadataJson)) != import)
             {
                 await RejectAsync(ReviewCases.Stale);
@@ -4087,6 +4098,9 @@ public class DiscordPromotionBotWorker(
                 return (PostedMessageLookupState.Unknown, null, channelId, messageId);
             }
 
+            if (requireConfirmedMissing && (postedChannel.Id != parsedChannelId ||
+                (postedChannel is IGuildChannel guild && _options.GuildId != 0 && guild.GuildId != _options.GuildId)))
+                return (PostedMessageLookupState.Malformed, null, channelId, messageId);
             var existingMessage = await postedChannel.GetMessageAsync(parsedMessageId);
             if (requireConfirmedMissing && (postedChannel.Id != parsedChannelId ||
                 (existingMessage is not null && (existingMessage.Id != parsedMessageId || existingMessage is not IUserMessage))))
@@ -4097,6 +4111,11 @@ public class DiscordPromotionBotWorker(
             {
                 return (PostedMessageLookupState.Found, userMessage, channelId, messageId);
             }
+            // Discord.Net can map a 404 to null even when the channel disappeared.
+            // A stale gateway entry alone isn't proof that just the message is gone.
+            if (requireConfirmedMissing && testHooks?.ResolveMessageChannelAsync is null &&
+                await _client!.Rest.GetChannelAsync(parsedChannelId, RecoveryRequest(default)) is null)
+                return (PostedMessageLookupState.Unknown, null, channelId, messageId);
             return (PostedMessageLookupState.Missing, null, channelId, messageId);
         }
         catch (Discord.Net.HttpException ex) when (requireConfirmedMissing
@@ -6481,7 +6500,7 @@ public class DiscordPromotionBotWorker(
 
             var postedEvent = await db.LifecycleEvents
                 .Where(x => x.EventType == "TEMPLE_MISSING_DISCORD_POSTED" && x.PlayerId == ev.PlayerId)
-                .OrderByDescending(x => x.CreatedAt)
+                .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
                 .FirstOrDefaultAsync(ct);
             if (postedEvent is not null)
             {
@@ -6514,7 +6533,8 @@ public class DiscordPromotionBotWorker(
                 }
                 if (lookupState == PostedMessageLookupState.Found && liveDiscordMessage is not null)
                 {
-                    if (ShouldSkipMessagePatch(liveDiscordMessage.Id, renderFingerprint))
+                    if (!MetadataStringEquals(postedEvent.MetadataJson, "RefreshRequested", "true") &&
+                        ShouldSkipMessagePatch(liveDiscordMessage.Id, renderFingerprint))
                     {
                         continue;
                     }
@@ -6541,8 +6561,9 @@ public class DiscordPromotionBotWorker(
             if (lease is null) continue;
             try
             {
-                await db.Entry(ev).ReloadAsync(ct);
-                if (ev.Status != "OPEN") continue;
+                var (current, transaction) = await LockReviewSlotAsync(db, ev, "TEMPLE_MISSING_DISCORD_POSTED", postedEvent, ct);
+                await using var tx = transaction;
+                if (!current || !await review.IsCurrentAsync(db, ct)) continue;
 
                 var msg = await channel.SendMessageAsync(embed: embed, components: buttons.Build());
             logger.LogInformation(
@@ -6557,6 +6578,8 @@ public class DiscordPromotionBotWorker(
                 CreatedAt = DateTimeOffset.UtcNow
             });
             RecordMessagePatched(msg.Id, renderFingerprint);
+                await db.SaveChangesAsync(ct);
+                if (tx is not null) await tx.CommitAsync(ct);
             }
             finally
             {
@@ -6724,7 +6747,7 @@ public class DiscordPromotionBotWorker(
 
             var postedEvent = await db.LifecycleEvents
                 .Where(x => x.EventType == "WOM_MISSING_DISCORD_POSTED" && x.PlayerId == ev.PlayerId)
-                .OrderByDescending(x => x.CreatedAt)
+                .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
                 .FirstOrDefaultAsync(ct);
             if (postedEvent is not null)
             {
@@ -6757,7 +6780,8 @@ public class DiscordPromotionBotWorker(
                 }
                 if (lookupState == PostedMessageLookupState.Found && liveDiscordMessage is not null)
                 {
-                    if (ShouldSkipMessagePatch(liveDiscordMessage.Id, renderFingerprint))
+                    if (!MetadataStringEquals(postedEvent.MetadataJson, "RefreshRequested", "true") &&
+                        ShouldSkipMessagePatch(liveDiscordMessage.Id, renderFingerprint))
                     {
                         continue;
                     }
@@ -6784,8 +6808,9 @@ public class DiscordPromotionBotWorker(
             if (lease is null) continue;
             try
             {
-                await db.Entry(ev).ReloadAsync(ct);
-                if (ev.Status != "OPEN") continue;
+                var (current, transaction) = await LockReviewSlotAsync(db, ev, "WOM_MISSING_DISCORD_POSTED", postedEvent, ct);
+                await using var tx = transaction;
+                if (!current || !await review.IsCurrentAsync(db, ct)) continue;
 
                 var msg = await channel.SendMessageAsync(embed: embed, components: buttons.Build());
             db.LifecycleEvents.Add(new LifecycleEvent
@@ -6797,6 +6822,8 @@ public class DiscordPromotionBotWorker(
                 CreatedAt = DateTimeOffset.UtcNow
             });
             RecordMessagePatched(msg.Id, renderFingerprint);
+                await db.SaveChangesAsync(ct);
+                if (tx is not null) await tx.CommitAsync(ct);
             }
             finally
             {
@@ -6927,7 +6954,7 @@ public class DiscordPromotionBotWorker(
         var ignoredUsernames = await ReadOpenWomOnlyIgnoredUsernamesAsync(db, ct);
         var posted = await db.LifecycleEvents
             .Where(x => x.EventType == "WOM_ONLY_DISCORD_POSTED")
-            .OrderByDescending(x => x.CreatedAt)
+            .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
             .ToListAsync(ct);
         var seenUsernames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -7023,7 +7050,8 @@ public class DiscordPromotionBotWorker(
                 }
                 if (lookupState == PostedMessageLookupState.Found && liveDiscordMessage is not null)
                 {
-                    if (ShouldSkipMessagePatch(liveDiscordMessage.Id, renderFingerprint))
+                    if (!MetadataStringEquals(latestPostedEvent.MetadataJson, "RefreshRequested", "true") &&
+                        ShouldSkipMessagePatch(liveDiscordMessage.Id, renderFingerprint))
                     {
                         continue;
                     }
@@ -7050,8 +7078,9 @@ public class DiscordPromotionBotWorker(
             if (lease is null) continue;
             try
             {
-                await db.Entry(ev).ReloadAsync(ct);
-                if (ev.Status != "OPEN") continue;
+                var (current, transaction) = await LockReviewSlotAsync(db, ev, "WOM_ONLY_DISCORD_POSTED", latestPostedEvent, ct);
+                await using var tx = transaction;
+                if (!current) continue;
 
                 var msg = await channel.SendMessageAsync(
                     embed: BuildWomOnlyRequiredEmbed(normalizedUsername, womRole),
@@ -7074,6 +7103,8 @@ public class DiscordPromotionBotWorker(
                     CreatedAt = DateTimeOffset.UtcNow
                 });
                 RecordMessagePatched(msg.Id, renderFingerprint);
+                await db.SaveChangesAsync(ct);
+                if (tx is not null) await tx.CommitAsync(ct);
             }
             finally
             {
@@ -7215,7 +7246,8 @@ public class DiscordPromotionBotWorker(
                 {
                     // Discord may have accepted the patch before our database save failed.
                     // Retry until the stored evidence catches up with the clickable card.
-                    if (ShouldSkipMessagePatch(liveDiscordMessage.Id, renderFingerprint) &&
+                    if (!MetadataStringEquals(postedEvent.MetadataJson, "RefreshRequested", "true") &&
+                        ShouldSkipMessagePatch(liveDiscordMessage.Id, renderFingerprint) &&
                         MetadataStringEquals(postedEvent.MetadataJson, "RenderFingerprint", renderFingerprint))
                     {
                         continue;
@@ -7288,8 +7320,9 @@ public class DiscordPromotionBotWorker(
             if (lease is null) continue;
             try
             {
-                await db.Entry(ev).ReloadAsync(ct);
-                if (ev.Status != "OPEN") continue;
+                var (current, transaction) = await LockReviewSlotAsync(db, ev, "WOM_RANK_MISMATCH_DISCORD_POSTED", postedEvent, ct);
+                await using var tx = transaction;
+                if (!current) continue;
 
                 var msg = await channel.SendMessageAsync(embed: embed, components: components);
                 db.LifecycleEvents.Add(new LifecycleEvent
@@ -7311,6 +7344,8 @@ public class DiscordPromotionBotWorker(
                     CreatedAt = DateTimeOffset.UtcNow
                 });
                 RecordMessagePatched(msg.Id, renderFingerprint);
+                await db.SaveChangesAsync(ct);
+                if (tx is not null) await tx.CommitAsync(ct);
             }
             finally
             {
@@ -7401,8 +7436,7 @@ public class DiscordPromotionBotWorker(
     }
 
     private static bool IsConfirmedMissingMessage(Discord.Net.HttpException ex) =>
-        ex.DiscordCode == DiscordErrorCode.UnknownMessage ||
-        (ex.HttpCode == System.Net.HttpStatusCode.NotFound && ex.DiscordCode is null);
+        ex.DiscordCode == DiscordErrorCode.UnknownMessage;
 
     private async Task<bool> TryDeleteRequeuedMessageAsync(IUserMessage message, CancellationToken ct)
     {
@@ -7494,11 +7528,19 @@ public class DiscordPromotionBotWorker(
                     "manual-requeue-request", ct);
             }
 
-            if (retry.Count == 0)
-                request.Status = "DONE";
+            // Old slash requests and the web endpoint stay conservative. A
+            // permanently inaccessible receipt must not retry forever.
+            if (retry.Count == 0) request.Status = "DONE";
             else
             {
+                var attempts = (ExtractInt(request.MetadataJson, "Attempts") ?? 0) + 1;
+                metadata["Attempts"] = attempts;
                 metadata["PendingPostVersions"] = retry;
+                if (attempts >= 3)
+                {
+                    request.Status = "FAILED";
+                    metadata["Outcome"] = "Could not verify or remove the original. Check /requeue-review-card in Discord.";
+                }
                 request.MetadataJson = metadata.ToJsonString();
             }
             await db.SaveChangesAsync(ct);
@@ -8374,17 +8416,19 @@ public class DiscordPromotionBotWorker(
                 .ThenByDescending(x => x.Id)
                 .ToListAsync(ct);
             var posted = mergePostedEvents.FirstOrDefault(x => MetadataIntEquals(x.MetadataJson, "RequiredEventId", ev.Id));
+            var observedPost = posted;
             if (posted is not null && WasRequeued(posted))
                 posted = null; // Only the exact post deleted by the completed request is invalidated.
             IUserMessage? existing = null;
             if (posted is not null)
             {
-                if (LifecycleMetadataMatcher.HasStringProperty(posted.MetadataJson, "ReviewVersion", review.Version, StringComparison.Ordinal))
+                if (!MetadataStringEquals(posted.MetadataJson, "RefreshRequested", "true") &&
+                    LifecycleMetadataMatcher.HasStringProperty(posted.MetadataJson, "ReviewVersion", review.Version, StringComparison.Ordinal))
                     continue;
                 // Old buttons carried only PlayerId. Refresh live cards in place;
                 // a historical post alone must not strand a changed/legacy case.
                 var lookup = await TryGetPostedUserMessageAsync(posted, $"merge:{ev.Id}", requireConfirmedMissing: true);
-                if (lookup.State == PostedMessageLookupState.Unknown) continue;
+                if (lookup.State is PostedMessageLookupState.Unknown or PostedMessageLookupState.Malformed) continue;
                 existing = lookup.Message;
             }
 
@@ -8405,6 +8449,9 @@ public class DiscordPromotionBotWorker(
             AddDiscordGuessField(embedBuilder, "Suggested Previous", previousPlayerDiscordGuess);
             var embed = embedBuilder.Build();
             var components = BuildInlineMergeReviewComponents(ev.PlayerId, review.Version);
+            var (current, transaction) = await LockReviewSlotAsync(db, ev, "MERGE_DISCORD_POSTED", observedPost, ct);
+            await using var tx = transaction;
+            if (!current || !await review.IsCurrentAsync(db, ct)) continue;
             if (existing is not null)
             {
                 await existing.ModifyAsync(props =>
@@ -8439,6 +8486,7 @@ public class DiscordPromotionBotWorker(
                 DiscordMessageId = existing.Id
             });
             await db.SaveChangesAsync(ct);
+            if (tx is not null) await tx.CommitAsync(ct);
         }
     }
 
@@ -9242,6 +9290,7 @@ public class DiscordPromotionBotWorker(
     {
         var sw = Stopwatch.StartNew();
         var isDiscordRankAudit = string.Equals(command.Data.Name, DiscordRankAuditCommandName, StringComparison.OrdinalIgnoreCase);
+        var privateOnly = isDiscordRankAudit || string.Equals(command.Data.Name, RequeueCommand, StringComparison.OrdinalIgnoreCase);
         var deferredPrivately = false;
         logger.LogInformation("Discord slash start: {Command} by {User}", command.Data.Name, command.User.Username);
         try
@@ -9250,11 +9299,11 @@ public class DiscordPromotionBotWorker(
             var allowed = !adminLocked || HasDiscordAdminRole(command.User);
             try
             {
-                // A first followup can inherit a public deferral. Never inherit one for a rank audit.
+                // Private recovery codes and rank audits cannot inherit a public deferral.
                 var alreadyAcknowledged = command.HasResponded;
-                if (isDiscordRankAudit && alreadyAcknowledged)
+                if (privateOnly && alreadyAcknowledged)
                 {
-                    logger.LogWarning("Skipping an already acknowledged Discord rank audit.");
+                    logger.LogWarning("Skipping an already acknowledged /{Command}.", command.Data.Name);
                     return;
                 }
 
@@ -9572,9 +9621,9 @@ public class DiscordPromotionBotWorker(
                 return;
             }
 
-            if (string.Equals(command.Data.Name, "requeue-review-card", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(command.Data.Name, RequeueCommand, StringComparison.OrdinalIgnoreCase))
             {
-                await HandleRequeueReviewCardSlashCommandAsync(command);
+                if (deferredPrivately) await HandleRequeueReviewCardSlashCommandAsync(command);
                 return;
             }
 
@@ -9653,7 +9702,7 @@ public class DiscordPromotionBotWorker(
         catch (Exception ex)
         {
             logger.LogError(ex, "Failed handling /{Command}.", command.Data.Name);
-            if (isDiscordRankAudit && !deferredPrivately) return;
+            if (privateOnly && !deferredPrivately) return;
             await RespondAndAutoDeleteAsync(
                 command,
                 DiscordCommandErrorMessages.Format(ex),
@@ -10934,52 +10983,6 @@ public class DiscordPromotionBotWorker(
             ephemeral: false);
     }
 
-    private async Task HandleRequeueReviewCardSlashCommandAsync(SocketSlashCommand command)
-    {
-        var playerRaw = command.Data.Options.FirstOrDefault(x => x.Name == "player")?.Value?.ToString()?.Trim();
-        if (string.IsNullOrWhiteSpace(playerRaw))
-        {
-            await RespondAndAutoDeleteAsync(command, "Please provide a player username.", ephemeral: false);
-            return;
-        }
-
-        await using var scope = scopeFactory.CreateAsyncScope();
-        var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-        var player = await db.Players.FirstOrDefaultAsync(x => x.Username.ToLower() == playerRaw.ToLower());
-        if (player is null)
-        {
-            await RespondAndAutoDeleteAsync(command, $"No player found for `{playerRaw}`.", ephemeral: false);
-            return;
-        }
-
-        var cases = await ReviewCases.ReadAsync(db, CancellationToken.None);
-        var review = cases.Get(player.Id);
-        if (review is null || review.Player.Username != player.Username || cases.IsControlled(review.Player))
-        {
-            await RespondAndAutoDeleteAsync(command, ReviewCases.Stale, ephemeral: true);
-            return;
-        }
-        var snapshot = await review.CapturePostsAsync(db, CancellationToken.None);
-        db.LifecycleEvents.Add(new LifecycleEvent
-        {
-            PlayerId = player.Id,
-            EventType = "DISCORD_REVIEW_REQUEUE_REQUESTED",
-            MetadataJson = JsonUtil.Serialize(new
-            {
-                Player = player.Username,
-                PostsVersion = snapshot.Version,
-                HandledBy = command.User.Username,
-                HandledByDiscordUserId = command.User.Id,
-                Source = "discord-slash"
-            }),
-            Status = "OPEN",
-            CreatedAt = DateTimeOffset.UtcNow
-        });
-        await db.SaveChangesAsync();
-
-        await RespondAndAutoDeleteAsync(command, $"Queued review-card requeue for `{player.Username}`.", ephemeral: false);
-    }
-
     private async Task HandleHistorySlashCommandAsync(SocketSlashCommand command)
     {
         var limit = ParseHistoryRowLimit(command);
@@ -11132,7 +11135,7 @@ public class DiscordPromotionBotWorker(
                 : $"{playerText} is ready for promotion: `{EscapeInlineCode(oldRank)}` -> `{EscapeInlineCode(newRank)}`.",
             "PROMOTION_DISCORD_POSTED" => $"{playerText} promotion card was posted.",
             "DISCORD_MARK_RENAME_SUSPECT" => $"{playerText} promotion flagged as possible rename.",
-            "DISCORD_REVIEW_REQUEUE_REQUESTED" => $"{playerText} review card was requeued.",
+            "DISCORD_REVIEW_REQUEUE_REQUESTED" => $"{playerText} review card refresh was requested.",
             "DISCORD_POSTED_MESSAGE_MISSING" => $"{playerText} Discord review card is missing.",
             "DISCORD_SLASH_COMMAND_USED" => string.IsNullOrWhiteSpace(commandName)
                 ? $"Slash command used{(string.IsNullOrWhiteSpace(actor) ? "" : $" by {EscapeHistoryText(actor)}")}."
@@ -11476,8 +11479,8 @@ Updates a player's Wise Old Man group role only from a current clan rank. Member
 Refreshes the local Wise Old Man roster cache immediately.
 
 ### Review / Ignore Handling
-**/requeue-review-card <player>**  
-Forces review card reposting/recreation for a player when the review is still active.
+**/requeue-review-card <player> [replace]**
+Check or refresh a card. Use the private replacement code only to retire a moved or inaccessible card.
 
 **/unignore <player>**  
 Removes ignore flags for a player in:
@@ -11708,6 +11711,7 @@ Shows all currently ignored players in:
                string.Equals(commandName, "help", StringComparison.OrdinalIgnoreCase) ||
                string.Equals(commandName, "rank-conditions", StringComparison.OrdinalIgnoreCase) ||
                string.Equals(commandName, DiscordRankAuditCommandName, StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(commandName, RequeueCommand, StringComparison.OrdinalIgnoreCase) ||
                string.Equals(commandName, "wom-cache-refresh", StringComparison.OrdinalIgnoreCase) ||
                string.Equals(commandName, "show-ignored", StringComparison.OrdinalIgnoreCase);
     }
@@ -11748,7 +11752,7 @@ Shows all currently ignored players in:
             string.Equals(commandName, "wom-cache-refresh", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "unignore", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "show-ignored", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(commandName, "requeue-review-card", StringComparison.OrdinalIgnoreCase);
+            string.Equals(commandName, RequeueCommand, StringComparison.OrdinalIgnoreCase);
     }
 
     private bool HasDiscordAdminRole(SocketUser user)

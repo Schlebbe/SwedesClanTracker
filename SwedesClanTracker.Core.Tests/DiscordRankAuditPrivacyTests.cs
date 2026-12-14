@@ -449,6 +449,28 @@ public sealed class DiscordRankAuditPrivacyTests
         return recorder;
     }
 
+    internal static DiscordSocketClient CreateOfflineClient() =>
+        new(new DiscordSocketConfig { RestClientProvider = _ => new Recorder(Scenario.Normal) });
+
+    internal static async Task<string> DispatchRequeueAsync(
+        DiscordPromotionBotWorker worker, string player, string? code = null, bool admin = true)
+    {
+        var recorder = new Recorder(Scenario.Normal);
+        using var client = new DiscordSocketClient(new DiscordSocketConfig { RestClientProvider = _ => recorder });
+        await client.LoginAsync(TokenType.Bot, "fixture-only");
+        var command = CreateCommand(client, "requeue-review-card", admin, code ?? "", player);
+        var dispatch = typeof(DiscordPromotionBotWorker).GetMethod("HandleSlashCommandAsync", Instance)!;
+        await (Task)dispatch.Invoke(worker, [command])!;
+        Assert.All(recorder.Endpoints, endpoint => Assert.Contains("/synthetic-interaction", endpoint));
+        var acknowledgement = recorder.Packets[0];
+        Assert.True(IsPrivate(acknowledgement.GetProperty("data")));
+        if (!admin) return Assert.Single(recorder.Packets).GetProperty("data").GetProperty("content").GetString()!;
+        Assert.Equal((int)InteractionResponseType.DeferredChannelMessageWithSource, acknowledgement.GetProperty("type").GetInt32());
+        Assert.Equal(2, recorder.Packets.Count);
+        Assert.True(IsPrivate(recorder.Packets[1]));
+        return recorder.Packets[1].GetProperty("content").GetString()!;
+    }
+
     // Discord.Net's gateway entities have internal constructors. Feed their real command parser
     // a synthetic payload so we test the slash dispatcher, role gate and serialized REST flags together.
     private static SocketSlashCommand CreateCommand(DiscordSocketClient client, string name, bool member, string target, string player)
@@ -474,6 +496,8 @@ public sealed class DiscordRankAuditPrivacyTests
         {
             "discord-rank-check" => """[{"name":"player","type":3,"value":"Fixture"}]""",
             "wom-role-update" => $$"""[{"name":"player","type":3,"value":"{{player}}"},{"name":"rank","type":3,"value":"{{target}}"}]""",
+            "requeue-review-card" when target.Length == 0 => $$"""[{"name":"player","type":3,"value":"{{player}}"}]""",
+            "requeue-review-card" => $$"""[{"name":"player","type":3,"value":"{{player}}"},{"name":"replace","type":3,"value":"{{target}}"}]""",
             _ => "[]"
         };
         var json = $$"""

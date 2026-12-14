@@ -85,6 +85,14 @@ public sealed class ReviewCases
 {
     public const string Stale = "This review changed or is no longer actionable. Refresh the queue or use the latest Discord card after the next scan. If no current review appears, check for conflicting evidence.";
     public const string ChangedDuringRequest = "The review changed during a provider request. No decision was saved. Check provider membership and reopen the review.";
+    // A WOM-only requirement is stored under an arbitrary tracker anchor.
+    // Count aliases as competing evidence, never as proof of the subject.
+    public static bool ReferencesWomOnlySubject(LifecycleEvent row, string username) =>
+        row.EventType is "WOM_ONLY_ACTION_REQUIRED" or "WOM_ONLY_IGNORED" &&
+        LifecycleMetadataMatcher.TryGetStringProperty(row.MetadataJson, "Username", out var value) &&
+        UsernameRules.SameWomRoleSubject(value, username);
+
+    public const string ReplacedCard = "DISCORD_REVIEW_CARD_REPLACED";
     internal static readonly string[] DecisionTypes =
     [
         "NEW_PLAYER", "DISCORD_MARK_RENAME_SUSPECT", "MISSING_IN_ROSTER", "TEMPLE_MISSING_ACTION_REQUIRED",
@@ -99,12 +107,13 @@ public sealed class ReviewCases
     private readonly Dictionary<int, ReviewIdentity> players;
     private readonly ILookup<string, ReviewIdentity> byName;
     private readonly ILookup<int, LifecycleEvent> events;
+    private readonly ILookup<int, LifecycleEvent> replacedCards;
     private readonly IReadOnlyList<OpenMergeReviewReference> references;
     private readonly HashSet<int> templeRenames;
     private readonly IReadOnlyList<LifecycleEvent> openDecisions;
     private readonly IReadOnlyList<OpenMergeReviewReference> womReservations;
 
-    private ReviewCases(List<ReviewIdentity> players, List<LifecycleEvent> open,
+    private ReviewCases(List<ReviewIdentity> players, List<LifecycleEvent> open, IEnumerable<LifecycleEvent> replacements,
         IReadOnlyList<OpenMergeReviewReference> references, IReadOnlyList<OpenMergeReviewReference> womReservations)
     {
         this.womReservations = womReservations;
@@ -113,6 +122,13 @@ public sealed class ReviewCases
         byName = players.ToLookup(x => Normalize(x.Username), StringComparer.OrdinalIgnoreCase);
         events = open.Where(x => x.EventType != TempleNameChangeReviewEventTypes.Required)
             .OrderBy(x => x.Id).ToLookup(x => x.PlayerId);
+        // A forced replacement can leave old controls (including private
+        // modals) alive. Rotate only the affected decision version. Do not
+        // treat delivery metadata as an open requirement or sync evidence.
+        var openIds = open.Select(x => (x.PlayerId, x.Id)).ToHashSet();
+        replacedCards = replacements.Where(x =>
+            LifecycleMetadataMatcher.TryGetIntProperty(x.MetadataJson, "RequiredEventId", out var id) &&
+            openIds.Contains((x.PlayerId, id))).OrderBy(x => x.Id).ToLookup(x => x.PlayerId);
         templeRenames = open.Where(x => x.EventType == TempleNameChangeReviewEventTypes.Required)
             .Select(x => x.PlayerId).ToHashSet();
         // Keep the existing posted-metadata fallback, and also protect a suggestion
@@ -131,12 +147,15 @@ public sealed class ReviewCases
     {
         var players = await db.Players.AsNoTracking()
             .Select(x => new ReviewIdentity(x.Id, x.Username, x.Status)).ToListAsync(ct);
-        var open = await db.LifecycleEvents.AsNoTracking()
-            .Where(x => x.Status == "OPEN" && DecisionTypes.Contains(x.EventType))
+        var rows = await db.LifecycleEvents.AsNoTracking()
+            .Where(x => (x.Status == "OPEN" && DecisionTypes.Contains(x.EventType)) ||
+                (x.Status == "DONE" && x.EventType == ReplacedCard))
             .ToListAsync(ct);
+        var open = rows.Where(x => x.Status == "OPEN").ToList();
         var merges = open.Where(x => x.EventType == "MERGE_ACTION_REQUIRED").ToList();
         var references = await MergeReviewPolicy.GetCaseReferencesAsync(db, merges, ct);
-        return new ReviewCases(players, open, references.ByOwner, references.ByRequirement);
+        return new ReviewCases(players, open, rows.Where(x => x.EventType == ReplacedCard),
+            references.ByOwner, references.ByRequirement);
     }
 
     // A confirmed handoff consumes the old requirements but deliberately keeps
@@ -248,7 +267,8 @@ public sealed class ReviewCases
             evidence.Select(x => x.Id).ToArray(), missing.Length > 0);
     }
 
-    private object Evidence(int id) => events[id].Select(x => new { x.Id, x.EventType, x.MetadataJson });
+    private object Evidence(int id) => events[id].Concat(replacedCards[id])
+        .Select(x => new { x.Id, x.EventType, x.MetadataJson });
 
     private bool TryResolve(ReviewIdentity player, LifecycleEvent ev, out ReviewIdentity? previous)
     {

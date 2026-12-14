@@ -41,11 +41,32 @@ verification without opening a fresh missing case on every routine scan.
 A competing merge (even a suggestion awaiting its companion row), changed
 identity or new missing episode blocks the handoff for investigation. Posting a
 merge card cannot complete a confirmed handoff in place of live verification.
-A requeue applies only to the same case and the exact post IDs and payloads
-present at the time of the request. If a lookup or deletion is unconfirmed,
-the worker keeps only those unresolved cards pending. It looks up each original
-message again before deleting it. A completed sibling can be reposted without
-becoming part of that retry. Changed or resolved cases are not retried.
+## Recovering review cards
+
+An admin can run `/requeue-review-card player:<name>` in the configured guild.
+The check and its response are private. It covers Temple/WOM missing, rename,
+WOM-only (use the WOM **subject**, not its tracker storage row) and WOM rank
+mismatch cards. A live card in the configured channel is refreshed in place
+on the next eligible scan. A confirmed missing message can be replaced.
+A timeout or conflicting identity is not proof of deletion. Retry the check,
+or use the web review where available. If the current channel is inaccessible,
+restore read/history, send and embed access or configure a working channel.
+
+For an old channel that is still live, forbidden or gone, the check offers
+a `replace` code. Rerun the same command with that code to explicitly retire
+**one** original receipt. The code binds the case, receipt and destination.
+The old message may stay visible; its controls no longer work after replacement.
+A new message starts without controls. It must be readable in the configured
+channel before registration; the next successful case scan adds controls.
+A lost Discord response or failed database commit can leave an inert placeholder.
+Check again before retrying. Refresh open missing/rename reviews (including
+web forms): replacement rotates the affected case version, not its evidence.
+
+Earlier queued requests and web requeues apply only to the same case and exact
+post IDs and payloads at request time. The worker retries only unresolved cards,
+checking the original again before deletion. A completed sibling is not retried.
+After three unsuccessful passes the request fails; use the Discord check above.
+Changed or resolved cases are not retried.
 Old cleanup jobs without an exact matching requirement and version do not edit
 a card or close any review. No startup migration or historical data rewrite is
 required.
