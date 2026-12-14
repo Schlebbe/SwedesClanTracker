@@ -200,11 +200,39 @@ public class DiscordPromotionBotWorker(
     }
 
     private async Task<bool> IsMissingReviewCurrentAsync(
-        TrackerDbContext db, ReviewCase review, SocketMessageComponent component)
+        TrackerDbContext db, ReviewCase review, SocketMessageComponent component, MissingProviderOutcomes providers)
     {
         if (await review.IsCurrentAsync(db, CancellationToken.None)) return true;
-        await RespondToComponentAsync(component, ReviewCases.ChangedDuringRequest, ephemeral: true);
+        await RespondToComponentAsync(component, $"{ReviewCases.ChangedDuringRequest} {providers.Describe()}", ephemeral: true);
         return false;
+    }
+
+    private Task ReportUnresolvedMissingAsync(SocketMessageComponent component, MissingProviderOutcomes providers) =>
+        RespondToComponentAsync(component,
+            $"No review was resolved. {providers.Describe()} Check membership before retrying.", ephemeral: true);
+
+    private async Task<bool> MissingWomConditionMetAsync(
+        IWiseOldManClient client, string username, MissingProviderOutcomes providers, bool add)
+    {
+        // The existing remove path permits an unconfigured WOM write. Add and
+        // reinstate still need acceptance or fresh proof of membership.
+        if (providers.Wom.Request == MissingWrite.Accepted ||
+            (!add && providers.Wom.Request == MissingWrite.SkippedUnconfigured)) return true;
+
+        bool? member;
+        try
+        {
+            var groupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
+            if (groupId <= 0) return false;
+            member = await IsPlayerInWiseOldManGroupAsync(client, username, groupId, CancellationToken.None, requireFresh: true);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or WiseOldManRateLimitException
+            or InvalidOperationException or NotSupportedException)
+        {
+            member = null;
+        }
+        providers.Wom = providers.Wom.WithMembership(member);
+        return member == add;
     }
 
     private static async Task CloseReviewedEventsAsync(TrackerDbContext db, ReviewCase review, CancellationToken ct)
@@ -1952,6 +1980,7 @@ public class DiscordPromotionBotWorker(
             if (tx is not null) await tx.CommitAsync();
             return;
         }
+        var providers = new MissingProviderOutcomes();
         if (action == "add")
         {
             var templeGroupId = TempleRoster.GetGroupId(configuration);
@@ -1960,30 +1989,16 @@ public class DiscordPromotionBotWorker(
                 await RespondToComponentAsync(component, "Temple group ID is invalid. No changes were made.", ephemeral: true);
                 return;
             }
-            var templeOk = await AddPlayerToTempleAsync(player.Username);
+            providers.Temple = await AddPlayerToTempleAsync(player.Username);
             await templeRosterCache.InvalidateAsync(templeGroupId, CancellationToken.None);
-            if (!await IsMissingReviewCurrentAsync(db, review, component)) return;
-            var womOk = await AddPlayerToWomAsync(player.Username);
-            if (!templeOk)
+            if (!await IsMissingReviewCurrentAsync(db, review, component, providers)) return;
+            // Keep the existing Discord order: WOM is attempted even if Temple did not accept the request.
+            providers.Wom = await AddPlayerToWomAsync(player.Username);
+            if (providers.Temple.Request != MissingWrite.Accepted ||
+                !await MissingWomConditionMetAsync(wiseOldManClient, player.Username, providers, add: true))
             {
-                await RespondToComponentAsync(component, "Failed to add player to Temple/WiseOldMan.", ephemeral: true);
+                await ReportUnresolvedMissingAsync(component, providers);
                 return;
-            }
-
-            if (!womOk)
-            {
-                var womGroupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
-                var alreadyInWom = await IsPlayerInWiseOldManGroupAsync(
-                    wiseOldManClient,
-                    player.Username,
-                    womGroupId,
-                    CancellationToken.None,
-                    requireFresh: true);
-                if (alreadyInWom is not true)
-                {
-                    await RespondToComponentAsync(component, "Temple add succeeded, but WiseOldMan add failed.", ephemeral: true);
-                    return;
-                }
             }
 
             var templeMembership = await IsPlayerInTempleGroupAsync(
@@ -1991,18 +2006,14 @@ public class DiscordPromotionBotWorker(
                 templeGroupId,
                 CancellationToken.None,
                 forceRefresh: true);
+            providers.Temple = providers.Temple.WithMembership(templeMembership);
             if (templeMembership is not true)
             {
-                await RespondToComponentAsync(
-                    component,
-                    templeMembership is null
-                        ? "Temple add completed ambiguously; membership could not be verified. No review was resolved."
-                        : "Temple add did not appear in the fresh roster yet. No review was resolved.",
-                    ephemeral: true);
+                await ReportUnresolvedMissingAsync(component, providers);
                 return;
             }
 
-            if (!await IsMissingReviewCurrentAsync(db, review, component)) return;
+            if (!await IsMissingReviewCurrentAsync(db, review, component, providers)) return;
             player.Status = PlayerStatus.ACTIVE;
             await CloseReviewedEventsAsync(db, review, CancellationToken.None);
         }
@@ -2011,23 +2022,13 @@ public class DiscordPromotionBotWorker(
             var womOnlyIds = await db.LifecycleEvents.AsNoTracking()
                 .Where(x => x.EventType == "WOM_ONLY_ACTION_REQUIRED" && x.Status == "OPEN")
                 .Select(x => x.Id).ToArrayAsync();
-            var womRemoved = await RemovePlayerFromWomAsync(player.Username);
-            if (!womRemoved)
+            providers.Wom = await RemovePlayerFromWomAsync(player.Username);
+            if (!await MissingWomConditionMetAsync(wiseOldManClient, player.Username, providers, add: false))
             {
-                var womGroupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
-                var stillInWom = await IsPlayerInWiseOldManGroupAsync(
-                    wiseOldManClient,
-                    player.Username,
-                    womGroupId,
-                    CancellationToken.None,
-                    requireFresh: true);
-                if (stillInWom is not false)
-                {
-                    await RespondToComponentAsync(component, "Failed to remove player from WiseOldMan.", ephemeral: true);
-                    return;
-                }
+                await ReportUnresolvedMissingAsync(component, providers);
+                return;
             }
-            if (!await IsMissingReviewCurrentAsync(db, review, component)) return;
+            if (!await IsMissingReviewCurrentAsync(db, review, component, providers)) return;
             player.Status = PlayerStatus.REMOVED_CONFIRMED;
             await CloseReviewedEventsAsync(db, review, CancellationToken.None);
             await CloseOpenWomOnlyRequiredEventsAsync(db, NormalizeUsername(player.Username), womOnlyIds);
@@ -2055,6 +2056,7 @@ public class DiscordPromotionBotWorker(
                 RequiredEventId = review.TempleRequiredId,
                 ReviewVersion = review.Version,
                 Action = action,
+                Providers = providers,
                 HandledBy = component.User.Username,
                 HandledByDiscordUserId = component.User.Id,
                 Source = "discord",
@@ -2067,7 +2069,7 @@ public class DiscordPromotionBotWorker(
         await db.SaveChangesAsync();
         if (tx is not null) await tx.CommitAsync();
 
-        var handled = $"Handled by {component.User.Username} ({action})";
+        var handled = $"Handled by {component.User.Username} ({action}). {providers.Describe()}";
         await UpdateComponentMessageAsync(component, BuildHandledEmbed(component.Message.Embeds.FirstOrDefault(), handled, action == "add" ? "approve" : "dismiss"));
 
         ScheduleChannelMessageDelete(
@@ -2120,25 +2122,16 @@ public class DiscordPromotionBotWorker(
             return;
         }
 
+        var providers = new MissingProviderOutcomes();
         if (action == "reinstate")
         {
-            var womOk = await AddPlayerToWomAsync(player.Username);
-            if (!womOk)
+            providers.Wom = await AddPlayerToWomAsync(player.Username);
+            if (!await MissingWomConditionMetAsync(wiseOldManClient, player.Username, providers, add: true))
             {
-                var womGroupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
-                var alreadyInWom = await IsPlayerInWiseOldManGroupAsync(
-                    wiseOldManClient,
-                    player.Username,
-                    womGroupId,
-                    CancellationToken.None,
-                    requireFresh: true);
-                if (alreadyInWom is not true)
-                {
-                    await RespondToComponentAsync(component, "Failed to reinstate player in WiseOldMan.", ephemeral: true);
-                    return;
-                }
+                await ReportUnresolvedMissingAsync(component, providers);
+                return;
             }
-            if (!await IsMissingReviewCurrentAsync(db, review, component)) return;
+            if (!await IsMissingReviewCurrentAsync(db, review, component, providers)) return;
             player.Status = PlayerStatus.ACTIVE;
             await CloseReviewedEventsAsync(db, review, CancellationToken.None);
         }
@@ -2148,27 +2141,21 @@ public class DiscordPromotionBotWorker(
                 .Where(x => x.EventType == "WOM_ONLY_ACTION_REQUIRED" && x.Status == "OPEN")
                 .Select(x => x.Id).ToArrayAsync();
             var templeGroupId = TempleRoster.GetGroupId(configuration);
-            var templeOk = await RemovePlayerFromTempleAsync(player.Username);
+            providers.Temple = await RemovePlayerFromTempleAsync(player.Username);
             await templeRosterCache.InvalidateAsync(templeGroupId, CancellationToken.None);
             var stillInTemple = await IsPlayerInTempleGroupAsync(
                 player.Username,
                 templeGroupId,
                 CancellationToken.None,
                 forceRefresh: true);
+            providers.Temple = providers.Temple.WithMembership(stillInTemple);
             if (stillInTemple is not false)
             {
-                await RespondToComponentAsync(
-                    component,
-                    stillInTemple is null
-                        ? "TempleOSRS membership could not be verified; no removal was recorded."
-                        : templeOk
-                            ? "TempleOSRS accepted the removal, but the fresh roster still shows the player. No removal was recorded."
-                            : "Failed to remove player from TempleOSRS.",
-                    ephemeral: true);
+                await ReportUnresolvedMissingAsync(component, providers);
                 return;
             }
 
-            if (!await IsMissingReviewCurrentAsync(db, review, component)) return;
+            if (!await IsMissingReviewCurrentAsync(db, review, component, providers)) return;
             player.Status = PlayerStatus.REMOVED_CONFIRMED;
             await CloseReviewedEventsAsync(db, review, CancellationToken.None);
             await CloseOpenWomOnlyRequiredEventsAsync(db, NormalizeUsername(player.Username), womOnlyIds);
@@ -2196,6 +2183,7 @@ public class DiscordPromotionBotWorker(
                 RequiredEventId = review.WomRequiredId,
                 ReviewVersion = review.Version,
                 Action = action,
+                Providers = providers,
                 HandledBy = component.User.Username,
                 HandledByDiscordUserId = component.User.Id,
                 Source = "discord",
@@ -2208,7 +2196,7 @@ public class DiscordPromotionBotWorker(
         await db.SaveChangesAsync();
         if (tx is not null) await tx.CommitAsync();
 
-        var handled = $"Handled by {component.User.Username} ({action})";
+        var handled = $"Handled by {component.User.Username} ({action}). {providers.Describe()}";
         await UpdateComponentMessageAsync(component, BuildHandledEmbed(component.Message.Embeds.FirstOrDefault(), handled, action == "reinstate" ? "approve" : "dismiss"));
 
         ScheduleChannelMessageDelete(
@@ -3021,7 +3009,7 @@ public class DiscordPromotionBotWorker(
         if (action == "add")
         {
             var templeGroupId = TempleRoster.GetGroupId(configuration);
-            var templeRequestAccepted = await AddPlayerToTempleAsync(normalizedUsername);
+            var templeRequestAccepted = (await AddPlayerToTempleAsync(normalizedUsername)).Request == MissingWrite.Accepted;
             await templeRosterCache.InvalidateAsync(templeGroupId, CancellationToken.None);
             var templeAdded = await IsPlayerInTempleGroupAsync(
                 normalizedUsername,
@@ -12800,100 +12788,98 @@ Shows all currently ignored players in:
         }
     }
 
-    private async Task<bool> AddPlayerToTempleAsync(string username)
+    private async Task<MissingProviderOutcome> AddPlayerToTempleAsync(string username)
     {
         try
         {
             var groupId = TempleRoster.GetGroupId(configuration);
             var apiKey = configuration["TempleOsrs:ApiKey"] ?? "";
-            if (groupId <= 0 || string.IsNullOrWhiteSpace(apiKey)) return false;
+            if (groupId <= 0 || string.IsNullOrWhiteSpace(apiKey)) return new(MissingWrite.SkippedUnconfigured);
             var client = httpClientFactory.CreateClient();
-            var body = new FormUrlEncodedContent(new Dictionary<string, string>
+            using var body = new FormUrlEncodedContent(new Dictionary<string, string>
             {
                 ["id"] = groupId.ToString(CultureInfo.InvariantCulture),
                 ["key"] = apiKey,
                 ["players"] = username
             });
-            var response = await client.PostAsync("https://templeosrs.com/api/add_group_member.php", body);
-            return response.IsSuccessStatusCode;
+            using var response = await client.PostAsync("https://templeosrs.com/api/add_group_member.php", body);
+            return MissingProviderOutcome.From(response);
         }
-        catch { return false; }
+        catch { return new(MissingWrite.Unknown); }
     }
 
-    private async Task<bool> AddPlayerToWomAsync(string username)
+    private async Task<MissingProviderOutcome> AddPlayerToWomAsync(string username)
     {
         try
         {
             var groupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
             var verificationCode = configuration["WiseOldMan:VerificationCode"] ?? "";
-            if (groupId <= 0 || string.IsNullOrWhiteSpace(verificationCode)) return false;
+            if (groupId <= 0 || string.IsNullOrWhiteSpace(verificationCode)) return new(MissingWrite.SkippedUnconfigured);
             var client = httpClientFactory.CreateClient();
             var addBody = JsonSerializer.Serialize(new
             {
                 verificationCode,
                 members = new[] { new { username, role = "member" } }
             });
-            var req = new HttpRequestMessage(HttpMethod.Post, $"https://api.wiseoldman.net/v2/groups/{groupId}/members")
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"https://api.wiseoldman.net/v2/groups/{groupId}/members")
             {
                 Content = new StringContent(addBody, Encoding.UTF8, "application/json")
             };
-            var response = await client.SendAsync(req);
+            using var response = await client.SendAsync(req);
             if (response.IsSuccessStatusCode)
             {
                 await InvalidateWiseOldManCacheAsync("wom-add-helper");
-                return true;
             }
-            return false;
+            return MissingProviderOutcome.From(response);
         }
-        catch { return false; }
+        catch { return new(MissingWrite.Unknown); }
     }
 
-    private async Task<bool> RemovePlayerFromWomAsync(string username)
+    private async Task<MissingProviderOutcome> RemovePlayerFromWomAsync(string username)
     {
         try
         {
             var groupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
             var verificationCode = configuration["WiseOldMan:VerificationCode"] ?? "";
-            if (groupId <= 0 || string.IsNullOrWhiteSpace(verificationCode)) return true;
+            if (groupId <= 0 || string.IsNullOrWhiteSpace(verificationCode)) return new(MissingWrite.SkippedUnconfigured);
             var client = httpClientFactory.CreateClient();
             var removeBody = JsonSerializer.Serialize(new
             {
                 verificationCode,
                 members = new[] { username }
             });
-            var req = new HttpRequestMessage(HttpMethod.Delete, $"https://api.wiseoldman.net/v2/groups/{groupId}/members")
+            using var req = new HttpRequestMessage(HttpMethod.Delete, $"https://api.wiseoldman.net/v2/groups/{groupId}/members")
             {
                 Content = new StringContent(removeBody, Encoding.UTF8, "application/json")
             };
-            var response = await client.SendAsync(req);
+            using var response = await client.SendAsync(req);
             if (response.IsSuccessStatusCode)
             {
                 await InvalidateWiseOldManCacheAsync("wom-remove-helper");
-                return true;
             }
-            return false;
+            return MissingProviderOutcome.From(response);
         }
-        catch { return false; }
+        catch { return new(MissingWrite.Unknown); }
     }
 
-    private async Task<bool> RemovePlayerFromTempleAsync(string username)
+    private async Task<MissingProviderOutcome> RemovePlayerFromTempleAsync(string username)
     {
         try
         {
             var groupId = TempleRoster.GetGroupId(configuration);
             var apiKey = configuration["TempleOsrs:ApiKey"] ?? "";
-            if (groupId <= 0 || string.IsNullOrWhiteSpace(apiKey)) return false;
+            if (groupId <= 0 || string.IsNullOrWhiteSpace(apiKey)) return new(MissingWrite.SkippedUnconfigured);
             var client = httpClientFactory.CreateClient();
-            var body = new FormUrlEncodedContent(new Dictionary<string, string>
+            using var body = new FormUrlEncodedContent(new Dictionary<string, string>
             {
                 ["id"] = groupId.ToString(CultureInfo.InvariantCulture),
                 ["key"] = apiKey,
                 ["players"] = username
             });
-            var response = await client.PostAsync("https://templeosrs.com/api/remove_group_member.php", body);
-            return response.IsSuccessStatusCode;
+            using var response = await client.PostAsync("https://templeosrs.com/api/remove_group_member.php", body);
+            return MissingProviderOutcome.From(response);
         }
-        catch { return false; }
+        catch { return new(MissingWrite.Unknown); }
     }
 
     private async Task<bool> ReevaluatePlayerForManualPetsAsync(TrackerDbContext db, IWiseOldManClient wiseOldManClient, Player player)

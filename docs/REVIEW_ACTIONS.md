@@ -84,3 +84,35 @@ attempted before any removal. Discord and the database are not transactional:
 if a write or acknowledgement fails, verify the member's roles before retrying.
 A fresh check reads the selected member directly; ambiguity checks use the
 gateway roster and fail closed if the guild cache reports incomplete membership.
+
+## Missing-member outcomes
+
+For `temple-missing/add` and `temple-missing/remove-db`, use the **tracker
+result** and **provider evidence** separately. The existing `player` and `action`
+success fields are unchanged. `added_to_temple_and_wom` and
+`removed_from_wom_and_tombstoned` are legacy operation identifiers, **not**
+claims that both providers were contacted or that a roster changed.
+
+- `trackerResult`: `ACTIVE` or `REMOVED_CONFIRMED` on success; `NOT_APPLIED` when
+  this decision wasn't saved. `message` summarizes the evidence for display.
+- `providers.temple` and `providers.wom` each report `request`: `NotRequested`,
+  `SkippedUnconfigured`, `Accepted` (HTTP 2xx), `Failed` (other HTTP response)
+  or `Unknown` (no reliable response). `httpStatus` is null without a response.
+- `membership`: `NotChecked`, `Present`, `Absent` or `Unknown` (roster check
+  inconclusive). A roster confirms state, not whether this request caused it.
+  For example, a failed WOM deletion can still be followed by confirmed absence.
+
+After a provider attempt, HTTP 400 (provider condition not met), 409 (review
+changed) and 502 (write outcome unknown) return this evidence as JSON. Earlier
+validation and stale-version errors retain their prior responses. Check the
+rosters before retrying: a rejected local decision can follow a successful
+external write. No automatic replay is performed.
+
+The existing rules differ by origin. Web add accepts a Temple 2xx without
+checking its roster, stops on Temple failure, and skips unconfigured WOM writes.
+Discord may attempt WOM even after Temple failure and requires a fresh Temple
+membership check for a successful add. A Discord WOM reinstatement still needs
+acceptance or observed membership. Removing a Temple-missing member can record
+a tracker tombstone with WOM writes skipped; removing a WOM-missing member via
+Discord checks Temple absence. The existing applied events include `Providers`;
+Discord responses distinguish request outcomes from observations.

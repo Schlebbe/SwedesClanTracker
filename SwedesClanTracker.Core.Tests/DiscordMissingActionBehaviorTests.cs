@@ -1108,7 +1108,9 @@ public sealed partial class DiscordMissingActionBehaviorTests
         await InvokeHandlerAsync(worker, "HandleMissingTempleButtonAsync", CreateComponent(),
             ["missing", "remove", player.Id.ToString(), await VersionAsync(db, player.Id)]);
         Assert.Equal(1, http.RequestCount);
-        Assert.Equal(ReviewCases.ChangedDuringRequest, Assert.Single(responses));
+        var conflict = Assert.Single(responses);
+        Assert.StartsWith(ReviewCases.ChangedDuringRequest, conflict);
+        Assert.Contains("Wise Old Man: request accepted; membership not checked", conflict);
         Assert.Equal(PlayerStatus.MISSING_PENDING_REVIEW, player.Status);
         Assert.Equal(2, await db.LifecycleEvents.CountAsync(x => x.Status == "OPEN"));
         Assert.False(db.ChangeTracker.HasChanges());
@@ -1454,7 +1456,8 @@ public sealed partial class DiscordMissingActionBehaviorTests
         IServiceProvider provider,
         IHttpClientFactory httpClientFactory,
         DiscordPromotionBotWorkerTestHooks hooks,
-        IPlayerUpdateQueue? priorityQueue = null)
+        IPlayerUpdateQueue? priorityQueue = null,
+        bool disableWomWrites = false)
     {
         var configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
@@ -1462,7 +1465,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
                 ["TempleOsrs:GroupId"] = "449",
                 ["TempleOsrs:ApiKey"] = "temple-key",
                 ["WiseOldMan:GroupId"] = "7173",
-                ["WiseOldMan:VerificationCode"] = "wom-code"
+                ["WiseOldMan:VerificationCode"] = disableWomWrites ? null : "wom-code"
             })
             .Build();
         var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
@@ -1973,6 +1976,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
     {
         private readonly IReadOnlyCollection<string> templeRoster;
         public string? RosterJson { get; init; }
+        public Func<HttpRequestMessage, HttpStatusCode>? StatusFor { get; init; }
 
         public RecordingHttpClientFactory(IEnumerable<string>? templeRoster = null)
         {
@@ -1990,7 +1994,10 @@ public sealed partial class DiscordMissingActionBehaviorTests
             {
                 owner.RequestCount++;
                 if (owner.DuringRequest is not null) await owner.DuringRequest();
-                var response = new HttpResponseMessage(HttpStatusCode.OK);
+                var response = new HttpResponseMessage(owner.StatusFor?.Invoke(request) ?? HttpStatusCode.OK)
+                {
+                    Content = new StringContent("private-response")
+                };
                 if (request.Method == HttpMethod.Get)
                 {
                     response.Content = new StringContent(owner.RosterJson ?? JsonSerializer.Serialize(owner.templeRoster));

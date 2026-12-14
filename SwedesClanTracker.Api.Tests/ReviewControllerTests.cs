@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -157,6 +158,107 @@ public sealed class ReviewControllerTests
     }
 
     [Theory]
+    [InlineData(false, "accepted", 200, 2, "Accepted", "Accepted", "NotChecked")]
+    [InlineData(true, "accepted", 200, 1, "NotRequested", "Accepted", "NotChecked")]
+    [InlineData(false, "disabled", 200, 1, "Accepted", "SkippedUnconfigured", "NotChecked")]
+    [InlineData(true, "disabled", 200, 0, "NotRequested", "SkippedUnconfigured", "NotChecked")]
+    [InlineData(false, "temple-failure", 400, 1, "Failed", "NotRequested", "NotChecked")]
+    [InlineData(false, "wom-present", 200, 3, "Accepted", "Failed", "Present")]
+    [InlineData(false, "wom-absent", 400, 3, "Accepted", "Failed", "Absent")]
+    [InlineData(false, "wom-invalid", 400, 3, "Accepted", "Failed", "Unknown")]
+    [InlineData(true, "wom-absent", 200, 2, "NotRequested", "Failed", "Absent")]
+    [InlineData(true, "wom-present", 400, 2, "NotRequested", "Failed", "Present")]
+    [InlineData(false, "timeout", 502, 2, "Accepted", "Unknown", "NotChecked")]
+    [InlineData(true, "timeout", 502, 1, "NotRequested", "Unknown", "NotChecked")]
+    public async Task Missing_web_outcomes_distinguish_transport_roster_and_tracker(
+        bool remove, string scenario, int status, int calls, string templeRequest, string womRequest, string membership)
+    {
+        await using var db = CreateDbContext();
+        var config = scenario != "disabled" ? null : new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["TempleOsrs:ApiKey"] = "fake", ["WiseOldMan:GroupId"] = "1" }).Build();
+        var (controller, http, player, required, pending, version) = await SeedMissingAsync(db, config);
+        http.Fail = scenario == "temple-failure";
+        http.WomCsv = scenario switch
+        {
+            "wom-present" => "Player,Role\nMissing,member",
+            "wom-absent" => "Player,Role\nOther,member",
+            "wom-invalid" => "private-response",
+            _ => null
+        };
+        if (scenario == "timeout")
+            http.DuringRequest = () => http.Calls == calls ? throw new TaskCanceledException("private-response") : Task.CompletedTask;
+
+        var result = Assert.IsAssignableFrom<ObjectResult>(remove
+            ? await controller.RemoveFromDb(player.Id, default, version)
+            : await controller.AddBackToTemple(player.Id, default, version));
+
+        Assert.Equal(status, result.StatusCode);
+        Assert.Equal(calls, http.Calls);
+        if (womRequest is "NotRequested" or "SkippedUnconfigured") Assert.Empty(http.WomMethods);
+        else
+        {
+            Assert.Equal(remove ? HttpMethod.Delete : HttpMethod.Post, Assert.Single(http.WomMethods));
+            if (remove) Assert.Equal(player.Username, http.WomMember.GetString());
+            else
+            {
+                Assert.Equal(player.Username, http.WomMember.GetProperty("username").GetString());
+                Assert.Equal("member", http.WomMember.GetProperty("role").GetString());
+            }
+        }
+        var body = JsonSerializer.SerializeToElement(result.Value, JsonSerializerOptions.Web);
+        Assert.DoesNotContain("private-response", body.ToString());
+        var providers = body.GetProperty("providers");
+        Assert.Equal(templeRequest, providers.GetProperty("temple").GetProperty("request").GetString());
+        Assert.Equal("NotChecked", providers.GetProperty("temple").GetProperty("membership").GetString());
+        var wom = providers.GetProperty("wom");
+        Assert.Equal(womRequest, wom.GetProperty("request").GetString());
+        Assert.Equal(membership, wom.GetProperty("membership").GetString());
+        if (womRequest == "Failed") Assert.Equal(503, wom.GetProperty("httpStatus").GetInt32());
+        if (scenario == "disabled") Assert.Contains("skipped", body.GetProperty("message").GetString());
+        if (scenario == "accepted") Assert.Contains("membership not checked", body.GetProperty("message").GetString());
+        Assert.Equal(status == 200 ? "DONE" : "OPEN", required.Status);
+        Assert.Equal(status == 200 && remove ? PromotionStatus.DISMISSED : PromotionStatus.PENDING, pending.Status);
+        var update = await db.LifecycleEvents.SingleOrDefaultAsync(x => x.EventType == "TEMPLE_MISSING_ACTION_APPLIED");
+        if (status != 200)
+        {
+            Assert.Null(update);
+            Assert.Equal(PlayerStatus.MISSING_PENDING_REVIEW, player.Status);
+            Assert.Equal("NOT_APPLIED", body.GetProperty("trackerResult").GetString());
+            return;
+        }
+
+        Assert.Equal(remove ? PlayerStatus.REMOVED_CONFIRMED : PlayerStatus.ACTIVE, player.Status);
+        Assert.Equal(player.Status.ToString(), body.GetProperty("trackerResult").GetString());
+        Assert.Equal(player.Username, body.GetProperty("player").GetString());
+        Assert.Equal(remove ? "removed_from_wom_and_tombstoned" : "added_to_temple_and_wom", body.GetProperty("action").GetString());
+        Assert.NotNull(update);
+        Assert.DoesNotContain("private-response", update.MetadataJson);
+        using var metadata = JsonDocument.Parse(update.MetadataJson);
+        var recorded = metadata.RootElement.GetProperty("Providers");
+        Assert.Equal(templeRequest, recorded.GetProperty("Temple").GetProperty("Request").GetString());
+        Assert.Equal(womRequest, recorded.GetProperty("Wom").GetProperty("Request").GetString());
+        Assert.Equal(membership, recorded.GetProperty("Wom").GetProperty("Membership").GetString());
+    }
+
+    [Fact]
+    public async Task Missing_web_caller_cancellation_is_not_reported_as_a_provider_timeout()
+    {
+        await using var db = CreateDbContext();
+        var (controller, http, player, required, _, version) = await SeedMissingAsync(db);
+        using var caller = new CancellationTokenSource();
+        http.DuringRequest = () =>
+        {
+            caller.Cancel();
+            return Task.FromCanceled(caller.Token);
+        };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => controller.AddBackToTemple(player.Id, caller.Token, version));
+        Assert.Equal(1, http.Calls);
+        Assert.Equal(PlayerStatus.MISSING_PENDING_REVIEW, player.Status);
+        Assert.Equal("OPEN", required.Status);
+        Assert.False(db.ChangeTracker.HasChanges());
+    }
+
+    [Theory]
     [InlineData("<html>error</html>", false)]
     [InlineData("username,role\nOther,officer\nBroken", false)]
     [InlineData("Player,Role\nMissing,new-role", false)]
@@ -273,11 +375,19 @@ public sealed class ReviewControllerTests
         public string? TempleWriteId { get; private set; }
         public bool Fail { get; set; }
         public string? WomCsv { get; set; }
+        public List<HttpMethod> WomMethods { get; } = [];
+        public JsonElement WomMember { get; private set; }
         public Func<Task>? DuringRequest { get; set; }
         public HttpClient CreateClient(string name) => new(this, disposeHandler: false);
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             Calls++;
+            if (request.RequestUri!.AbsolutePath.EndsWith("/members"))
+            {
+                WomMethods.Add(request.Method);
+                using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
+                WomMember = Assert.Single(body.RootElement.GetProperty("members").EnumerateArray()).Clone();
+            }
             if (DuringRequest is not null) await DuringRequest();
             if (WomCsv is not null && request.RequestUri!.AbsolutePath.EndsWith("/csv"))
                 return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(WomCsv) };
@@ -291,7 +401,11 @@ public sealed class ReviewControllerTests
                 var form = await request.Content!.ReadAsStringAsync(ct);
                 TempleWriteId = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(form)["id"].ToString();
             }
-            return new HttpResponseMessage(Fail ? System.Net.HttpStatusCode.ServiceUnavailable : System.Net.HttpStatusCode.OK);
+            var failed = Fail || (WomCsv is not null && request.RequestUri.Host == "api.wiseoldman.net");
+            return new HttpResponseMessage(failed ? System.Net.HttpStatusCode.ServiceUnavailable : System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent("private-response")
+            };
         }
     }
 
@@ -353,7 +467,13 @@ public sealed class ReviewControllerTests
         };
         var result = remove ? await controller.RemoveFromDb(player.Id, default, version)
             : await controller.AddBackToTemple(player.Id, default, version);
-        Assert.IsType<ConflictObjectResult>(result);
+        var conflict = Assert.IsType<ConflictObjectResult>(result);
+        var body = JsonSerializer.SerializeToElement(conflict.Value, JsonSerializerOptions.Web);
+        Assert.Equal("NOT_APPLIED", body.GetProperty("trackerResult").GetString());
+        Assert.StartsWith(ReviewCases.ChangedDuringRequest, body.GetProperty("message").GetString());
+        var providers = body.GetProperty("providers");
+        Assert.Equal(remove ? "NotRequested" : "Accepted", providers.GetProperty("temple").GetProperty("request").GetString());
+        Assert.Equal(remove ? "Accepted" : "NotRequested", providers.GetProperty("wom").GetProperty("request").GetString());
         Assert.Equal(1, http.Calls);
         Assert.Equal(PlayerStatus.MISSING_PENDING_REVIEW, player.Status);
         Assert.Equal(PromotionStatus.PENDING, pending.Status);
