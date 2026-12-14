@@ -2069,8 +2069,8 @@ public class DiscordPromotionBotWorker(
         await db.SaveChangesAsync();
         if (tx is not null) await tx.CommitAsync();
 
-        var handled = $"Handled by {component.User.Username} ({action}). {providers.Describe()}";
-        await UpdateComponentMessageAsync(component, BuildHandledEmbed(component.Message.Embeds.FirstOrDefault(), handled, action == "add" ? "approve" : "dismiss"));
+        await UpdateComponentMessageAsync(component,
+            MissingReviewOutcomeEmbed.FromDiscord(player.Username, action, component.User.Username, providers));
 
         ScheduleChannelMessageDelete(
             db,
@@ -2196,8 +2196,8 @@ public class DiscordPromotionBotWorker(
         await db.SaveChangesAsync();
         if (tx is not null) await tx.CommitAsync();
 
-        var handled = $"Handled by {component.User.Username} ({action}). {providers.Describe()}";
-        await UpdateComponentMessageAsync(component, BuildHandledEmbed(component.Message.Embeds.FirstOrDefault(), handled, action == "reinstate" ? "approve" : "dismiss"));
+        await UpdateComponentMessageAsync(component,
+            MissingReviewOutcomeEmbed.FromDiscord(player.Username, action, component.User.Username, providers));
 
         ScheduleChannelMessageDelete(
             db,
@@ -7183,11 +7183,11 @@ public class DiscordPromotionBotWorker(
             var msg = await channel.GetMessageAsync(msgProp.GetUInt64());
             if (msg is IUserMessage userMessage)
             {
-                var handled = $"Handled by {handledBy} ({action}) via {source}";
+                var result = MissingReviewOutcomeEmbed.FromWeb(update, ud.RootElement, action, handledBy, source);
                 await userMessage.ModifyAsync(props =>
                 {
                     props.Components = new ComponentBuilder().Build();
-                    props.Embed = BuildHandledEmbed(userMessage.Embeds.FirstOrDefault(), handled, action == "add" ? "approve" : "dismiss");
+                    props.Embed = result;
                 });
                 ScheduleChannelMessageDelete(
                     db,

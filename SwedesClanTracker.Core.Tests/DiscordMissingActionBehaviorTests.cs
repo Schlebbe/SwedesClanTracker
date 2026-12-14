@@ -1637,7 +1637,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         }
     }
 
-    private static object CreateComponent(ulong messageId = 900UL)
+    private static object CreateComponent(ulong messageId = 900UL, Discord.Embed? sourceEmbed = null)
     {
         var userType = Type.GetType("Discord.WebSocket.SocketGlobalUser, Discord.Net.WebSocket")!;
         var messageType = Type.GetType("Discord.WebSocket.SocketUserMessage, Discord.Net.WebSocket")!;
@@ -1652,12 +1652,8 @@ public sealed partial class DiscordMissingActionBehaviorTests
         SetField(message, "<Id>k__BackingField", messageId);
         SetField(message, "<Channel>k__BackingField", channel);
         SetField(message, "<Author>k__BackingField", user);
-        var embedType = Type.GetType("Discord.Embed, Discord.Net.Core")!;
         var componentInterfaceType = Type.GetType("Discord.IMessageComponent, Discord.Net.Core")!;
-        var emptyEmbeds = typeof(ImmutableArray<>).MakeGenericType(embedType)
-            .GetField("Empty", BindingFlags.Public | BindingFlags.Static)!
-            .GetValue(null)!;
-        SetField(message, "_embeds", emptyEmbeds);
+        SetField(message, "_embeds", sourceEmbed is { } source ? ImmutableArray.Create(source) : ImmutableArray<Discord.Embed>.Empty);
         SetField(message, "<Components>k__BackingField", Array.CreateInstance(componentInterfaceType, 0));
 
         var component = RuntimeHelpers.GetUninitializedObject(componentType);
@@ -1728,6 +1724,8 @@ public sealed partial class DiscordMissingActionBehaviorTests
         public object? ComponentCollection { get; set; }
         public bool ComponentsWereSupplied { get; set; }
         public int GetCalls { get; set; }
+        public Discord.Embed? SourceEmbed { get; init; }
+        public Discord.Embed? ModifiedEmbed { get; set; }
         public string Description { get; set; } = "";
         public int SendCalls { get; set; }
         public int ModifyCalls { get; set; }
@@ -1782,8 +1780,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
             if (targetMethod.Name == "get_Channel") return Channel;
             if (targetMethod.Name == "get_Embeds")
             {
-                var embedType = Type.GetType("Discord.Embed, Discord.Net.Core")!;
-                return Array.CreateInstance(embedType, 0);
+                return State.SourceEmbed is { } source ? new[] { source } : Array.Empty<Discord.Embed>();
             }
             if (targetMethod.Name == "get_Components")
             {
@@ -1803,6 +1800,8 @@ public sealed partial class DiscordMissingActionBehaviorTests
                     var propertiesType = Type.GetType("Discord.MessageProperties, Discord.Net.Core")!;
                     var properties = Activator.CreateInstance(propertiesType)!;
                     callback.DynamicInvoke(properties);
+                    if (properties is Discord.MessageProperties { Embed.IsSpecified: true } changed)
+                        State.ModifiedEmbed = changed.Embed.Value;
                     var optionalComponents = propertiesType.GetProperty("Components")!.GetValue(properties);
                     var componentValue = ReadOptionalValue(optionalComponents);
                     CaptureComponentCollection(State, componentValue, componentValue is not null);

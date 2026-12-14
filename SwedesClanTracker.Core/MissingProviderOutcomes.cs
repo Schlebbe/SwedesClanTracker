@@ -26,7 +26,7 @@ public sealed record MissingProviderOutcome(
         }
     };
 
-    internal string Describe()
+    public string Describe()
     {
         var request = Request switch
         {
