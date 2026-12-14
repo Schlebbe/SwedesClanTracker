@@ -11,8 +11,6 @@ public interface ITrackerSyncService
 
 public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient, IWiseOldManClient wiseOldManClient) : ITrackerSyncService
 {
-    private const string DeferredDiscovery = "sync-deferred-discovery";
-
     public async Task<IReadOnlyList<int>> SyncRosterAndQueueAsync(CancellationToken ct, ISet<int>? newlyDiscovered = null)
     {
         var now = DateTimeOffset.UtcNow;
@@ -125,7 +123,7 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
                             PlayerId = player.Id,
                             EventType = "WOM_MISSING_ACTION_REQUIRED",
                             MetadataJson = interrupted
-                                ? JsonUtil.Serialize(new { player.Username, MissingAt = now, DiscoveredPlayerId = player.Id, Source = DeferredDiscovery })
+                                ? JsonUtil.Serialize(new { player.Username, MissingAt = now, DiscoveredPlayerId = player.Id, Source = DeferredDiscovery.Source })
                                 : JsonUtil.Serialize(new { player.Username, MissingAt = now }),
                             Status = "OPEN",
                             CreatedAt = now
@@ -142,20 +140,8 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
                         "MISSING_IN_ROSTER",
                         "TEMPLE_MISSING_ACTION_REQUIRED",
                         "WOM_MISSING_ACTION_REQUIRED");
-                    // Only an automatic recovery of this one WOM case can restore
-                    // the check. Never resurface an older or unrelated missing case.
-                    if (player.LastSynced is null && !previousIdentityIsControlledByMerge &&
-                        resolved is [{ EventType: "WOM_MISSING_ACTION_REQUIRED" } missing] &&
-                        IsDeferredDiscovery(missing) && IsSameDiscovery(missing, player))
-                    {
-                        db.LifecycleEvents.Add(new LifecycleEvent
-                        {
-                            PlayerId = player.Id,
-                            EventType = RenameReviewEventTypes.RecheckRequested,
-                            MetadataJson = missing.MetadataJson,
-                            CreatedAt = now
-                        });
-                    }
+                    if (!previousIdentityIsControlledByMerge && resolved is [var missing])
+                        DeferredDiscovery.Restore(db, player, missing, now);
                 }
                 if (!missingInWom)
                 {
@@ -494,13 +480,6 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
         });
     }
 
-    private static bool IsDeferredDiscovery(LifecycleEvent row) =>
-        LifecycleMetadataMatcher.HasStringProperty(row.MetadataJson, "Source", DeferredDiscovery);
-
-    private static bool IsSameDiscovery(LifecycleEvent row, Player player) =>
-        LifecycleMetadataMatcher.HasIntProperty(row.MetadataJson, "DiscoveredPlayerId", player.Id) &&
-        LifecycleMetadataMatcher.HasStringProperty(row.MetadataJson, "Username", player.Username);
-
     public async Task ProcessPlayerAsync(int playerId, CancellationToken ct, int[]? priorityRequestIds = null)
     {
         // A direct notification and roster recovery can refer to the same request.
@@ -596,9 +575,9 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
         }
         var rankResult = RankEvaluator.Evaluate(snapshot);
         player.EligibleRank = rankResult.Rank;
-        var renameRecheckRequested = rechecks.Any(e => !IsDeferredDiscovery(e));
+        var renameRecheckRequested = rechecks.Any(e => !DeferredDiscovery.IsMarker(e));
         var firstObservation = player.LastSynced is null && latestSnapshot is null &&
-            rechecks.Any(e => IsDeferredDiscovery(e) && IsSameDiscovery(e, player));
+            await DeferredDiscovery.IsPendingAsync(db, player, rechecks, ct);
         player.LastSynced = syncedAt;
         foreach (var recheck in rechecks) recheck.Status = "DONE";
         var shouldEvaluateRename = player.Status == PlayerStatus.NEW_PENDING_REVIEW || renameRecheckRequested || firstObservation;

@@ -6731,6 +6731,9 @@ public class DiscordPromotionBotWorker(
             var womAdded = await wiseOldManClient.IsMemberForReconciliationAsync(player.Username, ct);
             if (womAdded)
             {
+                // A manual decision or another recovery could have won during
+                // the membership reads. Never revive that deferred check.
+                if (DeferredDiscovery.IsMarker(ev) && !await review.IsCurrentAsync(db, ct)) continue;
                 await CloseOpenLifecycleEventsAsync(db, player.Id, "WOM_MISSING_ACTION_REQUIRED");
                 if (templeAdded is true && player.Status == PlayerStatus.MISSING_PENDING_REVIEW)
                 {
@@ -6738,6 +6741,8 @@ public class DiscordPromotionBotWorker(
                     await CloseOpenLifecycleEventsAsync(db, player.Id,
                         "MISSING_IN_ROSTER",
                         "TEMPLE_MISSING_ACTION_REQUIRED");
+                    if (review.EventIds.Length == 1)
+                        DeferredDiscovery.Restore(db, player, ev, DateTimeOffset.UtcNow);
                 }
                 ev.Status = "DONE";
                 db.LifecycleEvents.Add(new LifecycleEvent

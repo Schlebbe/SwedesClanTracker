@@ -94,6 +94,7 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
         }
 
         await CloseOpenLifecycleEventsAsync(review, ct, "NEW_PLAYER", "MERGE_SUGGESTED", "MERGE_ACTION_REQUIRED");
+        await DeferredDiscovery.RetireAsync(db, newPlayer.Id, ct);
         db.LifecycleEvents.Add(new LifecycleEvent
         {
             PlayerId = newPlayer.Id,
