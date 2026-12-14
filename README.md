@@ -67,6 +67,15 @@ npm run dev
 
 The API applies EF Core migrations on startup.
 
+### What a manual roster sync returns
+
+The authenticated legacy `POST /api/sync/run-once` reconciles the roster and
+returns e.g. `{"queued": 2}`. The field name is kept for compatibility: it
+counts **planned player IDs**, not queued or completed jobs. The API does
+not dispatch those IDs or fetch individual stats. The Worker builds its own
+plan on a separate schedule. A failed provider lookup can still leave new
+Temple discoveries saved; a failure is not a successful count of zero.
+
 ## Raspberry Pi Production
 The Pi should have:
 - PostgreSQL
