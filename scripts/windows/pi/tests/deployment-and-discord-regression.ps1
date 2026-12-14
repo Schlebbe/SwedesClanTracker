@@ -582,7 +582,7 @@ Invoke-Case "Discord config default and NoRestart branches preserve UTF8 and fai
         $default = Invoke-IsolatedScript -Fixture $fixture -RelativeScript "scripts\windows\pi\discord\set-pi-discord-config.ps1" -Arguments $commonArguments
         Assert-Equal -Actual $default.ExitCode -Expected 0 -Message "Default Discord config update should succeed: $($default.StdOut) $($default.StdErr)"
         $defaultCalls = Read-TestCalls $fixture
-        $defaultApply = @($defaultCalls | Where-Object Kind -eq "ssh" | Select-Object -Last 1).Data.RemoteCommand
+        $defaultApply = @($defaultCalls | Where-Object { $_.Kind -eq "ssh" -and $_.Data.RemoteCommand -match "install -m 0600" } | Select-Object -Last 1).Data.RemoteCommand
         Assert-Contains -Value $defaultApply -Needle "set -e" -Message "Default Discord config update must fail fast"
         Assert-Contains -Value $defaultApply -Needle "systemctl stop swedesclantracker-worker" -Message "Default Discord config must stop Worker"
         Assert-Contains -Value $defaultApply -Needle "systemctl start swedesclantracker-worker" -Message "Default Discord config must restart Worker"
@@ -595,7 +595,7 @@ Invoke-Case "Discord config default and NoRestart branches preserve UTF8 and fai
 
         $noRestart = Invoke-IsolatedScript -Fixture $fixture -RelativeScript "scripts\windows\pi\discord\set-pi-discord-config.ps1" -Arguments ($commonArguments + "-NoRestart")
         Assert-Equal -Actual $noRestart.ExitCode -Expected 0 -Message "NoRestart Discord config update should succeed"
-        $noRestartApply = @((Read-TestCalls $fixture) | Where-Object Kind -eq "ssh" | Select-Object -Last 1).Data.RemoteCommand
+        $noRestartApply = @((Read-TestCalls $fixture) | Where-Object { $_.Kind -eq "ssh" -and $_.Data.RemoteCommand -match "install -m 0600" } | Select-Object -Last 1).Data.RemoteCommand
         Assert-Contains -Value $noRestartApply -Needle "set -e" -Message "NoRestart Discord config update must fail fast"
         Assert-NotContains -Value $noRestartApply -Needle "systemctl stop" -Message "NoRestart Discord config must not stop Worker"
         Assert-NotContains -Value $noRestartApply -Needle "systemctl start" -Message "NoRestart Discord config must not start Worker"
@@ -632,7 +632,7 @@ Invoke-Case "Discord config WhatIf and apply failure have no false success" {
         Assert-Equal -Actual $whatIf.ExitCode -Expected 0 -Message "Discord config WhatIf should succeed"
         Assert-Equal -Actual @((Read-TestCalls $fixture)).Count -Expected 0 -Message "Discord config WhatIf must not read or upload config"
 
-        $failed = Invoke-IsolatedScript -Fixture $fixture -RelativeScript "scripts\windows\pi\discord\set-pi-discord-config.ps1" -Arguments $arguments -Environment @{ SCT_FAIL_SSH = "1" }
+        $failed = Invoke-IsolatedScript -Fixture $fixture -RelativeScript "scripts\windows\pi\discord\set-pi-discord-config.ps1" -Arguments $arguments -Environment @{ SCT_FAIL_STOP = "1" }
         Assert-Equal -Actual $failed.ExitCode -Expected 1 -Message "Discord config apply failure must propagate"
         $failureResult = (Read-TestCalls $fixture | Where-Object { $_.Kind -eq "result" -and -not $_.Data.Success } | Select-Object -Last 1)
         Assert-True -Condition ($null -ne $failureResult) -Message "Discord config apply failure must be reported"

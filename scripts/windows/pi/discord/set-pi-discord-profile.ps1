@@ -74,7 +74,7 @@ try {
             $setParameters.ClearDiscordRankRoleIds = $true
         }
     }
-    if (-not [string]::IsNullOrWhiteSpace($DiscordToken)) {
+    if ($PSBoundParameters.ContainsKey("DiscordToken")) {
         $setParameters.DiscordToken = $DiscordToken
     }
     if ($NoPause) { $setParameters.NoPause = $true }

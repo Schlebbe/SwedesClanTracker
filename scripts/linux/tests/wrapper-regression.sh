@@ -73,6 +73,44 @@ ssh() (
 if [[ $# -eq 2 ]]; then
   scenario=$1
   PATH=/nonexistent-sct-test-bin
+  if [[ $scenario == discord-* ]]; then
+    # The entire staging workflow is synthetic; never touch a real path.
+    mkdir() {
+      [[ $(umask) == 0077 && $* == '-m 0700 -- /tmp/sct-worker-env-'* && $scenario != discord-denied ]] || return 1
+      echo CREATED
+    }
+    id() { [[ $* == -u ]] && echo 1234; }
+    stat() {
+      case "$scenario" in
+        discord-wrong-owner) echo 1235:700 ;;
+        discord-wrong-mode) echo 1234:755 ;;
+        *) echo 1234:700 ;;
+      esac
+    }
+    rm() {
+      [[ $* == '-f -- /tmp/sct-worker-env-'*/worker.env && $scenario != discord-*cleanup-fail ]] || return 1
+      echo REMOVED
+    }
+    rmdir() {
+      [[ $* == '-- /tmp/sct-worker-env-'* ]] || return 1
+      echo CLEARED
+    }
+    sudo() {
+      case "$*" in
+        '-n install -m 0600 /tmp/sct-worker-env-'*'/worker.env /etc/swedesclantracker/worker.env')
+          [[ $scenario != discord-install-fail ]] || return 1
+          echo INSTALLED ;;
+        '-n systemctl stop swedesclantracker-worker')
+          [[ $scenario != discord-stop-fail ]] || return 1
+          echo STOPPED ;;
+        '-n systemctl start swedesclantracker-worker')
+          [[ $scenario != discord-start-fail ]] || return 1
+          echo STARTED ;;
+        '-n systemctl is-active swedesclantracker-worker') [[ $scenario != discord-inactive ]] ;;
+        *) return 99 ;;
+      esac
+    }
+  fi
   set +eu
   source "$2"
   exit $?

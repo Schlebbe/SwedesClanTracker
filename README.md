@@ -131,7 +131,7 @@ prove that Worker loaded it. Inspect the file with `get-pi-discord-profile.ps1`,
 then deliberately run `scripts/windows/pi/control-pi-worker.ps1 -Action restart`
 when ready. Use `-WhatIf` to preview changes without remote side effects.
 
-Run the isolated Pi regressions without accessing a Pi (the env check uses Git for Windows `awk.exe` on PATH):
+Run the isolated Pi regressions without accessing a Pi (on Windows put Git for Windows `bash.exe` and `awk.exe` on PATH):
 
 ```powershell
 pwsh -NoProfile -File scripts/windows/pi/tests/deployment-and-discord-regression.ps1
@@ -197,7 +197,12 @@ Discord profile switching setup (one-time on your workstation):
 Copy-Item deploy\env\discord-profiles.example.json deploy\env\discord-profiles.json
 ```
 `deploy/env/discord-profiles.json` is git-ignored. Token precedence: explicit
-`-DiscordToken`, existing Pi `worker.env`, local `DISCORD_BOT_TOKEN`, then prompt.
+`-DiscordToken`, configured Pi `worker.env`, local `DISCORD_BOT_TOKEN`, then a
+masked prompt. Blank and `CHANGE_ME` values in either fallback are skipped;
+invalid explicit values fail. Avoid typing tokens into shell history or passing
+them on a process command line. The upload uses a new private (0700) Pi directory
+and installs `worker.env` as 0600. A failed transfer or apply still triggers cleanup.
+If cleanup cannot be confirmed, check the reported path before retrying.
 The scripts enable the bot. Use a nonzero channel ID and a unique positive role ID
 per listed rank from the example. `RankRoleIds: {}` clears the file map; omitting
 `RankRoleIds` preserves it. A stored invalid map needs an explicit replacement.

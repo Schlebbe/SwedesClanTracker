@@ -17,7 +17,6 @@ param(
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "..\pi-common.ps1")
-
 . (Join-Path $PSScriptRoot "discord-profile-common.ps1")
 
 try {
@@ -34,8 +33,11 @@ try {
         exit 0
     }
 
-    $readEnv = Invoke-Ssh -HostOrIp $HostOrIp -User $User -KeyPath $KeyPath -KnownHostsPath $KnownHostsPath -RemoteCommand "sudo -n cat /etc/swedesclantracker/worker.env"
-    if ($readEnv.ExitCode -ne 0) {
+    $connection = @{ HostOrIp = $HostOrIp; User = $User; KeyPath = $KeyPath; KnownHostsPath = $KnownHostsPath }
+    try {
+        $readEnv = Invoke-Ssh @connection -RemoteCommand "sudo -n cat /etc/swedesclantracker/worker.env"
+        if ($readEnv.ExitCode -ne 0) { throw "Read failed." }
+    } catch {
         throw "Failed to read /etc/swedesclantracker/worker.env"
     }
 
@@ -48,20 +50,27 @@ try {
     $existingChannel = if ($existingMap.ContainsKey("DiscordBot__ChannelId")) { "$($existingMap["DiscordBot__ChannelId"])" } else { "" }
     $existingPetHiscores = if ($existingMap.ContainsKey("DiscordBot__PetHiscoresChannelId")) { "$($existingMap["DiscordBot__PetHiscoresChannelId"])" } else { "" }
 
-    if ([string]::IsNullOrWhiteSpace($DiscordToken)) {
-        $DiscordToken = if (-not [string]::IsNullOrWhiteSpace($existingToken)) {
-            $existingToken.Trim()
+    if (-not $PSBoundParameters.ContainsKey("DiscordToken")) {
+        if (Test-DiscordTokenConfigured $existingToken) {
+            $DiscordToken = $existingToken
         }
-        elseif (-not [string]::IsNullOrWhiteSpace($env:DISCORD_BOT_TOKEN)) {
-            $env:DISCORD_BOT_TOKEN.Trim()
+        elseif (Test-DiscordTokenConfigured $env:DISCORD_BOT_TOKEN) {
+            $DiscordToken = $env:DISCORD_BOT_TOKEN
         }
         else {
-            Prompt-NonEmpty -Label "DiscordBot token"
+            $secret = Read-Host -Prompt "DiscordBot token" -AsSecureString
+            try {
+                $DiscordToken = [System.Net.NetworkCredential]::new('', $secret).Password
+            } finally {
+                $secret.Dispose()
+            }
         }
     }
-    else {
-        $DiscordToken = $DiscordToken.Trim()
+    # Explicit invalid input must fail, not silently select a different token.
+    if (-not (Test-DiscordTokenConfigured $DiscordToken)) {
+        throw "Set a non-placeholder Discord bot token on one line."
     }
+    $DiscordToken = $DiscordToken.Trim()
 
     $DiscordAdminRoleId = if ([string]::IsNullOrWhiteSpace($DiscordAdminRoleId)) {
         if (-not [string]::IsNullOrWhiteSpace($existingAdminRole)) { $existingAdminRole.Trim() } else { Prompt-UInt64 -Label "DiscordBot admin role ID" }
@@ -75,10 +84,6 @@ try {
     $DiscordPetHiscoresChannelId = if ([string]::IsNullOrWhiteSpace($DiscordPetHiscoresChannelId)) {
         if (-not [string]::IsNullOrWhiteSpace($existingPetHiscores)) { $existingPetHiscores.Trim() } else { Prompt-UInt64 -Label "DiscordBot pet hiscores channel ID" }
     } else { $DiscordPetHiscoresChannelId.Trim() }
-
-    if (-not (Test-DiscordTokenConfigured $DiscordToken)) {
-        throw "Set a non-placeholder Discord bot token on one line."
-    }
 
     Assert-DiscordId -Name "DiscordBot admin role ID" -Value $DiscordAdminRoleId
     Assert-DiscordId -Name "DiscordBot guild ID" -Value $DiscordGuildId
@@ -137,48 +142,72 @@ try {
         }
     }
 
-    $tempFile = [System.IO.Path]::GetTempFileName()
+    # SCP may create a file using the remote account's normal umask. Keep even
+    # a partial upload inside a fresh, owner-only directory; never reuse one.
+    $stage = "/tmp/sct-worker-env-$([Guid]::NewGuid().ToString('N'))"
+    $remoteTemp = "$stage/worker.env"
+    $checkPrivate = "test x`$(stat -c '%u:%a' -- '$stage') = x`$(id -u):700"
+    $prepare = @"
+set -e
+umask 077
+mkdir -m 0700 -- '$stage'
+$checkPrivate || { rmdir -- '$stage'; exit 1; }
+"@
+    $prepared = $false
+    $failure = ""
+    $tempFile = $null
+    $step = "Could not create private staging directory on the Pi."
     try {
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::WriteAllLines($tempFile, $updatedLines, $utf8NoBom)
+        $result = Invoke-Ssh @connection -RemoteCommand $prepare
+        if ($result.ExitCode -ne 0) { throw "Preparation failed." }
+        $prepared = $true
 
-        $remoteTemp = "/tmp/sct-worker-env-$([Guid]::NewGuid().ToString("N")).tmp"
-        $copyResult = Invoke-ScpUpload -LocalPath $tempFile -RemotePath $remoteTemp -HostOrIp $HostOrIp -User $User -KeyPath $KeyPath -KnownHostsPath $KnownHostsPath
-        if ($copyResult.ExitCode -ne 0) {
-            throw "Failed to upload updated worker.env to Pi staging path."
-        }
+        $step = "Could not prepare the local worker.env upload."
+        $tempFile = [System.IO.Path]::GetTempFileName()
+        [System.IO.File]::WriteAllLines($tempFile, $updatedLines, [Text.UTF8Encoding]::new($false))
+        $step = "Failed to upload worker.env to the Pi."
+        $copyResult = Invoke-ScpUpload @connection -LocalPath $tempFile -RemotePath $remoteTemp
+        if ($copyResult.ExitCode -ne 0) { throw "Copy failed." }
 
-        $applyCommand = if ($NoRestart) {
-            @"
-set -e
-sudo -n install -m 0600 '$remoteTemp' /etc/swedesclantracker/worker.env
-sudo -n rm -f '$remoteTemp'
-"@
+        $step = "Cannot confirm configuration update. Check the Pi file and worker status before retrying."
+        $apply = @("set -e", $checkPrivate)
+        if (-not $NoRestart) { $apply += "sudo -n systemctl stop swedesclantracker-worker || exit 20" }
+        $apply += "sudo -n install -m 0600 '$remoteTemp' /etc/swedesclantracker/worker.env || exit 21"
+        if (-not $NoRestart) {
+            $apply += "sudo -n systemctl start swedesclantracker-worker || exit 22"
+            $apply += "sudo -n systemctl is-active swedesclantracker-worker || exit 23"
         }
-        else {
-            @"
-set -e
-sudo -n systemctl stop swedesclantracker-worker
-sudo -n install -m 0600 '$remoteTemp' /etc/swedesclantracker/worker.env
-sudo -n rm -f '$remoteTemp'
-sudo -n systemctl start swedesclantracker-worker
-sudo -n systemctl is-active swedesclantracker-worker
-"@
-        }
-        $applyResult = Invoke-Ssh -HostOrIp $HostOrIp -User $User -KeyPath $KeyPath -KnownHostsPath $KnownHostsPath -RemoteCommand $applyCommand
-        if ($applyResult.Output) {
-            $applyResult.Output | Out-Host
-        }
-        if ($applyResult.ExitCode -ne 0) {
-            if ($NoRestart) {
-                throw "Failed to apply new worker.env without restarting worker service."
+        $result = Invoke-Ssh @connection -RemoteCommand ($apply -join "`n")
+        if ($result.ExitCode -ne 0) {
+            switch ($result.ExitCode) {
+                20 { $step = "Failed to stop worker. Configuration was not installed." }
+                21 { $step = "Failed to install worker.env. Check the file and worker status." }
+                22 { $step = "Configuration installed, but worker start failed." }
+                23 { $step = "Configuration installed, but worker is not confirmed active." }
             }
-            throw "Failed to apply new worker.env and restart worker service."
+            throw "Apply failed."
+        }
+    } catch {
+        # Never pass through untrusted transport output or credentials.
+        $failure = $step
+    } finally {
+        if ($tempFile) {
+            try { [IO.File]::Delete($tempFile) }
+            catch { $failure += " Local cleanup failed. Check $tempFile." }
+        }
+        if ($prepared) {
+            # Same unprivileged user as the upload. Also covers partial SCP
+            # and failed stop, install, start or service verification.
+            try {
+                $cleanup = "$checkPrivate && rm -f -- '$remoteTemp' && rmdir -- '$stage'"
+                $result = Invoke-Ssh @connection -RemoteCommand $cleanup
+                if ($result.ExitCode -ne 0) { throw "Cleanup failed." }
+            } catch {
+                $failure += " Remote cleanup not confirmed. Check $stage on the Pi."
+            }
         }
     }
-    finally {
-        Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue
-    }
+    if ($failure) { throw $failure.Trim() }
 
     $rankRoleDetails = if ($hasRequestedRankRoleIds) { ", RankRoleIds=$($requestedRankRoleIds.Count)" } else { "" }
     $sanitized = "GuildId=$DiscordGuildId, ChannelId=$DiscordChannelId, PetHiscoresChannelId=$DiscordPetHiscoresChannelId, AdminRoleId=$DiscordAdminRoleId$rankRoleDetails"
@@ -187,7 +216,7 @@ sudo -n systemctl is-active swedesclantracker-worker
     Pause-IfRequested -NoPause:$NoPause
 }
 catch {
-    Write-OpResult -Success $false -Step "Discord config update failed" -Details $_.Exception.Message -NextStep "Check SSH/sudo access and retry with valid Discord IDs."
+    Write-OpResult -Success $false -Step "Discord config update failed" -Details $_.Exception.Message -NextStep "Verify the file, staging cleanup and worker state before retrying."
     Pause-IfRequested -NoPause:$NoPause
     exit 1
 }
