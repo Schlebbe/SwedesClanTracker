@@ -125,9 +125,11 @@ outside the normal application solution.
 The Windows Pi deployment script normally publishes the full stack,
 restarts the services and runs verification. Optional `-BackendOnly` skips frontend work;
 `-NoRestart` requires API and Worker to be stopped and leaves them stopped.
-Discord profile/configuration helpers still restart Worker by default;
-their optional `-NoRestart` stages configuration without changing its running
-state. Use `-WhatIf` to preview either workflow without remote side effects.
+Discord profile/configuration changes restart Worker by default. `-NoRestart`
+only stages settings. An unchanged file never triggers a restart and does **not**
+prove that Worker loaded it. Inspect the file with `get-pi-discord-profile.ps1`,
+then deliberately run `scripts/windows/pi/control-pi-worker.ps1 -Action restart`
+when ready. Use `-WhatIf` to preview changes without remote side effects.
 
 Run the isolated Pi regressions without accessing a Pi (the env check uses Git for Windows `awk.exe` on PATH):
 
@@ -135,6 +137,7 @@ Run the isolated Pi regressions without accessing a Pi (the env check uses Git f
 pwsh -NoProfile -File scripts/windows/pi/tests/deployment-and-discord-regression.ps1
 pwsh -NoProfile -File scripts/windows/pi/tests/redacted-env-regression.ps1
 pwsh -NoProfile -File scripts/windows/pi/tests/remote-failure-regression.ps1
+pwsh -NoProfile -File scripts/windows/pi/tests/discord-staging-regression.ps1
 ```
 
 ```bash
@@ -156,7 +159,7 @@ a deployment with `pwsh -NoProfile -File scripts/windows/pi/deploy-pi-stack.ps1 
 - Switch Pi worker to real Discord:
   - `scripts/windows/pi/discord/set-pi-discord-profile.ps1 -ProfileName real`
   - `scripts/windows/pi/discord/switch-pi-discord-real.ps1`
-- Compare the IDs staged in the Pi Worker env file with local Discord profiles (not proof of the active process, bot status or rank map):
+- Show the configured Discord profile on disk (not the running worker):
   - `scripts/windows/pi/discord/get-pi-discord-profile.ps1`
 - Verify Pi burn-in health:
   - `scripts/windows/pi/verify-pi-stack.ps1`
@@ -193,10 +196,14 @@ Discord profile switching setup (one-time on your workstation):
 ```powershell
 Copy-Item deploy\env\discord-profiles.example.json deploy\env\discord-profiles.json
 ```
-`deploy/env/discord-profiles.json` is git-ignored. Check the profile values
-and the workstation's `DISCORD_BOT_TOKEN` before switching. Without a token
-from `-DiscordToken` or that variable, the script reuses the token in
-`/etc/swedesclantracker/worker.env`.
+`deploy/env/discord-profiles.json` is git-ignored. Token precedence: explicit
+`-DiscordToken`, existing Pi `worker.env`, local `DISCORD_BOT_TOKEN`, then prompt.
+The scripts enable the bot. Use a nonzero channel ID and a unique positive role ID
+per listed rank from the example. `RankRoleIds: {}` clears the file map; omitting
+`RankRoleIds` preserves it. A stored invalid map needs an explicit replacement.
+File matching requires enabled settings, a non-placeholder token, matching IDs and
+an explicit matching rank map. It cannot verify the running profile, token validity,
+Discord permissions or connectivity.
 
 ### Initial setup on the Pi
 

@@ -245,6 +245,7 @@ function New-TestFixture {
 
     Copy-Item -LiteralPath (Join-Path $script:RepoRoot "scripts\windows\pi\deploy-pi-stack.ps1") -Destination (Join-Path $pi "deploy-pi-stack.ps1")
     Copy-Item -LiteralPath (Join-Path $script:RepoRoot "scripts\windows\pi\discord\set-pi-discord-config.ps1") -Destination (Join-Path $discord "set-pi-discord-config.ps1")
+    Copy-Item -LiteralPath (Join-Path $script:RepoRoot "scripts\windows\pi\discord\discord-profile-common.ps1") -Destination (Join-Path $discord "discord-profile-common.ps1")
     Copy-Item -LiteralPath (Join-Path $script:RepoRoot "scripts\windows\pi\discord\set-pi-discord-profile.ps1") -Destination (Join-Path $discord "set-pi-discord-profile.ps1")
     Copy-Item -LiteralPath (Join-Path $script:RepoRoot "scripts\windows\pi\discord\switch-pi-discord-real.ps1") -Destination (Join-Path $discord "switch-pi-discord-real.ps1")
     Copy-Item -LiteralPath (Join-Path $script:RepoRoot "scripts\windows\pi\discord\switch-pi-discord-temporary.ps1") -Destination (Join-Path $discord "switch-pi-discord-temporary.ps1")
@@ -275,7 +276,7 @@ function New-TestFixture {
         "DiscordBot__GuildId=222",
         "DiscordBot__ChannelId=333",
         "DiscordBot__PetHiscoresChannelId=444",
-        "DiscordBot__RankRoleIds__Officer=901"
+        "DiscordBot__RankRoleIds__Captain=901"
     ) -join "`n"
 
     $profiles = @{
@@ -590,7 +591,7 @@ Invoke-Case "Discord config default and NoRestart branches preserve UTF8 and fai
         $uploadedBytes = [Convert]::FromBase64String($uploaded)
         Assert-True -Condition (-not ($uploadedBytes.Length -ge 3 -and $uploadedBytes[0] -eq 0xEF -and $uploadedBytes[1] -eq 0xBB -and $uploadedBytes[2] -eq 0xBF)) -Message "worker.env upload must not contain a UTF8 BOM"
         Assert-Contains -Value ([Text.Encoding]::UTF8.GetString($uploadedBytes)) -Needle "Ångström" -Message "worker.env upload must preserve Swedish UTF8"
-        Assert-Contains -Value ([Text.Encoding]::UTF8.GetString($uploadedBytes)) -Needle "DiscordBot__RankRoleIds__Officer=901" -Message "Omitted rank-role input must preserve existing rank keys"
+        Assert-Contains -Value ([Text.Encoding]::UTF8.GetString($uploadedBytes)) -Needle "DiscordBot__RankRoleIds__Captain=901" -Message "Omitted rank-role input must preserve existing rank keys"
 
         $noRestart = Invoke-IsolatedScript -Fixture $fixture -RelativeScript "scripts\windows\pi\discord\set-pi-discord-config.ps1" -Arguments ($commonArguments + "-NoRestart")
         Assert-Equal -Actual $noRestart.ExitCode -Expected 0 -Message "NoRestart Discord config update should succeed"
