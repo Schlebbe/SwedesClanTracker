@@ -356,5 +356,6 @@ Discord only needs outbound internet access from the Pi. No inbound Discord fire
   - No stats, cancellation or a failed save leave the request OPEN. After its first attempt a retry uses a review turn, not manual priority. A restart can repeat a provider read; remote calls are not exactly-once.
   - While normal syncs are waiting, give them a turn after two review attempts. Roster refills and manual interruptions do not restart that count.
   - Exception: a newly discovered name can lose rename eligibility at the next roster check. When a normal turn is due, first try this pass's remaining discoveries in order, then take the owed normal turn. A retry or repeated NEW status does not renew the exception.
+  - If a discovered member temporarily has no WOM role, then returns before any accepted stats, that first observation still gets one rename check. This requires the same player and discovery evidence. It does not revisit established players or override missing reviews.
   - Otherwise each queue runs oldest queued first, without waiting for the other. The queue is process-local; sustained manual requests or new discoveries can still delay normal refreshes.
 - Frontend calls backend endpoints only; no direct Temple/WiseOldMan calls from the browser.

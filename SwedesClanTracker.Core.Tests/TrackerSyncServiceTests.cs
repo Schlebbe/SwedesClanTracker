@@ -57,6 +57,112 @@ public class TrackerSyncServiceTests
         Assert.Equal(normal.Id, next);
     }
 
+    [Theory]
+    [InlineData("immediate", true)]
+    [InlineData("wom-recovered", true)]
+    [InlineData("interrupted", true)]
+    [InlineData("no-evidence", false)]
+    [InlineData("changed-name", false)]
+    [InlineData("changed-after-recovery", false)]
+    [InlineData("migrated-snapshot", false)]
+    [InlineData("accepted-while-missing", false)]
+    [InlineData("already-active", false)]
+    [InlineData("first-nonmatch", false)]
+    public async Task Discovery_rename_uses_the_same_first_observation_across_wom_churn(string path, bool shouldMatch)
+    {
+        await using var db = CreateDbContext();
+        var former = new Player { Username = "Former", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        var unrelated = new Player { Username = "Unrelated", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        db.AddRange(former, unrelated);
+        if (path == "already-active")
+            db.Add(new Player { Username = "New Name", Status = PlayerStatus.ACTIVE });
+        await db.SaveChangesAsync();
+        var now = DateTimeOffset.UtcNow;
+        db.AddRange(
+            new PlayerSnapshot { PlayerId = former.Id, Timestamp = now.AddHours(-2),
+                TotalLevel = 2088, Ehb = 290, Ehp = 627, Collections = 325, PetCount = 4 },
+            new PlayerSnapshot { PlayerId = former.Id, Timestamp = now.AddHours(-1),
+                TotalLevel = 2088, Ehb = 990, Ehp = 627, Collections = 325, PetCount = 4 },
+            new PlayerSnapshot { PlayerId = unrelated.Id, Timestamp = now.AddHours(-1),
+                TotalLevel = 1400, Ehb = 2, Ehp = 50, Collections = 10, PetCount = 0 });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        var wom = new MutableWiseOldManClient();
+        var matching = new PlayerStatsDto(2088, 290, 627, 325);
+        string name = "New Name";
+        TrackerSyncService Service(PlayerStatsDto? stats = null) =>
+            new(db, new FakeTempleClient([name.Replace(' ', '_')], stats, 4), wom);
+        if (path is not ("immediate" or "already-active"))
+        {
+            wom.GetMemberRolesException = new HttpRequestException("WOM unavailable");
+            await Assert.ThrowsAsync<HttpRequestException>(() => Service().SyncRosterAndQueueAsync(default));
+            wom.GetMemberRolesException = null;
+            db.ChangeTracker.Clear();
+            if (path == "no-evidence")
+            {
+                (await db.LifecycleEvents.SingleAsync(e => e.EventType == "NEW_PLAYER")).Status = "DONE";
+                await db.SaveChangesAsync();
+            }
+        }
+
+        if (path is not ("immediate" or "wom-recovered"))
+        {
+            var subject = Assert.Single(await Service().SyncRosterAndQueueAsync(default));
+            db.ChangeTracker.Clear();
+            var missing = await db.Players.SingleAsync(p => p.Id == subject);
+            Assert.Equal(PlayerStatus.MISSING_PENDING_REVIEW, missing.Status);
+            if (path == "changed-name")
+            {
+                missing.Username = name = "Changed";
+                await db.SaveChangesAsync();
+            }
+            // No accepted stats while missing is different from a completed observation.
+            await Service(path == "accepted-while-missing" ? matching : null).ProcessPlayerAsync(subject, default);
+            db.ChangeTracker.Clear();
+        }
+
+        wom.Roles = new Dictionary<string, string> { [name] = "Brassican" };
+        var id = Assert.Single(await Service().SyncRosterAndQueueAsync(default));
+        db.ChangeTracker.Clear();
+        if (path is not ("immediate" or "wom-recovered"))
+            Assert.Equal(PlayerStatus.ACTIVE, (await db.Players.AsNoTracking().SingleAsync(p => p.Id == id)).Status);
+        if (path == "changed-after-recovery")
+        {
+            (await db.Players.SingleAsync(p => p.Id == id)).Username = "Changed";
+            await db.SaveChangesAsync();
+        }
+        if (path == "migrated-snapshot")
+        {
+            db.Add(new PlayerSnapshot { PlayerId = id, Timestamp = now,
+                TotalLevel = 2088, Ehb = 290, Ehp = 627, Collections = 325, PetCount = 4 });
+            await db.SaveChangesAsync();
+        }
+        // A no-data refresh does not consume the opportunity. The second accepted
+        // sample must not create another suggestion, even if it matches perfectly.
+        await Service().ProcessPlayerAsync(id, default);
+        db.ChangeTracker.Clear();
+        await Service(path == "first-nonmatch" ? new(1800, 40, 100, 25) : matching).ProcessPlayerAsync(id, default);
+        db.ChangeTracker.Clear();
+        await Service(matching).ProcessPlayerAsync(id, default);
+        db.ChangeTracker.Clear();
+        var expected = shouldMatch ? PlayerStatus.MERGE_SUGGESTED : PlayerStatus.ACTIVE;
+        Assert.Equal(expected, (await db.Players.SingleAsync(p => p.Id == id)).Status);
+        var reviews = await db.LifecycleEvents.Where(e => e.PlayerId == id && e.EventType == "MERGE_ACTION_REQUIRED").ToListAsync();
+        Assert.DoesNotContain(await db.LifecycleEvents.Where(e => e.PlayerId == id && e.Status == "OPEN").ToListAsync(),
+            e => e.EventType == RenameReviewEventTypes.RecheckRequested);
+        if (!shouldMatch)
+        {
+            Assert.Empty(reviews);
+            return;
+        }
+        var review = Assert.Single(reviews);
+        Assert.Equal("OPEN", review.Status);
+        Assert.True(LifecycleMetadataMatcher.HasIntProperty(review.MetadataJson, "SuggestedPreviousPlayerId", former.Id));
+        Assert.True(LifecycleMetadataMatcher.HasStringProperty(review.MetadataJson, "Source", "sync-auto-rename"));
+        Assert.DoesNotContain(unrelated.Username, review.MetadataJson);
+    }
+
     [Fact]
     public async Task Refilled_new_players_with_no_stats_do_not_extend_discovery_priority()
     {

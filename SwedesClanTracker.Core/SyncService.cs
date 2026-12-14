@@ -11,6 +11,8 @@ public interface ITrackerSyncService
 
 public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient, IWiseOldManClient wiseOldManClient) : ITrackerSyncService
 {
+    private const string DeferredDiscovery = "sync-deferred-discovery";
+
     public async Task<IReadOnlyList<int>> SyncRosterAndQueueAsync(CancellationToken ct, ISet<int>? newlyDiscovered = null)
     {
         var now = DateTimeOffset.UtcNow;
@@ -104,19 +106,27 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
                 player.LastSeen = now;
                 if (missingInWom && player.Status is not (PlayerStatus.MERGE_SUGGESTED or PlayerStatus.REMOVED_CONFIRMED))
                 {
+                    var wasNew = player.Status == PlayerStatus.NEW_PENDING_REVIEW && player.LastSynced is null;
                     player.Status = PlayerStatus.MISSING_PENDING_REVIEW;
-                    await CloseOpenLifecycleEventsAsync(player.Id, ct, "NEW_PLAYER", "MERGE_SUGGESTED", "MERGE_ACTION_REQUIRED");
+                    var closed = await CloseOpenLifecycleEventsAsync(player.Id, ct, "NEW_PLAYER", "MERGE_SUGGESTED", "MERGE_ACTION_REQUIRED");
                     var hasWomPendingAction = await db.LifecycleEvents.AnyAsync(x =>
                         x.PlayerId == player.Id &&
                         x.EventType == "WOM_MISSING_ACTION_REQUIRED" &&
                         x.Status == "OPEN", ct);
                     if (!hasWomPendingAction)
                     {
+                        // Carry only a proven discovery through a transient WOM absence.
+                        // A blank LastSynced on a legacy ACTIVE identity is not evidence.
+                        var interrupted = wasNew && !previousIdentityIsControlledByMerge &&
+                            closed is [{ EventType: "NEW_PLAYER" } discovery] &&
+                            LifecycleMetadataMatcher.HasStringProperty(discovery.MetadataJson, "Username", player.Username);
                         db.LifecycleEvents.Add(new LifecycleEvent
                         {
                             PlayerId = player.Id,
                             EventType = "WOM_MISSING_ACTION_REQUIRED",
-                            MetadataJson = JsonUtil.Serialize(new { player.Username, MissingAt = now }),
+                            MetadataJson = interrupted
+                                ? JsonUtil.Serialize(new { player.Username, MissingAt = now, DiscoveredPlayerId = player.Id, Source = DeferredDiscovery })
+                                : JsonUtil.Serialize(new { player.Username, MissingAt = now }),
                             Status = "OPEN",
                             CreatedAt = now
                         });
@@ -125,13 +135,27 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
                 else if (player.Status == PlayerStatus.MISSING_PENDING_REVIEW)
                 {
                     player.Status = PlayerStatus.ACTIVE;
-                    await CloseOpenLifecycleEventsAsync(player.Id, ct,
+                    var resolved = await CloseOpenLifecycleEventsAsync(player.Id, ct,
                         "NEW_PLAYER",
                         "MERGE_SUGGESTED",
                         "MERGE_ACTION_REQUIRED",
                         "MISSING_IN_ROSTER",
                         "TEMPLE_MISSING_ACTION_REQUIRED",
                         "WOM_MISSING_ACTION_REQUIRED");
+                    // Only an automatic recovery of this one WOM case can restore
+                    // the check. Never resurface an older or unrelated missing case.
+                    if (player.LastSynced is null && !previousIdentityIsControlledByMerge &&
+                        resolved is [{ EventType: "WOM_MISSING_ACTION_REQUIRED" } missing] &&
+                        IsDeferredDiscovery(missing) && IsSameDiscovery(missing, player))
+                    {
+                        db.LifecycleEvents.Add(new LifecycleEvent
+                        {
+                            PlayerId = player.Id,
+                            EventType = RenameReviewEventTypes.RecheckRequested,
+                            MetadataJson = missing.MetadataJson,
+                            CreatedAt = now
+                        });
+                    }
                 }
                 if (!missingInWom)
                 {
@@ -470,6 +494,13 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
         });
     }
 
+    private static bool IsDeferredDiscovery(LifecycleEvent row) =>
+        LifecycleMetadataMatcher.HasStringProperty(row.MetadataJson, "Source", DeferredDiscovery);
+
+    private static bool IsSameDiscovery(LifecycleEvent row, Player player) =>
+        LifecycleMetadataMatcher.HasIntProperty(row.MetadataJson, "DiscoveredPlayerId", player.Id) &&
+        LifecycleMetadataMatcher.HasStringProperty(row.MetadataJson, "Username", player.Username);
+
     public async Task ProcessPlayerAsync(int playerId, CancellationToken ct, int[]? priorityRequestIds = null)
     {
         // A direct notification and roster recovery can refer to the same request.
@@ -491,7 +522,6 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
             ? await db.LifecycleEvents.Where(x => x.PlayerId == player.Id &&
                 x.EventType == RenameReviewEventTypes.RecheckRequested && x.Status == "OPEN").ToListAsync(ct)
             : [];
-        var renameRecheckRequested = rechecks.Count != 0;
         var stats = await templeClient.GetPlayerStatsAsync(player.Username, ct);
         if (stats is null) return;
         var apiPets = await templeClient.GetPetsAsync(player.Username, ct);
@@ -566,8 +596,12 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
         }
         var rankResult = RankEvaluator.Evaluate(snapshot);
         player.EligibleRank = rankResult.Rank;
+        var renameRecheckRequested = rechecks.Any(e => !IsDeferredDiscovery(e));
+        var firstObservation = player.LastSynced is null && latestSnapshot is null &&
+            rechecks.Any(e => IsDeferredDiscovery(e) && IsSameDiscovery(e, player));
         player.LastSynced = syncedAt;
-        var shouldEvaluateRename = player.Status == PlayerStatus.NEW_PENDING_REVIEW || renameRecheckRequested;
+        foreach (var recheck in rechecks) recheck.Status = "DONE";
+        var shouldEvaluateRename = player.Status == PlayerStatus.NEW_PENDING_REVIEW || renameRecheckRequested || firstObservation;
         if (shouldEvaluateRename)
         {
             var missingCandidates = await db.Players
@@ -630,8 +664,6 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
                 player.Status = PlayerStatus.ACTIVE;
                 await CloseOpenLifecycleEventsAsync(player.Id, ct, "NEW_PLAYER", "MERGE_SUGGESTED", "MERGE_ACTION_REQUIRED");
             }
-
-            foreach (var recheck in rechecks) recheck.Status = "DONE";
         }
 
         // Removed identities can still supply recovery history, but not new promotions.
@@ -802,7 +834,7 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
         });
     }
 
-    private async Task CloseOpenLifecycleEventsAsync(int playerId, CancellationToken ct, params string[] eventTypes)
+    private async Task<List<LifecycleEvent>> CloseOpenLifecycleEventsAsync(int playerId, CancellationToken ct, params string[] eventTypes)
     {
         var events = await db.LifecycleEvents
             .Where(x => x.PlayerId == playerId && x.Status == "OPEN" && eventTypes.Contains(x.EventType))
@@ -811,6 +843,7 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
         {
             ev.Status = "DONE";
         }
+        return events;
     }
 
     private static string GetWomRankMismatchDirection(string expectedRank, string actualWomRole)
