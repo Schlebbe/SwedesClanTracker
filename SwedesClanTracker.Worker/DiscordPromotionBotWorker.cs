@@ -4082,6 +4082,8 @@ public class DiscordPromotionBotWorker(
             hardDeleteAfterUtc);
     }
 
+    // Active review posters run before requeue processing. Neither step can
+    // treat a permission failure or an inaccessible old channel as a lost card.
     private async Task<(PostedMessageLookupState State, IUserMessage? Message, ulong? ChannelId, ulong? MessageId)> TryGetPostedUserMessageAsync(
         LifecycleEvent postedEvent,
         string context,
@@ -6587,7 +6589,7 @@ public class DiscordPromotionBotWorker(
                 await CancelOpenMissingCardDeleteScheduleAsync(db, postedEvent, ct);
                 var lookupKey = $"temple-missing:{ev.Id}";
                 if (IsLookupBackoffActive(lookupKey)) continue;
-                var (lookupState, liveDiscordMessage, channelId, messageId) = await TryGetPostedUserMessageAsync(postedEvent, lookupKey);
+                var (lookupState, liveDiscordMessage, channelId, messageId) = await TryGetPostedUserMessageAsync(postedEvent, lookupKey, requireConfirmedMissing: true);
                 if (lookupState == PostedMessageLookupState.Unknown)
                 {
                     SetLookupBackoff(lookupKey);
@@ -6825,7 +6827,7 @@ public class DiscordPromotionBotWorker(
                 await CancelOpenMissingCardDeleteScheduleAsync(db, postedEvent, ct);
                 var lookupKey = $"wom-missing:{ev.Id}";
                 if (IsLookupBackoffActive(lookupKey)) continue;
-                var (lookupState, liveDiscordMessage, channelId, messageId) = await TryGetPostedUserMessageAsync(postedEvent, lookupKey);
+                var (lookupState, liveDiscordMessage, channelId, messageId) = await TryGetPostedUserMessageAsync(postedEvent, lookupKey, requireConfirmedMissing: true);
                 if (lookupState == PostedMessageLookupState.Unknown)
                 {
                     SetLookupBackoff(lookupKey);
@@ -7052,7 +7054,7 @@ public class DiscordPromotionBotWorker(
             {
                 var lookupKey = $"wom-only:{ev.Id}";
                 if (IsLookupBackoffActive(lookupKey)) continue;
-                var (lookupState, liveDiscordMessage, channelId, messageId) = await TryGetPostedUserMessageAsync(latestPostedEvent, lookupKey);
+                var (lookupState, liveDiscordMessage, channelId, messageId) = await TryGetPostedUserMessageAsync(latestPostedEvent, lookupKey, requireConfirmedMissing: true);
                 if (lookupState == PostedMessageLookupState.Unknown)
                 {
                     SetLookupBackoff(lookupKey);
@@ -7217,7 +7219,7 @@ public class DiscordPromotionBotWorker(
             {
                 var lookupKey = $"wom-rank-mismatch:{ev.Id}";
                 if (IsLookupBackoffActive(lookupKey)) continue;
-                var (lookupState, liveDiscordMessage, postedChannelId, postedMessageId) = await TryGetPostedUserMessageAsync(postedEvent, lookupKey);
+                var (lookupState, liveDiscordMessage, postedChannelId, postedMessageId) = await TryGetPostedUserMessageAsync(postedEvent, lookupKey, requireConfirmedMissing: true);
                 if (lookupState == PostedMessageLookupState.Unknown)
                 {
                     SetLookupBackoff(lookupKey);
@@ -8435,7 +8437,7 @@ public class DiscordPromotionBotWorker(
                     continue;
                 // Old buttons carried only PlayerId. Refresh live cards in place;
                 // a historical post alone must not strand a changed/legacy case.
-                var lookup = await TryGetPostedUserMessageAsync(posted, $"merge:{ev.Id}");
+                var lookup = await TryGetPostedUserMessageAsync(posted, $"merge:{ev.Id}", requireConfirmedMissing: true);
                 if (lookup.State == PostedMessageLookupState.Unknown) continue;
                 existing = lookup.Message;
             }

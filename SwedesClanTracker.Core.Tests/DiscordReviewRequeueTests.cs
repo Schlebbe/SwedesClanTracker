@@ -160,6 +160,85 @@ public sealed partial class DiscordMissingActionBehaviorTests
         Assert.Equal("DONE", (await db.LifecycleEvents.AsNoTracking().SingleAsync(x => x.Id == request.Id)).Status);
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.Forbidden, DiscordErrorCode.MissingPermissions)]
+    [InlineData(HttpStatusCode.NotFound, DiscordErrorCode.UnknownChannel)]
+    public async Task Requeue_cannot_be_preempted_by_active_poster_on_an_inaccessible_old_channel(
+        HttpStatusCode status, DiscordErrorCode code)
+    {
+        await using var db = CreateDbContext();
+        var (player, required) = await SeedMismatchAsync(db, "Brassican", "Captain");
+        var old = new FakeMessageState();
+        var destination = new FakeMessageState();
+        var oldChannel = CreateFakeMessageChannel(old, 321, 900);
+        var writableChannel = CreateFakeMessageChannel(destination, 322, 901);
+        var denied = DispatchProxy.Create<IMessageChannel, InaccessibleChannel>();
+        var blocked = (InaccessibleChannel)denied;
+        blocked.Failure = new Discord.Net.HttpException(status, null!, code);
+        var inaccessible = false;
+        await using var provider = BuildProvider(db, new FakeWiseOldManClient());
+        var worker = CreateWorker(provider, new RecordingHttpClientFactory(), new DiscordPromotionBotWorkerTestHooks
+        {
+            ResolveMessageChannelAsync = id => Task.FromResult<object?>(id switch
+            {
+                321 => inaccessible ? denied : oldChannel,
+                322 => writableChannel,
+                _ => throw new InvalidOperationException()
+            })
+        });
+        SetWorkerDiscordState(worker, 321);
+        Task Post() => InvokePrivateAsync(worker, "PostWomRankMismatchMessages", CancellationToken.None);
+        async Task Tick()
+        {
+            await Post(); // The real maintenance pass posts first, then processes requeues.
+            await InvokePrivateAsync(worker, "ProcessReviewCardRequeueRequests", CancellationToken.None);
+        }
+
+        await Post();
+        var original = await db.LifecycleEvents.AsNoTracking().SingleAsync(x => x.EventType == "WOM_RANK_MISMATCH_DISCORD_POSTED");
+        var request = await QueueRepostAsync(db, player.Id);
+        inaccessible = true;
+        SetWorkerDiscordState(worker, 322);
+        await Tick();
+        Assert.Equal(0, destination.SendCalls);
+        Assert.Equal(new ulong[] { 900, 900 }, blocked.MessageIds);
+        Assert.Equal("OPEN", request.Status);
+        Assert.Equal(original.MetadataJson, (await db.LifecycleEvents.AsNoTracking().SingleAsync(x => x.Id == original.Id)).MetadataJson);
+        Assert.False(await db.LifecycleEvents.AnyAsync(x => x.EventType == "DISCORD_POSTED_MESSAGE_MISSING"));
+
+        inaccessible = false;
+        await Tick();
+        Assert.Equal(1, old.DeleteCalls);
+        Assert.Equal("DONE", request.Status);
+        Assert.Equal(0, destination.SendCalls);
+        await Tick();
+        await Tick();
+        Assert.Equal(1, destination.SendCalls);
+        Assert.Equal(0, destination.DeleteCalls);
+        Assert.Equal(1, old.DeleteCalls);
+        Assert.Equal("OPEN", required.Status);
+        var replacement = await db.LifecycleEvents.AsNoTracking().SingleAsync(x => x.EventType == original.EventType && x.Id != original.Id);
+        Assert.Equal(322UL, ExtractMetadataUlong(replacement.MetadataJson, "ChannelId"));
+        Assert.Equal(901UL, ExtractMetadataUlong(replacement.MetadataJson, "DiscordMessageId"));
+    }
+
+    private class InaccessibleChannel : DispatchProxy
+    {
+        public Exception Failure { get; set; } = null!;
+        public List<ulong> MessageIds { get; } = [];
+
+        protected override object? Invoke(MethodInfo? method, object?[]? args)
+        {
+            if (method?.Name == "get_Id") return 321UL;
+            if (method?.Name == "GetMessageAsync")
+            {
+                MessageIds.Add((ulong)args![0]!);
+                throw Failure;
+            }
+            throw new NotSupportedException(method?.Name);
+        }
+    }
+
     private static async Task<LifecycleEvent> QueueRepostAsync(TrackerDbContext db, int playerId)
     {
         var review = (await ReviewCases.ReadAsync(db, default)).Get(playerId)!;
