@@ -111,6 +111,9 @@ public sealed class PromotionsControllerTests
     [InlineData("posted")]
     [InlineData("new-id")]
     [InlineData("new-name")]
+    [InlineData("suggestion-owner")]
+    [InlineData("suggestion-id")]
+    [InlineData("suggestion-name")]
     public async Task Related_open_merge_pauses_dismiss_and_approval_until_closed(string relation)
     {
         await using var db = CreateDbContext();
@@ -118,13 +121,13 @@ public sealed class PromotionsControllerTests
         player.Username = "Synthetic One";
         var merge = new LifecycleEvent
         {
-            PlayerId = relation == "owner" ? player.Id : 90,
-            EventType = "MERGE_ACTION_REQUIRED",
+            PlayerId = relation is "owner" or "suggestion-owner" ? player.Id : 90,
+            EventType = relation.StartsWith("suggestion-") ? "MERGE_SUGGESTED" : "MERGE_ACTION_REQUIRED",
             MetadataJson = relation switch
             {
                 "previous-id" => JsonUtil.Serialize(new { PreviousPlayerId = player.Id }),
-                "suggested-id" => JsonUtil.Serialize(new { SuggestedPreviousPlayerId = player.Id }),
-                "previous-name" => JsonUtil.Serialize(new { SuggestedPrevious = "synthetic_one" }),
+                "suggested-id" or "suggestion-id" => JsonUtil.Serialize(new { SuggestedPreviousPlayerId = player.Id }),
+                "previous-name" or "suggestion-name" => JsonUtil.Serialize(new { SuggestedPrevious = "synthetic_one" }),
                 "new-id" => JsonUtil.Serialize(new { NewPlayerId = player.Id }),
                 "new-name" => JsonUtil.Serialize(new { NewPlayer = "synthetic_one" }),
                 _ => "{}"
@@ -138,7 +141,7 @@ public sealed class PromotionsControllerTests
             });
         db.AddRange(merge, new LifecycleEvent
         {
-            PlayerId = 91, EventType = "MERGE_ACTION_REQUIRED",
+            PlayerId = 91, EventType = merge.EventType,
             MetadataJson = JsonUtil.Serialize(new
             {
                 SuggestedPrevious = "Synthetic Other",
@@ -153,6 +156,7 @@ public sealed class PromotionsControllerTests
         Assert.Equal(0, JsonSerializer.SerializeToElement(bulk.Value).GetProperty("approved").GetInt32());
         Assert.All(await db.PromotionCandidates.AsNoTracking().ToListAsync(), x => Assert.Equal(PromotionStatus.PENDING, x.Status));
         Assert.False(await db.LifecycleEvents.AnyAsync(x => x.EventType == "PROMOTION_DISCORD_ACTION_APPLIED"));
+        Assert.False(db.ChangeTracker.HasChanges());
         Assert.Equal(0, wom.Reads);
         Assert.Empty(wom.Updates);
 
@@ -165,6 +169,54 @@ public sealed class PromotionsControllerTests
         Assert.Equal(PromotionStatus.DISMISSED, lower.Status);
         Assert.Equal(PromotionStatus.APPROVED, higher.Status);
         Assert.Equal(2, await db.LifecycleEvents.CountAsync(x => x.EventType == "PROMOTION_DISCORD_ACTION_APPLIED"));
+    }
+
+    [Theory]
+    [InlineData("exact-first", true)]
+    [InlineData("exact-other", false)]
+    [InlineData("legacy", true)]
+    [InlineData("other-requirement", false)]
+    [InlineData("other-owner", false)]
+    [InlineData("invalid-id", false)]
+    public async Task Promotion_posted_fallback_only_reserves_the_previous_identity_for_this_requirement(
+        string scenario, bool reserved)
+    {
+        await using var db = CreateDbContext();
+        var (controller, player, lower, higher, wom) = await SeedCompetingPromotionsAsync(db, higherFirst: true);
+        var merge = new LifecycleEvent { PlayerId = 90, EventType = "MERGE_ACTION_REQUIRED" };
+        db.Add(merge);
+        await db.SaveChangesAsync();
+
+        void Post(int owner, object metadata, int minutes) => db.Add(new LifecycleEvent
+        {
+            PlayerId = owner, EventType = "MERGE_DISCORD_POSTED", Status = "DONE",
+            MetadataJson = JsonUtil.Serialize(metadata), CreatedAt = DateTimeOffset.UtcNow.AddMinutes(minutes)
+        });
+        if (scenario is "exact-first" or "exact-other")
+            Post(90, new { RequiredEventId = merge.Id.ToString(), PreviousPlayerId = scenario == "exact-first" ? player.Id : 80 }, -3);
+        if (scenario is "legacy" or "exact-first" or "exact-other")
+            Post(90, new { PreviousPlayer = scenario == "exact-first" ? "Other" : player.Username }, -2);
+        if (scenario == "other-owner") Post(91, new { RequiredEventId = merge.Id, PreviousPlayerId = player.Id }, -1);
+        if (scenario == "invalid-id") Post(90, new { RequiredEventId = "bad-id", PreviousPlayerId = player.Id }, -1);
+        Post(90, new { RequiredEventId = merge.Id + 1, PreviousPlayerId = scenario == "exact-first" ? 80 : player.Id }, 0);
+        await db.SaveChangesAsync();
+
+        var dismissal = await controller.Dismiss(lower.Id, default);
+        var approval = await controller.Approve(higher.Id, default);
+        if (reserved)
+        {
+            Assert.IsType<ConflictObjectResult>(dismissal);
+            Assert.Equal(409, Assert.IsAssignableFrom<ObjectResult>(approval).StatusCode);
+            Assert.Equal(0, wom.Reads);
+            Assert.Equal(PromotionStatus.PENDING, lower.Status);
+            Assert.Equal(PromotionStatus.PENDING, higher.Status);
+        }
+        else
+        {
+            Assert.IsType<OkResult>(dismissal);
+            Assert.IsType<OkObjectResult>(approval);
+            Assert.Equal(["Captain"], wom.Updates);
+        }
     }
 
     [Fact]

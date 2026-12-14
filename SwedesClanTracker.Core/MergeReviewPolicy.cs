@@ -37,7 +37,11 @@ public static class MergeReviewPolicy
                     x.Entity.Status == "OPEN")
                 .Select(x => x.Entity));
         }
-        return await ResolvePreviousAsync(db.LifecycleEvents, openMerges, ct);
+        var postedMerges = await db.LifecycleEvents
+            .Where(x => x.EventType == "MERGE_DISCORD_POSTED")
+            .OrderByDescending(x => x.CreatedAt)
+            .ToListAsync(ct);
+        return ResolvePrevious(openMerges, merge => postedMerges.FirstOrDefault(x => x.PlayerId == merge.PlayerId));
     }
 
     // Existing Discord card guard: both sides of the active pair are reserved,
@@ -60,22 +64,46 @@ public static class MergeReviewPolicy
         // A preflight or a prior bulk decision may have tracked a different pair.
         // Re-read under the decision lock, including the legacy posted fallback.
         var events = db.LifecycleEvents.AsNoTracking();
-        var openMerges = await events.Where(x => x.EventType == "MERGE_ACTION_REQUIRED" && x.Status == "OPEN")
-            .ToListAsync(ct);
+        var openMerges = await events.Where(x => x.Status == "OPEN" &&
+            (x.EventType == "MERGE_ACTION_REQUIRED" || x.EventType == "MERGE_SUGGESTED")).ToListAsync(ct);
         if (openMerges.Count == 0) return false;
-        if (openMerges.Any(x => RelatesToPromotion(x, playerId, username))) return true;
-        var references = await ResolvePreviousAsync(events, openMerges, ct);
+        // A suggestion still reserves its owner and named previous identity
+        // while sync repairs the missing requirement. It has no card of its own.
+        if (openMerges.Any(x => x.PlayerId == playerId ||
+            (x.EventType == "MERGE_ACTION_REQUIRED" && RelatesToPromotion(x, playerId, username)))) return true;
+        var owners = openMerges.Where(x => x.EventType == "MERGE_ACTION_REQUIRED").Select(x => x.PlayerId).ToArray();
+        var posts = owners.Length == 0 ? [] : await events
+            .Where(x => x.EventType == "MERGE_DISCORD_POSTED" && owners.Contains(x.PlayerId))
+            .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id).ToListAsync(ct);
+        var references = ResolvePrevious(openMerges, merge => FindPromotionPost(merge, posts));
         return ControlsPreviousIdentity(references, playerId, username);
     }
 
-    private static async Task<IReadOnlyList<OpenMergeReviewReference>> ResolvePreviousAsync(
-        IQueryable<LifecycleEvent> events, List<LifecycleEvent> openMerges, CancellationToken ct)
+    private static LifecycleEvent? FindPromotionPost(LifecycleEvent merge, IEnumerable<LifecycleEvent> posts)
     {
-        var postedMerges = await events
-            .Where(x => x.EventType == "MERGE_DISCORD_POSTED")
-            .OrderByDescending(x => x.CreatedAt)
-            .ToListAsync(ct);
+        if (merge.EventType != "MERGE_ACTION_REQUIRED") return null;
+        LifecycleEvent? legacy = null;
+        foreach (var post in posts)
+        {
+            if (post.PlayerId != merge.PlayerId) continue;
+            var metadata = ReadMetadata(post.MetadataJson);
+            if (metadata.TryGetValue("RequiredEventId", out var id))
+            {
+                if (ParseInt(id) == merge.Id) return post;
+            }
+            else
+            {
+                // Older cards can lack the key. An invalid or different ID
+                // is not a legacy match, even on the latest post for this owner.
+                legacy ??= post;
+            }
+        }
+        return legacy;
+    }
 
+    private static IReadOnlyList<OpenMergeReviewReference> ResolvePrevious(
+        List<LifecycleEvent> openMerges, Func<LifecycleEvent, LifecycleEvent?> findPost)
+    {
         return openMerges
             .Select(merge =>
             {
@@ -84,7 +112,7 @@ public static class MergeReviewPolicy
                 var suggestedPlayerId = ParseInt(Pick(metadata, "SuggestedPreviousPlayerId", "PreviousPlayerId"));
                 if (string.IsNullOrWhiteSpace(suggestedUsername) && !suggestedPlayerId.HasValue)
                 {
-                    var posted = postedMerges.FirstOrDefault(x => x.PlayerId == merge.PlayerId);
+                    var posted = findPost(merge);
                     if (posted is not null)
                     {
                         var postedMetadata = ReadMetadata(posted.MetadataJson);

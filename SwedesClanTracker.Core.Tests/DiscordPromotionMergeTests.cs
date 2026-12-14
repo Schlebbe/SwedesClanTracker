@@ -12,7 +12,12 @@ public sealed partial class DiscordMissingActionBehaviorTests
     [InlineData("dismiss", false)]
     [InlineData("approve", true)]
     [InlineData("approve", false)]
-    public async Task Related_open_merge_pauses_both_Discord_promotion_buttons(string action, bool owner)
+    [InlineData("dismiss", true, "MERGE_SUGGESTED")]
+    [InlineData("dismiss", false, "MERGE_SUGGESTED")]
+    [InlineData("approve", true, "MERGE_SUGGESTED")]
+    [InlineData("approve", false, "MERGE_SUGGESTED")]
+    public async Task Related_open_merge_pauses_both_Discord_promotion_buttons(
+        string action, bool owner, string type = "MERGE_ACTION_REQUIRED")
     {
         await using var db = CreateDbContext();
         var player = new Player { Username = "Synthetic", Status = PlayerStatus.ACTIVE, EligibleRank = "Commander" };
@@ -27,7 +32,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         db.Add(new LifecycleEvent
         {
             PlayerId = owner ? player.Id : 90,
-            EventType = "MERGE_ACTION_REQUIRED",
+            EventType = type,
             MetadataJson = owner ? "{}" : JsonUtil.Serialize(new { SuggestedPreviousPlayerId = player.Id })
         });
         await db.SaveChangesAsync();
@@ -50,6 +55,6 @@ public sealed partial class DiscordMissingActionBehaviorTests
         Assert.Equal(0, http.RequestCount);
         db.ChangeTracker.Clear();
         Assert.Equal(PromotionStatus.PENDING, (await db.PromotionCandidates.SingleAsync()).Status);
-        Assert.Equal("MERGE_ACTION_REQUIRED", (await db.LifecycleEvents.SingleAsync()).EventType);
+        Assert.Equal(type, (await db.LifecycleEvents.SingleAsync()).EventType);
     }
 }
