@@ -97,10 +97,12 @@ public sealed class ReviewCases
     private readonly IReadOnlyList<OpenMergeReviewReference> references;
     private readonly HashSet<int> templeRenames;
     private readonly IReadOnlyList<LifecycleEvent> openDecisions;
+    private readonly IReadOnlyList<OpenMergeReviewReference> womReservations;
 
     private ReviewCases(List<ReviewIdentity> players, List<LifecycleEvent> open,
-        IReadOnlyList<OpenMergeReviewReference> references)
+        IReadOnlyList<OpenMergeReviewReference> references, IReadOnlyList<OpenMergeReviewReference> womReservations)
     {
+        this.womReservations = womReservations;
         openDecisions = open;
         this.players = players.ToDictionary(x => x.Id);
         byName = players.ToLookup(x => Normalize(x.Username), StringComparer.OrdinalIgnoreCase);
@@ -127,10 +129,9 @@ public sealed class ReviewCases
         var open = await db.LifecycleEvents.AsNoTracking()
             .Where(x => x.Status == "OPEN" && DecisionTypes.Contains(x.EventType))
             .ToListAsync(ct);
-        var references = open.Any(x => x.EventType == "MERGE_ACTION_REQUIRED")
-            ? await MergeReviewPolicy.GetOpenReferencesAsync(db, ct)
-            : [];
-        return new ReviewCases(players, open, references);
+        var merges = open.Where(x => x.EventType == "MERGE_ACTION_REQUIRED").ToList();
+        var references = await MergeReviewPolicy.GetCaseReferencesAsync(db, merges, ct);
+        return new ReviewCases(players, open, references.ByOwner, references.ByRequirement);
     }
 
     // A confirmed handoff consumes the old requirements but deliberately keeps
@@ -163,7 +164,8 @@ public sealed class ReviewCases
             (e.EventType is TempleNameChangeReviewEventTypes.Required or "MERGE_SUGGESTED" or "MERGE_ACTION_REQUIRED") &&
             (e.PlayerId == owner?.Id || WomReservationFields.Any(field =>
                 LifecycleMetadataMatcher.TryGetStringProperty(e.MetadataJson, field, out var value) && Matches(value))));
-        if (owner is null && references.Any(r => Matches(r.SuggestedPreviousUsername))) reserved = true;
+        reserved |= womReservations.Any(r => Matches(r.SuggestedPreviousUsername) ||
+            (owner is not null && r.SuggestedPreviousPlayerId == owner.Id));
         return (owner, false, reserved);
     }
 

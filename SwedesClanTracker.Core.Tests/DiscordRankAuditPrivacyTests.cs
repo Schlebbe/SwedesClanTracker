@@ -258,6 +258,7 @@ public sealed class DiscordRankAuditPrivacyTests
         var ambiguous = await DispatchAsync("wom-role-update", current: "Brassican", identity: "duplicate");
         Assert.Empty(ambiguous.Wom.Calls);
         Assert.False(ambiguous.RoleAudit!.Value.GetProperty("Success").GetBoolean());
+        Assert.Equal(0, ambiguous.RoleAudit!.Value.GetProperty("TrackerSubjectId").GetInt32());
         var untracked = await DispatchAsync("wom-role-update", current: "Brassican", identity: "untracked");
         Assert.Equal(["fresh", "put:captain"], untracked.Wom.Calls);
         Assert.True(untracked.RoleAudit!.Value.GetProperty("Success").GetBoolean());
@@ -273,12 +274,24 @@ public sealed class DiscordRankAuditPrivacyTests
         Assert.False(trace.RoleAudit!.Value.GetProperty("Success").GetBoolean());
     }
 
+    [Theory]
+    [InlineData("posted-tracked", false)]
+    [InlineData("posted-untracked", false)]
+    [InlineData("posted-other-review", true)]
+    public async Task Manual_role_command_honors_the_matching_merge_post_by_WOM_alias(string reservation, bool allowed)
+    {
+        var trace = await DispatchAsync("wom-role-update", current: "Brassican", identity: reservation);
+        Assert.Equal(allowed ? ["fresh", "put:captain"] : Array.Empty<string>(), trace.Wom.Calls);
+        Assert.Equal(allowed, trace.RoleAudit!.Value.GetProperty("Success").GetBoolean());
+    }
+
     [Fact]
     public async Task Manual_role_command_audits_the_proven_tracker_owner_not_the_fallback_anchor()
     {
         var trace = await DispatchAsync("wom-role-update", current: "Brassican", identity: "owner-alias");
         Assert.Equal(["fresh", "put:captain"], trace.Wom.Calls);
         Assert.Equal(2, trace.RoleAuditPlayerId);
+        Assert.Equal(2, trace.RoleAudit!.Value.GetProperty("TrackerSubjectId").GetInt32());
         Assert.Equal("Test_Player", trace.RoleAudit!.Value.GetProperty("Player").GetString());
     }
 
@@ -324,15 +337,34 @@ public sealed class DiscordRankAuditPrivacyTests
             .BuildServiceProvider();
         using var scope = services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-        var useAnchor = identity is "untracked" or "open-alias" or "temple-destination" or "merge-destination" or "owner-alias";
+        bool posted = identity?.StartsWith("posted-", StringComparison.Ordinal) == true;
+        var useAnchor = posted || identity is "untracked" or "open-alias" or "temple-destination" or "merge-destination" or "owner-alias";
         db.Players.Add(new Player { Username = useAnchor ? "Anchor" : "Fixture", CurrentRank = "Recruit", Status = PlayerStatus.ACTIVE });
-        if (identity == "owner-alias")
+        if (identity == "owner-alias" || posted)
         {
-            db.Players.Add(new Player { Username = "Test_Player", Status = PlayerStatus.ACTIVE });
+            if (identity != "posted-untracked")
+                db.Players.Add(new Player { Username = "Test_Player", Status = PlayerStatus.ACTIVE });
             recorder.Wom.ExpectedName = "Test Player";
         }
         if (identity == "duplicate") db.Players.Add(new Player { Username = "fixture", Status = PlayerStatus.ACTIVE });
         await db.SaveChangesAsync();
+        if (posted)
+        {
+            var owner = await db.Players.SingleAsync(x => x.Username == "Anchor");
+            var merge = new LifecycleEvent { PlayerId = owner.Id, EventType = "MERGE_ACTION_REQUIRED" };
+            db.Add(merge);
+            await db.SaveChangesAsync();
+            void Post(int id, string previous, int age) => db.Add(new LifecycleEvent
+            {
+                PlayerId = owner.Id, EventType = "MERGE_DISCORD_POSTED", Status = "DONE",
+                MetadataJson = JsonUtil.Serialize(new { RequiredEventId = id, SuggestedPrevious = previous }),
+                CreatedAt = DateTimeOffset.UtcNow.AddMinutes(-age)
+            });
+            var unrelated = identity == "posted-other-review";
+            Post(merge.Id, unrelated ? "Other" : "Test-Player", 2);
+            Post(merge.Id + 1, unrelated ? "Test-Player" : "Other", 1);
+            await db.SaveChangesAsync();
+        }
         if (identity is "temple-destination" or "merge-destination")
         {
             var previous = await db.Players.SingleAsync();

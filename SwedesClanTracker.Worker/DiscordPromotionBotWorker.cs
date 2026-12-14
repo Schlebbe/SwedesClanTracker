@@ -12670,6 +12670,7 @@ Shows all currently ignored players in:
         {
             await using var scope = scopeFactory.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
+            var trackerSubjectId = playerId ?? 0; // A required storage owner is not proof of identity.
             playerId ??= await ResolveLifecycleOwnerPlayerIdAsync(db, 0, CancellationToken.None);
             if (!playerId.HasValue) return;
 
@@ -12680,6 +12681,7 @@ Shows all currently ignored players in:
                 MetadataJson = JsonUtil.Serialize(new
                 {
                     Player = playerName,
+                    TrackerSubjectId = trackerSubjectId,
                     RequestedRole = requestedRole,
                     UpdatedRole = updatedRole,
                     Success = success,

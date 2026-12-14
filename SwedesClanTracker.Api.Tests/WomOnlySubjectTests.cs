@@ -158,6 +158,18 @@ public sealed class WomOnlySubjectTests
     }
 
     [Fact]
+    public async Task A_denied_ambiguous_role_command_does_not_link_the_carrier_even_if_the_name_matches()
+    {
+        await using var db = Database(
+            Row(1, "WOM_ROLE_UPDATE_APPLIED", """{"Player":"Carrier","TrackerSubjectId":0,"Success":false}"""),
+            Row(2, "WOM_ROLE_UPDATE_APPLIED", """{"Player":"Carrier","TrackerSubjectId":32,"Success":true}"""));
+        var service = new ReadOnlyConsoleQueryService(db, config);
+        var all = await service.GetActivityAsync(null, null, null, null, null, null, null, 20, default);
+        Assert.Equal([32, null], all.Items.Select(x => x.PlayerId));
+        Assert.Equal("2", Assert.Single((await service.GetProfileAsync(32, null, default))!.LifecycleEvents).EventId);
+    }
+
+    [Fact]
     public async Task Ambiguous_guard_cleanup_and_global_bookkeeping_do_not_link_the_first_player()
     {
         await using var db = Database(

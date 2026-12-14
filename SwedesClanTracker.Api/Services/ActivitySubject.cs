@@ -69,7 +69,9 @@ internal readonly record struct ActivitySubject(int? PlayerId, string? Name, Pro
             // outlive its player row. A WOM player ID is not a tracker player ID.
             var target = RoleTarget(row.MetadataJson);
             var known = target != null && row.PlayerId > 0 &&
-                        string.Equals(target, row.Owner, StringComparison.OrdinalIgnoreCase);
+                        string.Equals(target, row.Owner, StringComparison.OrdinalIgnoreCase) &&
+                        (!LifecycleMetadataMatcher.TryGetIntProperty(row.MetadataJson, "TrackerSubjectId", out var id) ||
+                         id == row.PlayerId);
             return new(known ? row.PlayerId : null, target);
         }
 

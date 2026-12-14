@@ -103,6 +103,21 @@ public static class MergeReviewPolicy
         return reserved;
     }
 
+    // Use one persisted snapshot for the existing review projection and
+    // the stricter requirement-bound names used for WOM mutations.
+    internal static async Task<(IReadOnlyList<OpenMergeReviewReference> ByOwner,
+        IReadOnlyList<OpenMergeReviewReference> ByRequirement)> GetCaseReferencesAsync(
+        TrackerDbContext db, List<LifecycleEvent> merges, CancellationToken ct)
+    {
+        if (merges.Count == 0) return ([], []);
+        var owners = merges.Select(x => x.PlayerId).Distinct().ToArray();
+        var posts = await db.LifecycleEvents.AsNoTracking()
+            .Where(x => x.EventType == "MERGE_DISCORD_POSTED" && owners.Contains(x.PlayerId))
+            .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id).ToListAsync(ct);
+        return (ResolvePrevious(merges, merge => posts.FirstOrDefault(x => x.PlayerId == merge.PlayerId)),
+            ResolvePrevious(merges, merge => FindPromotionPost(merge, posts)));
+    }
+
     private static LifecycleEvent? FindPromotionPost(LifecycleEvent merge, IEnumerable<LifecycleEvent> posts)
     {
         if (merge.EventType != "MERGE_ACTION_REQUIRED") return null;
