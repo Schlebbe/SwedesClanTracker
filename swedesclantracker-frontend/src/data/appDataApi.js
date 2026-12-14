@@ -1,7 +1,11 @@
 import { apiGet, apiPost } from "./apiClient";
 
-export function fetchSession(options) {
-  return apiGet("/auth/session", options);
+export async function fetchSession(options) {
+  const session = await apiGet("/auth/session", options);
+  if (typeof session?.username !== "string" || !session.username.trim()) {
+    throw new Error("The API returned no authenticated session.");
+  }
+  return session;
 }
 
 export function fetchConsoleOverview(options) {

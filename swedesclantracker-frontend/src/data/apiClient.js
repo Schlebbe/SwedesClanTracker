@@ -8,7 +8,13 @@ export class ApiError extends Error {
   }
 }
 
+function accessDenied(status) {
+  return status === 401 || status === 403;
+}
+
 async function parseResponse(response) {
+  // A missing or unreadable response body cannot turn an access denial into a transient read failure.
+  if (accessDenied(response.status)) throw new ApiError(response.status);
   const text = await response.text();
   if (!response.ok) {
     let details = text?.trim();
@@ -30,6 +36,7 @@ async function parseResponse(response) {
 export async function apiGet(path, options = {}) {
   const response = await fetch(`${apiBase}${path}`, {
     credentials: "include",
+    cache: "no-store",
     headers: { "Content-Type": "application/json" },
     signal: options.signal,
   });
@@ -54,5 +61,5 @@ export function isAbortError(error) {
 }
 
 export function isUnauthorized(error) {
-  return error instanceof ApiError && (error.status === 401 || error.status === 403);
+  return error instanceof ApiError && accessDenied(error.status);
 }
