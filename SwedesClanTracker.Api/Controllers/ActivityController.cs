@@ -468,7 +468,11 @@ public class ActivityController(TrackerDbContext db) : ControllerBase
 
             // Historical jobs may include both a credential and a free-form
             // copy of a private reply. Don't flatten these into activity data.
-            if (eventType is "DISCORD_INTERACTION_RESPONSE_DELETE_SCHEDULED" or "DISCORD_INTERACTION_FOLLOWUP_DELETE_SCHEDULED")
+            var slashReply = eventType == "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED" &&
+                doc.RootElement.TryGetProperty("Extra", out var extra) && extra.ValueKind == JsonValueKind.Object &&
+                extra.TryGetProperty("Reason", out var reason) && reason.ValueKind == JsonValueKind.String &&
+                reason.GetString()!.StartsWith("slash-", StringComparison.OrdinalIgnoreCase);
+            if (slashReply || eventType is "DISCORD_INTERACTION_RESPONSE_DELETE_SCHEDULED" or "DISCORD_INTERACTION_FOLLOWUP_DELETE_SCHEDULED")
             {
                 if (doc.RootElement.TryGetProperty("DeletionOutcome", out var outcome) &&
                     outcome.ValueKind == JsonValueKind.String &&

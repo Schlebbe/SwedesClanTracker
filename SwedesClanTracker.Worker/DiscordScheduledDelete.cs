@@ -7,19 +7,20 @@ namespace SwedesClanTracker.Worker;
 
 // Decode by event type. A webhook response has no channel coordinates, and a
 // missing follow-up ID must never fall back to deleting the original response.
-internal abstract class DiscordScheduledDelete(DateTimeOffset dueAt, DateTimeOffset retryUntil)
+internal abstract class DiscordScheduledDelete(DateTimeOffset dueAt)
 {
     internal const string Original = "DISCORD_INTERACTION_RESPONSE_DELETE_SCHEDULED";
     internal const string Followup = "DISCORD_INTERACTION_FOLLOWUP_DELETE_SCHEDULED";
 
     public DateTimeOffset DueAt { get; } = dueAt;
-    public DateTimeOffset RetryUntil { get; } = retryUntil;
 
     // Not a record: the URL/token must not appear in generated ToString output.
     internal sealed class Interaction(
         DateTimeOffset dueAt, DateTimeOffset expiresAt, ulong applicationId, string token, ulong? followupId)
-        : DiscordScheduledDelete(dueAt, expiresAt)
+        : DiscordScheduledDelete(dueAt)
     {
+        public DateTimeOffset ExpiresAt { get; } = expiresAt;
+
         public HttpRequestMessage CreateRequest()
         {
             var target = followupId?.ToString(CultureInfo.InvariantCulture) ?? "@original";
@@ -29,8 +30,8 @@ internal abstract class DiscordScheduledDelete(DateTimeOffset dueAt, DateTimeOff
     }
 
     internal sealed class Channel(
-        DateTimeOffset dueAt, DateTimeOffset retryUntil, ulong channelId, ulong messageId, bool requiresWomAction)
-        : DiscordScheduledDelete(dueAt, retryUntil)
+        DateTimeOffset dueAt, ulong channelId, ulong messageId, bool requiresWomAction)
+        : DiscordScheduledDelete(dueAt)
     {
         public ulong ChannelId { get; } = channelId;
         public ulong MessageId { get; } = messageId;
@@ -52,6 +53,11 @@ internal abstract class DiscordScheduledDelete(DateTimeOffset dueAt, DateTimeOff
                 !ReadDate(data, "HardDeleteAfterUtc", out hardCap))
                 return null;
             if (due > hardCap) due = hardCap;
+            if (data.TryGetProperty("RetryAfterUtc", out _))
+            {
+                if (!ReadDate(data, "RetryAfterUtc", out var retryAfter)) return null;
+                if (retryAfter > due) due = retryAfter;
+            }
 
             if (row.EventType is Original or Followup)
             {
@@ -77,11 +83,6 @@ internal abstract class DiscordScheduledDelete(DateTimeOffset dueAt, DateTimeOff
                     if (timestamp < issued) issued = timestamp;
                 }
 
-                if (data.TryGetProperty("RetryAfterUtc", out _))
-                {
-                    if (!ReadDate(data, "RetryAfterUtc", out var retryAfter)) return null;
-                    if (retryAfter > due) due = retryAfter;
-                }
                 return new Interaction(due, issued.AddMinutes(15), appId, token, followupId);
             }
 
@@ -101,7 +102,7 @@ internal abstract class DiscordScheduledDelete(DateTimeOffset dueAt, DateTimeOff
                 }
             }
 
-            return new Channel(due, hardCap, channelId, messageId, requiresWomAction);
+            return new Channel(due, channelId, messageId, requiresWomAction);
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException or FormatException)
         {

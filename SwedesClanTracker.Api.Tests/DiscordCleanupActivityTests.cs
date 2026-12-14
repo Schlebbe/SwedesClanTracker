@@ -8,6 +8,29 @@ namespace SwedesClanTracker.Api.Tests;
 
 public class DiscordCleanupActivityTests
 {
+    [Fact]
+    public async Task Historical_channel_slash_copies_are_private_but_review_context_is_preserved()
+    {
+        const string sentinel = "synthetic-private-content";
+        await using var db = new TrackerDbContext(new DbContextOptionsBuilder<TrackerDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        LifecycleEvent ChannelRow(string reason, string summary) => new()
+        {
+            PlayerId = 1, EventType = "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED", Status = "DONE",
+            MetadataJson = JsonUtil.Serialize(new { Extra = new { Reason = reason, MessageDescription = summary } })
+        };
+        db.LifecycleEvents.AddRange(ChannelRow("slash-lookup-followup", sentinel),
+            ChannelRow("wom-rank-mismatch-resolved", "WOM rank mismatch alert"));
+        await db.SaveChangesAsync();
+
+        var response = Assert.IsType<OkObjectResult>(await new ActivityController(db).Get(10, true, default));
+        var rows = Assert.IsAssignableFrom<IEnumerable<ActivityEventDto>>(response.Value).ToArray();
+
+        Assert.Equal(2, rows.Length);
+        Assert.False(JsonSerializer.Serialize(rows).Contains(sentinel, StringComparison.Ordinal));
+        Assert.Contains(rows, x => x.Description.Contains("WOM rank mismatch alert", StringComparison.Ordinal));
+    }
+
     [Theory]
     [InlineData("DISCORD_INTERACTION_RESPONSE_DELETE_SCHEDULED")]
     [InlineData("DISCORD_INTERACTION_FOLLOWUP_DELETE_SCHEDULED")]

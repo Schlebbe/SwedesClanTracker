@@ -3972,7 +3972,7 @@ public class DiscordPromotionBotWorker(
         db.SaveChanges();
     }
 
-    private void ScheduleChannelMessageDelete(
+    private LifecycleEvent ScheduleChannelMessageDelete(
         TrackerDbContext db,
         int playerId,
         ulong? channelId,
@@ -4009,11 +4009,11 @@ public class DiscordPromotionBotWorker(
                     ExtendMessageDeleteSchedule(existingSchedule, deleteAfter, hardDeleteAfter, extraMetadata);
                 }
 
-                return;
+                return existingSchedule;
             }
         }
 
-        db.LifecycleEvents.Add(new LifecycleEvent
+        var schedule = new LifecycleEvent
         {
             PlayerId = playerId,
             EventType = eventType,
@@ -4027,7 +4027,9 @@ public class DiscordPromotionBotWorker(
             }),
             Status = "OPEN",
             CreatedAt = now
-        });
+        };
+        db.LifecycleEvents.Add(schedule);
+        return schedule;
     }
 
     private static void ExtendMessageDeleteSchedule(
@@ -4054,7 +4056,7 @@ public class DiscordPromotionBotWorker(
         scheduledDelete.MetadataJson = metadata.ToJsonString();
     }
 
-    private void ScheduleWomRankMismatchMessageDelete(
+    private LifecycleEvent ScheduleWomRankMismatchMessageDelete(
         TrackerDbContext db,
         int playerId,
         ulong? channelId,
@@ -4065,7 +4067,7 @@ public class DiscordPromotionBotWorker(
         DateTimeOffset? deleteAfterUtc = null,
         DateTimeOffset? hardDeleteAfterUtc = null)
     {
-        ScheduleChannelMessageDelete(
+        return ScheduleChannelMessageDelete(
             db,
             playerId,
             channelId,
@@ -4728,7 +4730,7 @@ public class DiscordPromotionBotWorker(
             {
                 FinishDelete(row, "INVALID");
             }
-            else if (job is DiscordScheduledDelete.Interaction && now >= job.RetryUntil)
+            else if (job is DiscordScheduledDelete.Interaction timed && now >= timed.ExpiresAt)
             {
                 FinishDelete(row, "EXPIRED");
             }
@@ -4771,9 +4773,9 @@ public class DiscordPromotionBotWorker(
             {
                 var retry = response.Headers.RetryAfter;
                 var now = _cleanupClock.GetUtcNow();
-                var retryAt = retry?.Delta is { } delay && delay < job.RetryUntil - now
+                var retryAt = retry?.Delta is { } delay && delay < job.ExpiresAt - now
                     ? now + delay
-                    : retry?.Date ?? job.RetryUntil;
+                    : retry?.Date ?? job.ExpiresAt;
                 if (retry is not null && retryAt > now)
                 {
                     var data = ParseLifecycleMetadataObject(row.MetadataJson);
@@ -4801,6 +4803,13 @@ public class DiscordPromotionBotWorker(
     private async Task DeleteChannelMessageAsync(
         TrackerDbContext db, LifecycleEvent row, DiscordScheduledDelete.Channel job, CancellationToken ct)
     {
+        // Earlier network jobs can leave this queued snapshot stale. A
+        // restored card or extended delay must win over the old due time.
+        var metadata = row.MetadataJson;
+        var entry = db.Entry(row);
+        await entry.ReloadAsync(ct);
+        if (entry.State == EntityState.Detached || row.Status != "OPEN" || row.MetadataJson != metadata) return;
+
         if (DiscordDeleteScheduleMatcher.IsCancelled(row))
         {
             row.Status = "DONE";
@@ -4829,7 +4838,7 @@ public class DiscordPromotionBotWorker(
             var channel = await ResolveMessageChannelAsync(job.ChannelId);
             if (channel is null)
             {
-                RetryOrExpire(row, job);
+                RetryChannelDelete(row);
                 return;
             }
 
@@ -4846,8 +4855,20 @@ public class DiscordPromotionBotWorker(
         }
         catch (Exception)
         {
-            RetryOrExpire(row, job);
+            RetryChannelDelete(row);
         }
+    }
+
+    private void RetryChannelDelete(LifecycleEvent row)
+    {
+        // A channel message has no expiring interaction credential. Respect
+        // the initial scheduling cap, but let outages recover after that cap
+        // without retrying on every post/reconciliation pass.
+        var metadata = ParseLifecycleMetadataObject(row.MetadataJson);
+        var retryAt = _cleanupClock.GetUtcNow().AddMinutes(1);
+        metadata["RetryAfterUtc"] = retryAt;
+        row.MetadataJson = metadata.ToJsonString();
+        logger.LogWarning("Discord channel cleanup {LifecycleEventId} failed; retry at {RetryAt}.", row.Id, retryAt);
     }
 
     private static string ChannelDeleteFailure(Discord.Net.HttpException ex) =>
@@ -4855,18 +4876,16 @@ public class DiscordPromotionBotWorker(
         ex.DiscordCode is DiscordErrorCode.UnknownMessage or DiscordErrorCode.UnknownChannel
             ? "NOT_FOUND" : "REJECTED";
 
-    private void RetryOrExpire(LifecycleEvent row, DiscordScheduledDelete job, int? httpStatus = null)
+    private void RetryOrExpire(LifecycleEvent row, DiscordScheduledDelete.Interaction job, int? httpStatus = null)
     {
-        // At most once per maintenance cycle. Channels get a first attempt even
-        // after a restart past the hard cap, but not unbounded retries.
-        if (_cleanupClock.GetUtcNow() >= job.RetryUntil)
+        if (_cleanupClock.GetUtcNow() >= job.ExpiresAt)
         {
             FinishDelete(row, "EXPIRED", httpStatus);
             return;
         }
         logger.LogWarning(
             "Discord cleanup {LifecycleEventId} failed (HTTP {HttpStatus}); retrying until {Deadline}.",
-            row.Id, httpStatus, job.RetryUntil);
+            row.Id, httpStatus, job.ExpiresAt);
     }
 
     private void FinishDelete(LifecycleEvent row, string outcome, int? httpStatus = null)
@@ -4885,6 +4904,7 @@ public class DiscordPromotionBotWorker(
             // Older slash jobs also stored a copy of the outgoing reply.
             extra.Remove("MessageDescription");
         }
+        metadata.Remove("RetryAfterUtc");
         metadata["DeletionOutcome"] = outcome;
         if (httpStatus.HasValue) metadata["HttpStatus"] = httpStatus.Value;
         row.MetadataJson = metadata.ToJsonString();
@@ -7215,20 +7235,32 @@ public class DiscordPromotionBotWorker(
                         ct);
                 }
                 var postedWasHandled = await HasWomRankMismatchActionForPostedEventAsync(db, ev.PlayerId, postedEvent, ct);
-                if (lookupState == PostedMessageLookupState.Found && liveDiscordMessage is not null)
+                if (lookupState == PostedMessageLookupState.Found && postedWasHandled)
                 {
-                    if (postedWasHandled)
-                    {
-                        ScheduleWomRankMismatchMessageDelete(
-                            db,
-                            ev.PlayerId,
-                            postedChannelId,
-                            postedMessageId,
-                            "wom-rank-mismatch-action-handled",
-                            $"WOM rank mismatch alert for {player.Username}");
-                        continue;
-                    }
+                    var cleanup = ScheduleWomRankMismatchMessageDelete(
+                        db,
+                        ev.PlayerId,
+                        postedChannelId,
+                        postedMessageId,
+                        "wom-rank-mismatch-action-handled",
+                        $"WOM rank mismatch alert for {player.Username}");
 
+                    // A permanently refused delete cannot block the next case
+                    // forever. Never patch the handled card, nor supersede it
+                    // for the same case or while its own cleanup is pending.
+                    if (cleanup.Status != "FAILED" || cleanup.PlayerId != ev.PlayerId ||
+                        cleanup.EventType != "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED" ||
+                        !(MetadataStringEquals(cleanup.MetadataJson, "DeletionOutcome", "REJECTED") ||
+                          MetadataStringEquals(cleanup.MetadataJson, "DeletionOutcome", "EXPIRED")) ||
+                        postedChannelId is not ulong channelId || !MetadataUlongEquals(cleanup.MetadataJson, "ChannelId", channelId) ||
+                        postedMessageId is not ulong messageId || !MetadataUlongEquals(cleanup.MetadataJson, "DiscordMessageId", messageId) ||
+                        ExtractInt(postedEvent.MetadataJson, "RequiredEventId") is not int previous || previous == ev.Id ||
+                        !await db.LifecycleEvents.AnyAsync(x => x.Id == previous && x.PlayerId == ev.PlayerId &&
+                            x.EventType == "WOM_RANK_MISMATCH_REQUIRED" && x.Status == "DONE", ct))
+                        continue;
+                }
+                else if (lookupState == PostedMessageLookupState.Found && liveDiscordMessage is not null)
+                {
                     // Discord may have accepted the patch before our database save failed.
                     // Retry until the stored evidence catches up with the clickable card.
                     if (ShouldSkipMessagePatch(liveDiscordMessage.Id, renderFingerprint) &&

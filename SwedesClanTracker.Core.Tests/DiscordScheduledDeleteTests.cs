@@ -51,6 +51,7 @@ public class DiscordScheduledDeleteTests : IAsyncDisposable
                 ResolveMessageChannelAsync = id => Task.FromResult<object?>(id == 123 ? _channel : null)
             }, _clock);
         SetField(_worker, "_client", RuntimeHelpers.GetUninitializedObject(typeof(DiscordSocketClient)));
+        SetField(_worker, "_options", new DiscordBotOptions { ChannelId = 123 });
     }
 
     [Fact]
@@ -265,25 +266,137 @@ public class DiscordScheduledDeleteTests : IAsyncDisposable
         Assert.False(_logs.Unsafe);
     }
 
-    [Fact]
-    public async Task Channel_transient_retry_stops_at_cap_and_reconciliation_cannot_bypass_it()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Earlier_network_work_can_cancel_or_extend_a_queued_channel_delete(bool cancel)
     {
+        await ScheduleFollowupAsync();
         await InvokeAsync("ScheduleChannelResponseDeleteAsync", 123UL, 42UL, "test-reply");
-        _channel.Failure = new IOException("synthetic transport error " + Sentinel);
         _clock.Advance(5);
-        await TickAsync();
-        Assert.Equal("OPEN", Assert.Single(await ReadAsync()).Status);
-        _clock.Advance(5);
-        await TickAsync();
-        await TickAsync();
-        await using var scope = _services.CreateAsyncScope();
-        var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-        await InvokeAsync("EnsureMessageDeleteScheduledOrDeletedAsync", db, 1, 123UL, 42UL, Channel, new { },
-            _clock.GetUtcNow().AddHours(-1), CancellationToken.None, true);
+        _http.Respond = _ =>
+        {
+            using var scope = _services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
+            var row = db.LifecycleEvents.Single(x => x.EventType == Channel);
+            if (cancel)
+            {
+                DiscordDeleteScheduleMatcher.MarkCancelled(row, "promotion-card-restored", _clock.GetUtcNow());
+                row.Status = "DONE";
+            }
+            else
+            {
+                var metadata = System.Text.Json.Nodes.JsonNode.Parse(row.MetadataJson)!;
+                metadata["DeleteAfterUtc"] = _clock.GetUtcNow().AddMinutes(2);
+                row.MetadataJson = metadata.ToJsonString();
+            }
+            db.SaveChanges();
+            return new HttpResponseMessage(HttpStatusCode.NoContent);
+        };
 
-        Assert.Equal([42UL, 42UL], _channel.Deleted);
-        AssertTerminal(Assert.Single(await ReadAsync()), "FAILED", "EXPIRED");
-        Assert.False(_logs.Unsafe);
+        await TickAsync();
+
+        Assert.Single(_http.Calls);
+        Assert.Empty(_channel.Deleted);
+        var channel = Assert.Single(await ReadAsync(), x => x.EventType == Channel);
+        Assert.Equal(cancel, DiscordDeleteScheduleMatcher.IsCancelled(channel));
+        _clock.Advance(2);
+        await TickAsync();
+        Assert.Equal(cancel ? 0 : 1, _channel.Deleted.Count);
+    }
+
+    [Theory]
+    [InlineData("transient")]
+    [InlineData("refused")]
+    [InlineData("same-requirement")]
+    public async Task A_handled_card_cannot_swallow_the_next_WOM_rank_requirement(string scenario)
+    {
+        const string requiredType = "WOM_RANK_MISMATCH_REQUIRED";
+        const string postedType = "WOM_RANK_MISMATCH_DISCORD_POSTED";
+        Task Post() => InvokeAsync("PostWomRankMismatchMessages", CancellationToken.None);
+        var required = Row(requiredType, JsonUtil.Serialize(new { Player = "Fixture", ExpectedRank = "Brassican", ActualWomRole = "Captain" }));
+        await SeedAsync(required);
+        await Post();
+        var originalMessageId = Assert.Single(_channel.Posted);
+        var original = Assert.Single(await ReadAsync(), x => x.EventType == postedType);
+        var recurrence = Row(requiredType, required.MetadataJson);
+        await using (var scope = _services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
+            var action = Row("WOM_RANK_MISMATCH_ACTION_APPLIED", JsonUtil.Serialize(new
+            {
+                RequiredEventId = required.Id, ChannelId = 123, DiscordMessageId = originalMessageId
+            }));
+            action.Status = "DONE";
+            action.CreatedAt = original.CreatedAt;
+            db.Add(action);
+            if (scenario != "same-requirement")
+            {
+                (await db.LifecycleEvents.FindAsync(required.Id))!.Status = "DONE";
+                db.Add(recurrence);
+            }
+            await db.SaveChangesAsync();
+        }
+
+        // The real post pass sees a handled card and schedules its cleanup.
+        await Post();
+        await Post();
+        Assert.Single(_channel.Posted);
+        Assert.Empty(_channel.Deleted);
+        Assert.Equal("OPEN", Assert.Single(await ReadAsync(), x => x.EventType == Channel).Status);
+
+        _channel.Failure = scenario == "transient"
+            ? new IOException("synthetic transport error " + Sentinel)
+            : new Discord.Net.HttpException(HttpStatusCode.Forbidden, null!, DiscordErrorCode.MissingPermissions, "denied", []);
+        _clock.Advance(5);
+        await TickAsync();
+        if (scenario == "transient")
+        {
+            await Post();
+            _clock.Advance(5);
+            await TickAsync(); // the initial scheduling cap is not a token expiry
+            await Post();
+            Assert.Single(_channel.Posted);
+            Assert.Equal("OPEN", Assert.Single(await ReadAsync(), x => x.EventType == Channel).Status);
+            _channel.Failure = null;
+            await TickAsync();
+            Assert.Equal(2, _channel.Deleted.Count); // no tight retry on the same tick
+            _clock.Advance(1);
+            await TickAsync();
+        }
+
+        await Post();
+        await Post();
+        await InvokeAsync("ReconcileCompletedMessageDeletes", CancellationToken.None);
+        await TickAsync();
+        var rows = await ReadAsync();
+        var cleanup = Assert.Single(rows, x => x.EventType == Channel);
+        if (scenario == "transient")
+        {
+            AssertTerminal(cleanup, "DONE", "DELETED");
+            Assert.Equal(3, _channel.Deleted.Count);
+        }
+        else
+        {
+            AssertTerminal(cleanup, "FAILED", "REJECTED");
+            Assert.Single(_channel.Deleted); // permanent refusal is not automatically retried
+        }
+
+        Assert.All(_channel.Deleted, id => Assert.Equal(originalMessageId, id));
+        Assert.Equal(0, _channel.Modifications);
+        Assert.Equal(original.MetadataJson, Assert.Single(rows, x => x.Id == original.Id).MetadataJson);
+        Assert.Empty(_http.Calls);
+        if (scenario == "same-requirement")
+        {
+            Assert.Single(_channel.Posted);
+            return;
+        }
+
+        Assert.Equal(2, _channel.Posted.Count);
+        var replacement = Assert.Single(rows, x => x.EventType == postedType && x.Id != original.Id);
+        Assert.True(LifecycleMetadataMatcher.HasIntProperty(replacement.MetadataJson, "RequiredEventId", recurrence.Id));
+        Assert.True(LifecycleMetadataMatcher.HasUlongProperty(replacement.MetadataJson, "DiscordMessageId", _channel.Posted[1]));
+        Assert.Equal("OPEN", Assert.Single(rows, x => x.Id == recurrence.Id).Status);
     }
 
     [Theory]
@@ -425,12 +538,50 @@ public class DiscordScheduledDeleteTests : IAsyncDisposable
     {
         public List<ulong> Deleted { get; } = [];
         public Exception? Failure { get; set; }
+        public List<ulong> Posted { get; } = [];
+        public int Modifications { get; set; }
+        private readonly Dictionary<ulong, IUserMessage> _messages = [];
 
         protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
         {
-            if (targetMethod?.Name != nameof(IMessageChannel.DeleteMessageAsync)) throw new NotSupportedException();
-            Deleted.Add((ulong)args![0]!);
-            return Failure is null ? Task.CompletedTask : Task.FromException(Failure);
+            switch (targetMethod?.Name)
+            {
+                case "get_Id":
+                    return 123UL;
+                case nameof(IMessageChannel.GetMessageAsync):
+                    return Task.FromResult<IMessage?>(_messages.GetValueOrDefault((ulong)args![0]!));
+                case nameof(IMessageChannel.SendMessageAsync):
+                    var message = DispatchProxy.Create<IUserMessage, FakeMessage>();
+                    var state = (FakeMessage)message;
+                    state.Channel = this;
+                    state.Id = (ulong)Posted.Count + 42;
+                    Posted.Add(state.Id);
+                    _messages.Add(state.Id, message);
+                    return Task.FromResult(message);
+                case nameof(IMessageChannel.DeleteMessageAsync):
+                    var id = (ulong)args![0]!;
+                    Deleted.Add(id);
+                    if (Failure is not null) return Task.FromException(Failure);
+                    _messages.Remove(id);
+                    return Task.CompletedTask;
+                default:
+                    throw new NotSupportedException();
+            }
+        }
+    }
+
+    private class FakeMessage : DispatchProxy
+    {
+        public FakeChannel Channel { get; set; } = null!;
+        public ulong Id { get; set; }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod?.Name == "get_Id") return Id;
+            if (targetMethod?.Name == "get_Channel") return Channel;
+            if (targetMethod?.Name != nameof(IUserMessage.ModifyAsync)) throw new NotSupportedException();
+            Channel.Modifications++;
+            return Task.CompletedTask;
         }
     }
 
