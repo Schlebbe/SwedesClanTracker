@@ -13,50 +13,43 @@ export function clearConsoleCache() {
   cache.clear();
 }
 
+function initialState(key, enabled) {
+  const data = enabled ? getCached(key) : null;
+  return { key, enabled, loading: enabled && !data, data, error: null, stale: false };
+}
+
 export function useConsoleRequest(key, loader, enabled = true) {
-  const cached = getCached(key);
   const loaderRef = useRef(loader);
-  loaderRef.current = loader;
-  const [state, setState] = useState(() => ({
-    loading: enabled && !cached,
-    data: cached,
-    error: null,
-    stale: false,
-  }));
+  const [state, setState] = useState(() => initialState(key, enabled));
 
   useEffect(() => {
-    if (!enabled) {
-      setState({ loading: false, data: null, error: null, stale: false });
-      return undefined;
-    }
+    loaderRef.current = loader;
+  }, [loader]);
+
+  useEffect(() => {
+    const pending = initialState(key, enabled);
+    setState(pending);
+    if (!enabled) return undefined;
 
     const controller = new AbortController();
-    const known = getCached(key);
-    setState((previous) => ({
-      ...previous,
-      loading: !known,
-      data: known ?? previous.data,
-      error: null,
-    }));
-
     loaderRef.current(controller.signal)
       .then((data) => {
         if (controller.signal.aborted) return;
         cache.set(key, { at: Date.now(), data });
-        setState({ loading: false, data, error: null, stale: false });
+        setState({ ...pending, loading: false, data });
       })
       .catch((error) => {
         if (controller.signal.aborted || isAbortError(error)) return;
-        setState((previous) => ({
-          loading: false,
-          data: previous.data ?? null,
-          error,
-          stale: Boolean(previous.data),
-        }));
+        // A missing record is authoritative, not a transient failure to refresh it.
+        const missing = error?.status === 404;
+        if (missing) cache.delete(key);
+        const data = missing ? null : pending.data;
+        setState({ ...pending, loading: false, data, error, stale: Boolean(data) });
       });
 
     return () => controller.abort();
   }, [enabled, key]);
 
-  return state;
+  // A reused surface renders the new route before the previous effect is cleaned up.
+  return state.key === key && state.enabled === enabled ? state : initialState(key, enabled);
 }

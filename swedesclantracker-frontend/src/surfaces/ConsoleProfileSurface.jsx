@@ -14,7 +14,7 @@ export function ConsoleProfileSurface({ route, onNavigate }) {
   }
 
   if (request.loading && !profile) return <PageFrame eyebrow="Member profile" title="Loading profile…"><div className="loading-grid"><div /><div /><div /></div></PageFrame>;
-  if (request.error && !profile) return <PageFrame eyebrow="Member profile" title="Profile unavailable"><ErrorState error={request.error} onRetry={() => window.location.reload()} /></PageFrame>;
+  if (request.error && request.error.status !== 404 && !profile) return <PageFrame eyebrow="Member profile" title="Profile unavailable"><ErrorState error={request.error} onRetry={() => window.location.reload()} /></PageFrame>;
   if (!profile) return <PageFrame eyebrow="Member profile" title="Profile unavailable"><EmptyState title="Player not found" detail="The requested player ID is not present in the current repository." icon="profile" /></PageFrame>;
 
   const snapshot = profile.latestSnapshot;
