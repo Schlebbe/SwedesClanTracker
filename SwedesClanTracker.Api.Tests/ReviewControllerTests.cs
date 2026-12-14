@@ -160,6 +160,8 @@ public sealed class ReviewControllerTests
     [InlineData("<html>error</html>", false)]
     [InlineData("username,role\nOther,officer\nBroken", false)]
     [InlineData("Player,Role\nMissing,new-role", false)]
+    [InlineData("Player,Role,Experience\nOther,officer", false)]
+    [InlineData("Player,Role,Experience\nOther,officer,\n", true)]
     [InlineData("Player,Role,Experience\n", true)]
     public async Task Failed_web_delete_requires_confirmed_absence(string csv, bool confirmed)
     {

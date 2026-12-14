@@ -390,8 +390,10 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
 
             while (parser.ReadFields() is { } fields)
             {
-                if (fields.Length < 2 || string.IsNullOrWhiteSpace(fields[1]))
-                    throw new HttpRequestException("Wise Old Man roster has an incomplete member record.");
+                // Optional values may be blank, but the row must still contain
+                // every declared cell before it can establish anyone's absence.
+                if (fields.Length != header.Length || string.IsNullOrWhiteSpace(fields[1]))
+                    throw new HttpRequestException("Wise Old Man roster has an invalid member record.");
 
                 var username = NormalizeUsername(fields[0]);
                 var role = fields[1].Trim();

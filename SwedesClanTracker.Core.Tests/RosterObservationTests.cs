@@ -63,6 +63,7 @@ public sealed class RosterObservationTests
     [InlineData("805", HttpStatusCode.TooManyRequests, "")]
     [InlineData("806", HttpStatusCode.ServiceUnavailable, "")]
     [InlineData("807", HttpStatusCode.PartialContent, "Player,Role\n")]
+    [InlineData("824", HttpStatusCode.OK, "Player,Role,Experience\nOther,member,45\nLast,member")]
     public async Task Unavailable_wom_preserves_temple_discovery_without_reconciling_from_stale_absence(
         string group, HttpStatusCode status, string body)
     {
@@ -103,6 +104,8 @@ public sealed class RosterObservationTests
     [InlineData("815", "Player,Role\nMember,  ")]
     [InlineData("816", "Player,Role\n\"Member,officer")]
     [InlineData("817", "Player,Role\nOther,member\nInvalid")]
+    [InlineData("825", "Player,Role,Experience\nOther,member")]
+    [InlineData("826", "username,role\nOther,member,unexpected")]
     public async Task Bad_wom_csv_cannot_confirm_failed_delete(string group, string csv)
     {
         var handler = new RosterHandler("[]", csv);
@@ -116,6 +119,7 @@ public sealed class RosterObservationTests
 
     [Theory]
     [InlineData("818", "username,role\nA_B,unknown-rank\n")]
+    [InlineData("827", "Player,Role,Experience,Last updated\nA_B,unknown-rank,\"10,000\",\n")]
     [InlineData("819", "\uFEFF\"Player\",\"Role\",Experience,Last updated\r\n\"A B\",\"unknown-rank\",,\r\n")]
     public async Task Both_wom_headers_keep_members_even_for_unknown_roles(string group, string csv)
     {
