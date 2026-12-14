@@ -6918,6 +6918,10 @@ public class DiscordPromotionBotWorker(
             var latestPostedEvent = postedEventsForRequirement.FirstOrDefault();
             if (latestPostedEvent is not null)
             {
+                // A failed suppression lookup leaves the original fingerprint cached
+                // but still schedules deletion. Disarm it before lookup/patch shortcuts.
+                if (await CancelOpenMissingCardDeleteScheduleAsync(db, latestPostedEvent, ct))
+                    await db.SaveChangesAsync(ct);
                 var lookupKey = $"wom-only:{ev.Id}";
                 if (IsLookupBackoffActive(lookupKey)) continue;
                 var (lookupState, liveDiscordMessage, channelId, messageId) = await TryGetPostedUserMessageAsync(latestPostedEvent, lookupKey, requireConfirmedMissing: true);
@@ -6950,9 +6954,6 @@ public class DiscordPromotionBotWorker(
                     {
                         continue;
                     }
-                    // A delayed rename-suppression retry must not delete the restored joiner card.
-                    if (await CancelOpenMissingCardDeleteScheduleAsync(db, latestPostedEvent, ct))
-                        await db.SaveChangesAsync(ct);
                     await liveDiscordMessage.ModifyAsync(props =>
                     {
                         props.Embed = BuildWomOnlyRequiredEmbed(normalizedUsername, womRole);
@@ -8198,7 +8199,10 @@ public class DiscordPromotionBotWorker(
         var alreadySuppressed = await db.LifecycleEvents
             .Where(x => x.EventType == TempleNameChangeReviewEventTypes.SuppressedCard)
             .ToListAsync(ct);
-        if (alreadySuppressed.Any(x => ExtractInt(x.MetadataJson, "PostedEventId") == postedEvent.Id)) return;
+        // A restored message can be reserved by a different rename later.
+        if (alreadySuppressed.Any(x =>
+            MetadataIntEquals(x.MetadataJson, "RequiredEventId", requiredEvent.Id) &&
+            MetadataIntEquals(x.MetadataJson, "PostedEventId", postedEvent.Id))) return;
 
         var channelId = ExtractUlong(postedEvent.MetadataJson, "ChannelId");
         var messageId = ExtractUlong(postedEvent.MetadataJson, "DiscordMessageId");

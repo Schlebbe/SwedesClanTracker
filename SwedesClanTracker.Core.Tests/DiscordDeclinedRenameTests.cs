@@ -12,12 +12,14 @@ namespace SwedesClanTracker.Core.Tests;
 public sealed partial class DiscordMissingActionBehaviorTests
 {
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public Task Declined_rename_restores_both_independent_reviews(bool alreadyPosted, bool retryDeletes) =>
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    public Task Declined_rename_restores_both_independent_reviews(
+        bool alreadyPosted, bool retryDeletes, bool failSuppressionLookup) =>
         CheckDeclinedRenameAsync(new DbContextOptionsBuilder<TrackerDbContext>()
-            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options, alreadyPosted, retryDeletes);
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options, alreadyPosted, retryDeletes, failSuppressionLookup);
 
     [PostgresFact]
     public async Task Declined_rename_keeps_restored_cards_after_cleanup_retries_on_Postgres()
@@ -31,14 +33,14 @@ public sealed partial class DiscordMissingActionBehaviorTests
     }
 
     private static async Task CheckDeclinedRenameAsync(
-        DbContextOptions<TrackerDbContext> options, bool alreadyPosted, bool retryDeletes)
+        DbContextOptions<TrackerDbContext> options, bool alreadyPosted, bool retryDeletes, bool failSuppressionLookup = false)
     {
         // Temple still lists the leaver. A manual WOM sync loses that name and
         // gains an unrelated player of the same rank. Neither roster proves identity.
         string[] temple = ["Anchor", "Leaver"];
         var wom = new FakeWiseOldManClient(new Dictionary<string, string?>
         {
-            ["Anchor"] = "Brassican", ["Leaver"] = null, ["Joiner"] = "Lieutenant"
+            ["Anchor"] = "Lieutenant", ["Leaver"] = null, ["Joiner"] = "Lieutenant"
         });
         var requests = new List<HttpMethod>();
         var http = new RecordingHttpClientFactory(temple)
@@ -47,10 +49,10 @@ public sealed partial class DiscordMissingActionBehaviorTests
         };
         await using var provider = new ServiceCollection()
             .AddScoped(_ => new TrackerDbContext(options))
-            .AddSingleton<IWiseOldManClient>(wom)
+            .AddScoped<IWiseOldManClient>(_ => wom)
             .BuildServiceProvider();
         await using var db = new TrackerDbContext(options);
-        var anchor = new Player { Username = "Anchor", Status = PlayerStatus.ACTIVE };
+        var anchor = new Player { Username = "Anchor", Status = PlayerStatus.ACTIVE, CurrentRank = "Lieutenant" };
         var snapshot = new PlayerSnapshot { TotalLevel = 2134, Ehb = 800, PetCount = 5, Timestamp = DateTimeOffset.UtcNow };
         var leaver = new Player
         {
@@ -118,7 +120,12 @@ public sealed partial class DiscordMissingActionBehaviorTests
             await AssertOrdinaryCardsAsync();
         }
         var originals = channel.Live.Keys.Order().ToArray();
+        // Suppression schedules cleanup even when Discord cannot return the message.
+        // In that case the joiner keeps both its buttons and its cached render fingerprint.
+        ulong? unavailable = failSuppressionLookup ? await PostedIdAsync("WOM_ONLY_DISCORD_POSTED", join.Id) : null;
+        channel.FailNextLookup = unavailable;
         await DispatchAsync();
+        Assert.Null(channel.FailNextLookup);
         var pair = await events.SingleAsync(e => e.EventType == TempleNameChangeReviewEventTypes.Required);
         Assert.Equal("OPEN", pair.Status);
         Assert.Equal(leaver.Id, pair.PlayerId);
@@ -127,7 +134,12 @@ public sealed partial class DiscordMissingActionBehaviorTests
         var pairId = await PostedIdAsync(TempleNameChangeReviewEventTypes.DiscordPosted, pair.Id);
         Assert.Equal(alreadyPosted ? 3 : 1, channel.Live.Count);
         foreach (var card in channel.Live.Where(x => x.Key != pairId))
-            Assert.Empty(ReadMessageButtons(card.Value.Message!));
+        {
+            if (card.Key == unavailable)
+                AssertActualButtons(card.Value, [$"womonly:add:{join.Id}", $"womonly:ignore:{join.Id}"]);
+            else
+                Assert.Empty(ReadMessageButtons(card.Value.Message!));
+        }
 
         // Use the actual versioned button at the worker's post-authorization dispatch boundary.
         var decline = Assert.Single(ReadMessageButtons(channel.Live[pairId].Message!),
@@ -172,10 +184,30 @@ public sealed partial class DiscordMissingActionBehaviorTests
         Assert.Equal(("Leaver", PlayerStatus.MISSING_PENDING_REVIEW, "Lieutenant", "Lieutenant", 5),
             (old.Username, old.Status, old.CurrentRank, old.EligibleRank, old.StoredPetCount));
         var other = Assert.Single(players, p => p.Id == anchor.Id);
-        Assert.Equal(("Anchor", PlayerStatus.ACTIVE, "Brassican"), (other.Username, other.Status, other.CurrentRank));
+        Assert.Equal(("Anchor", PlayerStatus.ACTIVE, "Lieutenant", "Brassican", 0),
+            (other.Username, other.Status, other.CurrentRank, other.EligibleRank, other.StoredPetCount));
         var history = await db.PlayerSnapshots.AsNoTracking().SingleAsync();
         Assert.Equal((snapshot.Id, leaver.Id), (history.Id, history.PlayerId));
         Assert.True(history.HasSameStats(snapshot));
+        Assert.Equal(0, wom.Writes);
+
+        // A later sync brings Leaver back but loses Anchor. The same joiner and
+        // same message can now belong to a different, legitimate reservation.
+        var joinId = await PostedIdAsync("WOM_ONLY_DISCORD_POSTED", join.Id);
+        wom = new FakeWiseOldManClient(new Dictionary<string, string?>
+        {
+            ["Anchor"] = null, ["Leaver"] = "Lieutenant", ["Joiner"] = "Lieutenant"
+        });
+        await new TrackerSyncService(db, new FakeTempleRoster(temple), wom).SyncRosterAndQueueAsync(CancellationToken.None);
+        db.ChangeTracker.Clear();
+        await DispatchAsync();
+        var next = await events.SingleAsync(e => e.EventType == TempleNameChangeReviewEventTypes.Required && e.Status == "OPEN");
+        Assert.Equal(anchor.Id, next.PlayerId);
+        Assert.Equal((ulong)join.Id, ExtractMetadataUlong(next.MetadataJson, "WomOnlyEventId"));
+        Assert.Empty(ReadMessageButtons(channel.Live[joinId].Message!));
+        var patches = channel.Live[joinId].ModifyCalls;
+        await Step("PostTempleNameChangeNeededMessages");
+        Assert.Equal(patches, channel.Live[joinId].ModifyCalls);
         Assert.NotEmpty(requests);
         Assert.All(requests, method => Assert.Equal(HttpMethod.Get, method));
         Assert.Equal(0, wom.Writes);
@@ -185,6 +217,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
     {
         public Dictionary<ulong, FakeMessageState> Live { get; } = [];
         public List<ulong> Deleted { get; } = [];
+        public ulong? FailNextLookup { get; set; }
         public bool FailDeletes { get; set; }
         public int FailedDeletes { get; private set; }
         private ulong nextId = 900;
@@ -201,7 +234,13 @@ public sealed partial class DiscordMissingActionBehaviorTests
                     Live.Add(id, state);
                     return method.Invoke(CreateFakeMessageChannel(state, 321, id), args);
                 case "GetMessageAsync":
-                    return CreateTaskResult(method.ReturnType, Live.GetValueOrDefault((ulong)args![0]!)?.Message);
+                    var lookup = (ulong)args![0]!;
+                    if (lookup == FailNextLookup)
+                    {
+                        FailNextLookup = null;
+                        throw new HttpRequestException("Temporary Discord lookup failure");
+                    }
+                    return CreateTaskResult(method.ReturnType, Live.GetValueOrDefault(lookup)?.Message);
                 case "DeleteMessageAsync":
                     if (FailDeletes)
                     {
