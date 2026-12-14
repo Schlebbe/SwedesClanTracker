@@ -306,10 +306,12 @@ runner publishes a timestamped dump only after `pg_dump` and an offline
 prunes old dumps for that database (default retention: 7 days). Copy verified
 backups off the Pi. A read-through is **not** a restore test.
 
-Periodically restore a copy into a new disposable database, never the active one:
+Periodically restore a copy into a new disposable database, never the active one.
+Use the local PostgreSQL administrator to create it with the app role as owner
+(replace `swedes` if customized). Stop if creation fails, including if it already exists:
 ```bash
-createdb -U swedes -h localhost swedesclantracker_restore
-pg_restore --exit-on-error -U swedes -h localhost -d swedesclantracker_restore /path/to/copy.dump
+sudo -u postgres createdb -h /var/run/postgresql -p 5432 -O swedes swedesclantracker_restore &&
+  pg_restore --exit-on-error -U swedes -h localhost -p 5432 -d swedesclantracker_restore /path/to/copy.dump
 ```
 
 ## Discord Bot
