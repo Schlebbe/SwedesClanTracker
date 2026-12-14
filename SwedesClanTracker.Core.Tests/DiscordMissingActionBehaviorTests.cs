@@ -701,6 +701,77 @@ public sealed partial class DiscordMissingActionBehaviorTests
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task Temple_guarded_review_posts_once_even_when_two_disjoint_pairs_prevent_global_discovery(
+        bool expireGuarded, bool expireOther)
+    {
+        await using var db = CreateDbContext();
+        var guarded = new Player { Username = "Old One", CurrentRank = "Lieutenant", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        var other = new Player { Username = "Old Two", CurrentRank = "General", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        var anchor = new Player { Username = "Anchor", Status = PlayerStatus.ACTIVE };
+        db.AddRange(guarded, other, anchor);
+        await db.SaveChangesAsync();
+
+        LifecycleEvent[] Pair(Player old, string next) =>
+        [
+            new()
+            {
+                PlayerId = old.Id, EventType = "TEMPLE_MISSING_ACTION_REQUIRED", CreatedAt = DateTimeOffset.UtcNow.AddMinutes(-3),
+                MetadataJson = JsonUtil.Serialize(new { old.Username })
+            },
+            new()
+            {
+                PlayerId = anchor.Id, EventType = "WOM_ONLY_ACTION_REQUIRED", CreatedAt = DateTimeOffset.UtcNow.AddMinutes(-2),
+                MetadataJson = JsonUtil.Serialize(new { Username = next, ActualWomRole = old.CurrentRank })
+            }
+        ];
+        var first = Pair(guarded, "New One");
+        var second = Pair(other, "New Two");
+        db.LifecycleEvents.AddRange(first.Concat(second));
+        await db.SaveChangesAsync();
+        var state = new FakeMessageState();
+        var channel = CreateFakeMessageChannel(state, 321UL, 900UL);
+        var http = new RecordingHttpClientFactory();
+        await using var provider = BuildProvider(db, new FakeWiseOldManClient());
+        var worker = CreateWorker(provider, http, new DiscordPromotionBotWorkerTestHooks
+        {
+            ResolveMessageChannelAsync = _ => Task.FromResult<object?>(channel)
+        });
+        SetWorkerDiscordState(worker, 321UL);
+        Task Tick() => InvokePrivateAsync(worker, "PostTempleNameChangeNeededMessages", CancellationToken.None);
+        var reservations = db.LifecycleEvents.Where(e => e.EventType == TempleNameChangeReviewEventTypes.Required);
+
+        // A poll alone must not pick between the two independent candidates.
+        await Tick();
+        Assert.Empty(await reservations.ToArrayAsync());
+        await InvokePrivateAsync(worker, "TryPrepareRenameReviewForCommandAsync", new[] { guarded.Username }, CancellationToken.None);
+        var reserved = await reservations.SingleAsync();
+        Assert.Equal(guarded.Id, reserved.PlayerId);
+        Assert.True(LifecycleMetadataMatcher.TryGetIntProperty(reserved.MetadataJson, "WomOnlyEventId", out var womId));
+        Assert.Equal(first[1].Id, womId);
+        Assert.Equal(0, state.SendCalls);
+
+        // The six-hour limit governs new discovery, never delivery of a valid reservation.
+        if (expireGuarded) foreach (var e in first) e.CreatedAt = e.CreatedAt.AddDays(-1);
+        if (expireOther) foreach (var e in second) e.CreatedAt = e.CreatedAt.AddDays(-1);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        await Tick();
+        Assert.Equal(1, state.SendCalls);
+        Assert.Equal(reserved.Id.ToString(), ReadMessageButtons(state.Message!).First().CustomId.Split(':')[2]);
+
+        await Tick();
+        Assert.Equal(1, state.SendCalls);
+        Assert.Equal(reserved.Id, (await reservations.SingleAsync(e => e.Status == "OPEN")).Id);
+        Assert.Equal(1, await db.LifecycleEvents.CountAsync(e => e.EventType == TempleNameChangeReviewEventTypes.DiscordPosted));
+        Assert.Equal(4, await db.LifecycleEvents.CountAsync(e => e.Status == "OPEN" &&
+            (e.EventType == "TEMPLE_MISSING_ACTION_REQUIRED" || e.EventType == "WOM_ONLY_ACTION_REQUIRED")));
+        Assert.Equal(0, http.RequestCount);
+    }
+
+    [Theory]
     [InlineData("closed-only")]
     [InlineData("closed-reserved")]
     [InlineData("old-open")]
