@@ -48,6 +48,7 @@ internal readonly record struct ActivitySubject(int? PlayerId, string? Name, Pro
     private static ActivitySubject Resolve(ActivitySource row, PromotionActivityInfo? candidate)
     {
         if (TryReadWomOnly(row.EventType, row.MetadataJson, out var name)) return new(null, name);
+        if (row.EventType == "DISCORD_REVIEW_CARD_REPLACED") return ReplacedCard(row);
 
         // These are global records or delivery bookkeeping. The first player can
         // carry the FK, including a rename-guard cleanup of a WOM-only card.
@@ -83,6 +84,33 @@ internal readonly record struct ActivitySubject(int? PlayerId, string? Name, Pro
             "PROMOTION_SUPERSEDED_BY_MERGE") return default;
 
         return new(row.PlayerId > 0 && !string.IsNullOrWhiteSpace(row.Owner) ? row.PlayerId : null, row.Owner);
+    }
+
+    private sealed record CardSubject(string? Kind, string? Player);
+    private static readonly JsonSerializerOptions CardJson = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        AllowDuplicateProperties = false
+    };
+
+    private static ActivitySubject ReplacedCard(ActivitySource row)
+    {
+        if (string.IsNullOrWhiteSpace(row.MetadataJson)) return default;
+        try
+        {
+            var card = JsonSerializer.Deserialize<CardSubject>(row.MetadataJson, CardJson);
+            if (card?.Player?.Trim() is not { Length: > 0 } name) return default;
+
+            // WOM only shares an arbitrary storage owner, even if the names coincide.
+            // Older markers have no kind. Only a known tracked case can prove a link.
+            var tracked = card.Kind is "Temple missing" or "WOM missing" or "Rename" or "WOM rank";
+            var matches = tracked && row.PlayerId > 0 && string.Equals(name, row.Owner, StringComparison.OrdinalIgnoreCase);
+            return new(matches ? row.PlayerId : null, name);
+        }
+        catch (JsonException)
+        {
+            return default;
+        }
     }
 
     private static int CandidateId(ActivitySource row)

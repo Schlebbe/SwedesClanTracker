@@ -230,6 +230,61 @@ public sealed class WomOnlySubjectTests
         Assert.False(db.ChangeTracker.HasChanges());
     }
 
+    [Fact]
+    public async Task Replaced_cards_use_the_recorded_subject_and_link_only_matching_tracked_reviews()
+    {
+        const string replaced = "DISCORD_REVIEW_CARD_REPLACED";
+        await using var db = Database(
+            Row(1, replaced, """{"Kind":"Temple missing","Player":"Carrier"}"""),
+            Row(2, replaced, """{"Kind":"WOM missing","Player":"Carrier"}"""),
+            Row(3, replaced, """{"Kind":"Rename","Player":"Carrier"}"""),
+            Row(4, replaced, """{"Kind":"WOM rank","Player":"Carrier"}"""),
+            Row(5, replaced, """{"Kind":"Rename","Player":"Former"}"""),
+            Row(6, replaced, """{"Kind":"WOM only","Player":"Carrier"}"""),
+            Row(7, replaced, JsonUtil.Serialize(new
+            {
+                RequiredEventId = 22, PreviousPostId = 30, OldChannel = 12, OldMessage = 81,
+                Kind = "WOM only", Player = "Visitor", HandledByDiscordUserId = 13, ChannelId = 12,
+                DiscordMessageId = 85, Reason = "Missing"
+            })));
+
+        var service = new ReadOnlyConsoleQueryService(db, config);
+        var all = await service.GetActivityAsync(null, null, null, null, null, null, null, 20, default);
+        Assert.Equal(["Visitor", "Carrier", "Former", "Carrier", "Carrier", "Carrier", "Carrier"], all.Items.Select(x => x.PlayerName));
+        Assert.Equal([null, null, null, 32, 32, 32, 32], all.Items.Select(x => x.PlayerId));
+        Assert.Null(all.Items.First().CaseId);
+        var legacy = await LegacyAsync(db);
+        Assert.Equal(all.Items.Select(x => x.PlayerName), legacy.Select(x => x.Player));
+        Assert.Equal(all.Items.Select(x => x.PlayerId), legacy.Select(x => x.SubjectPlayerId));
+        Assert.DoesNotContain("Carrier", legacy.First().Description);
+        var profile = await service.GetProfileAsync(32, null, default);
+        Assert.Equal(["4", "3", "2", "1"], profile!.LifecycleEvents.Select(x => x.EventId));
+        var result = await new AppController(db, config).GetPlayerProfile(32, default);
+        var member = Assert.IsType<PlayerProfileResponseDto>(Assert.IsType<OkObjectResult>(result).Value);
+        Assert.Equal([4, 3, 2, 1], member.RecentEvents.Select(x => x.Id));
+    }
+
+    [Fact]
+    public async Task Incomplete_or_ambiguous_replacement_markers_never_inherit_the_storage_owner()
+    {
+        const string replaced = "DISCORD_REVIEW_CARD_REPLACED";
+        await using var db = Database(
+            Row(1, replaced, "{"),
+            Row(2, replaced, """{"Kind":"WOM only"}"""),
+            Row(3, replaced, """{"Kind":"Unknown","Player":"Carrier"}"""),
+            Row(4, replaced, """{"Kind":false,"Player":"Carrier"}"""),
+            Row(5, replaced, """{"Kind":"WOM only","kind":"Rename","Player":"Carrier"}"""),
+            Row(6, replaced, """{"Kind":"Rename","Player":false}"""),
+            Row(7, replaced, """{"Player":"Visitor"}"""));
+
+        var legacy = await LegacyAsync(db);
+        Assert.Equal("Visitor", legacy.First().Player);
+        Assert.Null(legacy.Last().Player);
+        Assert.All(legacy, item => Assert.Null(item.SubjectPlayerId));
+        var service = new ReadOnlyConsoleQueryService(db, config);
+        Assert.Empty((await service.GetProfileAsync(32, null, default))!.LifecycleEvents);
+    }
+
     private static async Task<IReadOnlyList<ActivityEventDto>> LegacyAsync(TrackerDbContext db)
     {
         var result = Assert.IsType<OkObjectResult>(await new ActivityController(db).Get(null, true, default));
