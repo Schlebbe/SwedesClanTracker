@@ -4852,9 +4852,12 @@ public class DiscordPromotionBotWorker(
         var messageId = ExtractUlong(postedEvent.MetadataJson, "DiscordMessageId");
         if (!messageId.HasValue) return false;
 
-        var deleteType = postedEvent.EventType == "TEMPLE_MISSING_DISCORD_POSTED"
-            ? "TEMPLE_MISSING_DISCORD_DELETE_SCHEDULED"
-            : "WOM_MISSING_DISCORD_DELETE_SCHEDULED";
+        var deleteType = postedEvent.EventType switch
+        {
+            "TEMPLE_MISSING_DISCORD_POSTED" => "TEMPLE_MISSING_DISCORD_DELETE_SCHEDULED",
+            "WOM_MISSING_DISCORD_POSTED" => "WOM_MISSING_DISCORD_DELETE_SCHEDULED",
+            _ => null // WOM-only cards have no dedicated missing-card delete schedule.
+        };
         var schedules = await db.LifecycleEvents
             .Where(x => (x.EventType == deleteType || x.EventType == "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED") &&
                         x.Status == "OPEN")
@@ -6947,6 +6950,9 @@ public class DiscordPromotionBotWorker(
                     {
                         continue;
                     }
+                    // A delayed rename-suppression retry must not delete the restored joiner card.
+                    if (await CancelOpenMissingCardDeleteScheduleAsync(db, latestPostedEvent, ct))
+                        await db.SaveChangesAsync(ct);
                     await liveDiscordMessage.ModifyAsync(props =>
                     {
                         props.Embed = BuildWomOnlyRequiredEmbed(normalizedUsername, womRole);

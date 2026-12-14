@@ -2033,10 +2033,17 @@ public sealed partial class DiscordMissingActionBehaviorTests
                     .Where(x => !string.IsNullOrWhiteSpace(x.Value))
                     .ToDictionary(x => x.Key, x => x.Value!, StringComparer.OrdinalIgnoreCase));
         public Task<bool> IsImpAccountAsync(string username, CancellationToken ct) => Task.FromResult(false);
-        public Task<WomRoleUpdateResult> UpdateMemberRoleAsync(string username, string role, CancellationToken ct, bool invalidateCache = true) =>
-            Task.FromResult(new WomRoleUpdateResult(true, 200, "ok", role, null, username));
-        public Task<(bool Success, string Details)> RemoveMemberAsync(string username, CancellationToken ct) =>
-            Task.FromResult((true, "ok"));
+        public int Writes { get; private set; }
+        public Task<WomRoleUpdateResult> UpdateMemberRoleAsync(string username, string role, CancellationToken ct, bool invalidateCache = true)
+        {
+            Writes++;
+            return Task.FromResult(new WomRoleUpdateResult(true, 200, "ok", role, null, username));
+        }
+        public Task<(bool Success, string Details)> RemoveMemberAsync(string username, CancellationToken ct)
+        {
+            Writes++;
+            return Task.FromResult((true, "ok"));
+        }
         public int Invalidations { get; private set; }
         public Task InvalidateCacheAsync(CancellationToken ct)
         {
