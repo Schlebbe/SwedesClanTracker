@@ -58,7 +58,7 @@ public static class MergeReviewPolicy
               string.Equals(Normalize(Pick(metadata, "NewPlayer", "Username", "Player")), normalized, StringComparison.OrdinalIgnoreCase)));
     }
 
-    internal static async Task<bool> BlocksPromotionAsync(
+    public static async Task<bool> BlocksPromotionAsync(
         TrackerDbContext db, int playerId, string username, CancellationToken ct)
     {
         // A preflight or a prior bulk decision may have tracked a different pair.

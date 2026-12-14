@@ -68,14 +68,17 @@ not repeated if the name is already absent.
 A promotion's Discord role confirmation is separate from the approval. It binds
 the latest approval, active tracker identity, original public post, role mapping
 and selected member. A later selection invalidates the old confirmation. An
-automatic match must still be unique and exact. A deliberately chosen Discord
-member need not be an exact name match; the promotion's previous-role protection
-still applies. Unversioned controls or legacy posts without an identity binding
-require a fresh audit or an explicit `/discord-rank-set`.
+automatic or suggested match must still uniquely match the current tracker
+name (ignoring case, outer whitespace and underscores versus spaces). Aborted
+merge names and other unchosen candidates are discovery hints only. Choosing
+any Discord user explicitly need not be an exact name match; the promotion's
+previous-role protection still applies. Unversioned controls or legacy posts
+without an identity binding require a fresh audit or an explicit
+`/discord-rank-set`.
 
 Audit **Accept** and **Manual rank** recheck the active tracker identity, exact
-member, rank, ignore state and displayed rank roles. The menu can deliberately
-choose a different rank on a current card. The standalone `/discord-rank-set`
+member, rank, ignore state and the complete rank-to-role map. The menu can
+deliberately choose a different rank on a current card. The standalone `/discord-rank-set`
 remains a direct officer override, independent of tracker standing. An add is
 attempted before any removal. Discord and the database are not transactional:
 if a write or acknowledgement fails, verify the member's roles before retrying.

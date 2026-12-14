@@ -1226,15 +1226,11 @@ public class DiscordPromotionBotWorker(
             return;
         }
         var (candidate, player, post) = current;
-        if (!selected.HasValue || !MetadataStringEquals(post.MetadataJson, "DiscordRankActionSelectionIsCustom", "true"))
+        var custom = selected.HasValue && MetadataStringEquals(post.MetadataJson, "DiscordRankActionSelectionIsCustom", "true");
+        if (!custom && await CurrentRankMatchAsync(player, guild, guildUser) is null)
         {
-            var matches = await CurrentRankMatchesAsync(db, player, guild, guildUser);
-            if (selected.HasValue ? !matches.Matches.Any(x => x.UserId == target)
-                : PromotionDiscordActionRules.FindUniqueExactMatch(matches)?.UserId != target)
-            {
-                await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
-                return;
-            }
+            await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
+            return;
         }
 
         var postedEvent = await db.LifecycleEvents.SingleAsync(x => x.Id == post.Id);
@@ -10293,17 +10289,27 @@ public class DiscordPromotionBotWorker(
         return member?.Id == userId && member.GuildId == guild.Id ? member : null;
     }
 
-    private async Task<DiscordMemberGuessResult> CurrentRankMatchesAsync(
-        TrackerDbContext db, Player player, IGuild guild, IGuildUser member)
+    private static bool SameRankUsername(string username, string? value) =>
+        !string.IsNullOrWhiteSpace(value) &&
+        string.Equals(NormalizeUsername(username), NormalizeUsername(value), StringComparison.OrdinalIgnoreCase);
+
+    private static async Task<DiscordMemberGuessMatch?> CurrentRankMatchAsync(
+        Player player, IGuild guild, IGuildUser member)
     {
-        // Use the gateway's current full roster, not the ten-minute guess cache.
-        // Never allow an older cache entry for this member to outscore the REST read.
-        if (member.IsBot || guild is SocketGuild { HasAllMembers: false }) return new([]);
+        // Discovery includes historical suggestions, even aborted and unchosen
+        // players. Only the current RSN, with tracker normalization, authorizes
+        // a write. Check all member fields for duplicates before scoring display data.
+        bool Matches(IGuildUser user) => !user.IsBot &&
+            (SameRankUsername(player.Username, user.Nickname) || SameRankUsername(player.Username, user.DisplayName) ||
+             SameRankUsername(player.Username, user.GlobalName) || SameRankUsername(player.Username, user.Username));
+
+        if (!Matches(member) || guild is SocketGuild { HasAllMembers: false }) return null;
         var roster = await guild.GetUsersAsync(CacheMode.CacheOnly);
-        var members = roster.Where(x => !x.IsBot && x.Id != member.Id)
-            .Select(x => ToLookupCandidate(x, false)).Append(ToLookupCandidate(member, false));
-        var aliases = await GetDiscordGuessPlayerNamesAsync(db, player.Id, player.Username, CancellationToken.None);
-        return DiscordMemberGuessing.Guess(aliases, members);
+        if (roster.Any(x => x.Id != member.Id && Matches(x))) return null;
+
+        var guess = DiscordMemberGuessing.Guess([NormalizeUsername(player.Username)], [ToLookupCandidate(member, false)]);
+        var match = PromotionDiscordActionRules.FindUniqueExactMatch(guess);
+        return match is not null && SameRankUsername(player.Username, match.MatchedValue) ? match : null;
     }
 
     private static async Task<Player?> ReadRankPlayerAsync(TrackerDbContext db, int playerId)
@@ -10313,17 +10319,27 @@ public class DiscordPromotionBotWorker(
             return null;
         var cases = await ReviewCases.ReadAsync(db, CancellationToken.None);
         var review = cases.Get(player.Id);
-        return review is null || review.Player.Status != player.Status || review.Player.Username != player.Username ||
-            cases.IsAmbiguous(player.Username) || cases.IsControlled(review.Player) || review.HasMissingEvidence
-            ? null : player;
+        // Use the same exact-requirement reservation as approval. A newer
+        // historical post for another requirement must not reassign the pair.
+        if (review is null || review.Player.Status != player.Status || review.Player.Username != player.Username ||
+            cases.IsAmbiguous(player.Username) || cases.IsControlledByTemple(player.Id) || review.HasMissingEvidence ||
+            await MergeReviewPolicy.BlocksPromotionAsync(db, player.Id, player.Username, CancellationToken.None))
+            return null;
+        return player;
     }
 
-    private static string DiscordRankReviewVersion(DiscordRankAuditResult card) =>
+    private string DiscordRankReviewVersion(DiscordRankAuditResult card) =>
         ReviewCases.Fingerprint(new
         {
             card.PlayerId, card.Username, card.PlayerStatus, card.DatabaseRank, card.WomRankMismatchIgnored,
             card.DiscordUserId, card.PlayerAlias, card.MatchedField, card.MatchedValue, card.ExpectedRoleId,
-            FoundRoleIds = card.FoundRoleIds.Order()
+            FoundRoleIds = card.FoundRoleIds.Order(),
+            // The manual menu offers every configured rank, not just the expected one.
+            RankMap = DiscordRankNames.Select(rank => new
+            {
+                Rank = rank,
+                Id = TryGetConfiguredRankRoleId(rank, out var roleId) ? roleId : 0UL
+            })
         });
 
     private async Task HandleDiscordRankReviewButtonAsync(SocketMessageComponent component, string[] parts)
@@ -10379,8 +10395,7 @@ public class DiscordPromotionBotWorker(
             var roles = BuildDiscordRankRoleConfiguration(guild);
             if (player is null ||
                 !roles.RolesByRank.TryGetValue(RankRules.NormalizeRankName(player.CurrentRank), out var expected) ||
-                PromotionDiscordActionRules.FindUniqueExactMatch(await CurrentRankMatchesAsync(db, player, guild, member)) is not { } match ||
-                match.UserId != member.Id)
+                await CurrentRankMatchAsync(player, guild, member) is not { } match)
             {
                 await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
                 return;
@@ -10435,6 +10450,7 @@ public class DiscordPromotionBotWorker(
 
     private static bool IsActionableDiscordRankReviewResult(DiscordRankAuditResult result) =>
         result.PlayerStatus == PlayerStatus.ACTIVE && result.DiscordUserId.HasValue &&
+        SameRankUsername(result.Username, result.MatchedValue) &&
         result.Verdict is "WrongRankRole" or "MultipleRankRoles" or "MissingExpectedRankRole";
 
     private static Embed BuildDiscordRankReviewEmbed(DiscordRankAuditResult result)
@@ -10454,7 +10470,7 @@ public class DiscordPromotionBotWorker(
             .Build();
     }
 
-    private static MessageComponent BuildDiscordRankReviewComponents(DiscordRankAuditResult result)
+    private MessageComponent BuildDiscordRankReviewComponents(DiscordRankAuditResult result)
     {
         var userId = result.DiscordUserId!.Value;
         var evidence = $"{result.PlayerId}:{userId}:{DiscordRankReviewVersion(result)}";

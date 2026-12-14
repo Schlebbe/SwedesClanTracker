@@ -19,6 +19,14 @@ public sealed partial class DiscordMissingActionBehaviorTests
     [InlineData("wrong-message")]
     [InlineData("reposted")]
     [InlineData("selection-changed")]
+    [InlineData("aborted-alias")]
+    [InlineData("unchosen-alias")]
+    [InlineData("normalized")]
+    [InlineData("collapsed-space")]
+    [InlineData("new-player-reserved")]
+    [InlineData("exact-previous")]
+    [InlineData("only-historical")]
+    [InlineData("temple-reserved")]
     [InlineData("newer-approval")]
     [InlineData("merge-controlled")]
     [InlineData("inactive")]
@@ -40,7 +48,11 @@ public sealed partial class DiscordMissingActionBehaviorTests
         };
         db.Add(candidate);
         await db.SaveChangesAsync();
-        var guess = DiscordMemberGuessing.Guess([fixture.Player.Username], [fixture.Match]);
+        await fixture.SeedRankIdentityAsync(change);
+        var aliases = await (Task<List<string>>)RankWorkerMethod("GetDiscordGuessPlayerNamesAsync")
+            .Invoke(fixture.Worker, [db, fixture.Player.Id, fixture.Player.Username, CancellationToken.None])!;
+        var guess = DiscordMemberGuessing.Guess(aliases, [fixture.Match]);
+        Assert.Equal(DiscordMemberMatchStrength.Exact, Assert.Single(guess.Matches).Strength);
         var post = new LifecycleEvent
         {
             PlayerId = fixture.Player.Id, EventType = "PROMOTION_DISCORD_POSTED", Status = "DONE",
@@ -75,6 +87,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
             post.MetadataJson = data.ToJsonString();
         }
         fixture.Change(change);
+        await fixture.AddReservationAsync(change);
         await db.SaveChangesAsync();
         db.ChangeTracker.Clear();
         var before = post.MetadataJson;
@@ -84,14 +97,14 @@ public sealed partial class DiscordMissingActionBehaviorTests
 
         var applied = await db.LifecycleEvents.AsNoTracking().Where(x => x.EventType == "PROMOTION_DISCORD_RANK_ACTION_APPLIED").ToListAsync();
         var savedPost = await db.LifecycleEvents.AsNoTracking().SingleAsync(x => x.Id == post.Id);
-        if (change is "fresh" or "already-correct")
+        if (change is "fresh" or "normalized" or "only-historical" or "already-correct")
         {
             Assert.True(LifecycleMetadataMatcher.HasStringProperty(Assert.Single(applied).MetadataJson, "Success", "true"));
             Assert.True(LifecycleMetadataMatcher.HasStringProperty(savedPost.MetadataJson, "DiscordRankActionCompleted", "true"));
-            Assert.Equal(change == "fresh" ? new[] { "+104", "-102" } : [], fixture.Writes);
+            Assert.Equal(change != "already-correct" ? new[] { "+104", "-102" } : [], fixture.Writes);
             Assert.Equal(new ulong[] { 104, 999 }, fixture.RoleIds.Order());
             await Click();
-            Assert.Equal(change == "fresh" ? 2 : 0, fixture.Writes.Count);
+            Assert.Equal(change != "already-correct" ? 2 : 0, fixture.Writes.Count);
             Assert.Single(await db.LifecycleEvents.AsNoTracking().Where(x => x.EventType == "PROMOTION_DISCORD_RANK_ACTION_APPLIED").ToListAsync());
         }
         else if (change is "add-fails" or "remove-fails")
@@ -122,6 +135,15 @@ public sealed partial class DiscordMissingActionBehaviorTests
     [Theory]
     [InlineData("fresh")]
     [InlineData("manual")]
+    [InlineData("aborted-alias")]
+    [InlineData("unchosen-alias")]
+    [InlineData("normalized")]
+    [InlineData("collapsed-space")]
+    [InlineData("new-player-reserved")]
+    [InlineData("exact-previous")]
+    [InlineData("only-historical")]
+    [InlineData("temple-reserved")]
+    [InlineData("manual-remap")]
     [InlineData("manual-stale")]
     [InlineData("merge-controlled")]
     [InlineData("inactive")]
@@ -142,19 +164,21 @@ public sealed partial class DiscordMissingActionBehaviorTests
         await using var db = CreateDbContext();
         await using var fixture = new RankFixture(db);
         await db.SaveChangesAsync();
+        await fixture.SeedRankIdentityAsync(change);
         if (change == "ignored") fixture.RoleIds = [105, 999];
         var player = fixture.Player;
         var card = await (Task<DiscordRankAuditResult>)RankWorkerMethod("CheckDiscordRankForPlayerAsync").Invoke(fixture.Worker,
             [db, new DiscordRankAuditPlayer(player.Id, player.Username, player.CurrentRank, player.Status),
                 new[] { fixture.Match }, CancellationToken.None])!;
         Assert.Equal("WrongRankRole", card.Verdict);
-        var controls = (MessageComponent)RankWorkerMethod("BuildDiscordRankReviewComponents").Invoke(null, [card])!;
-        var manual = change is "manual" or "manual-stale";
+        var controls = (MessageComponent)RankWorkerMethod("BuildDiscordRankReviewComponents").Invoke(fixture.Worker, [card])!;
+        var manual = change is "manual" or "manual-stale" or "manual-remap";
         var id = Assert.Single(controls.Components.SelectMany(FlattenComponentTree),
             x => x.CustomId.StartsWith(manual ? "drankreview:manual:" : "drankreview:accept:")).CustomId;
         Assert.InRange(id.Length, 1, 100);
         if (change == "legacy") id = "drankreview:accept:201:Captain";
         fixture.Change(change);
+        await fixture.AddReservationAsync(change);
         await db.SaveChangesAsync();
         db.ChangeTracker.Clear();
         if (manual)
@@ -167,9 +191,9 @@ public sealed partial class DiscordMissingActionBehaviorTests
             await InvokeHandlerAsync(fixture.Worker, "ProcessButtonActionAsync", CreateComponent(), id.Split(':'));
         }
         var response = Assert.Single(fixture.Responses);
-        if (change is "fresh" or "manual")
+        if (change is "fresh" or "manual" or "normalized" or "only-historical")
         {
-            var target = change == "fresh" ? 104UL : 101UL;
+            var target = change == "manual" ? 101UL : 104UL;
             Assert.Equal(new[] { $"+{target}", "-102" }, fixture.Writes);
             Assert.Equal(new[] { target, 999UL }, fixture.RoleIds.Order());
         }
@@ -189,6 +213,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
     [Theory]
     [InlineData("automatic")]
     [InlineData("suggested")]
+    [InlineData("near-match")]
     [InlineData("custom")]
     public async Task Delayed_promotion_rank_binds_the_public_confirmation_even_after_a_private_selection(string path)
     {
@@ -205,8 +230,11 @@ public sealed partial class DiscordMissingActionBehaviorTests
         };
         db.Add(candidate);
         await db.SaveChangesAsync();
-        if (path != "automatic") fixture.Change("near-match");
-        var guess = DiscordMemberGuessing.Guess([player.Username], [fixture.Match]);
+        if (path is "custom" or "near-match") fixture.Change("near-match");
+        // Both identities had the same name when the suggestion was posted.
+        // On confirmation only the selected account still has the current RSN.
+        var guess = DiscordMemberGuessing.Guess([player.Username], path == "suggested"
+            ? new[] { fixture.Match, fixture.Match with { UserId = 202 } } : [fixture.Match]);
         var post = new LifecycleEvent
         {
             PlayerId = player.Id, EventType = "PROMOTION_DISCORD_POSTED", Status = "DONE",
@@ -240,6 +268,13 @@ public sealed partial class DiscordMissingActionBehaviorTests
         Assert.Contains(ReadMessageButtons(fixture.State.Message!), x => x.CustomId == confirmation);
         Assert.Empty(fixture.Writes);
         await Click(confirmation);
+        if (path == "near-match")
+        {
+            Assert.Empty(fixture.Writes);
+            Assert.False(await db.LifecycleEvents.AsNoTracking().AnyAsync(x => x.EventType == "PROMOTION_DISCORD_RANK_ACTION_APPLIED"));
+            Assert.Equal(0, fixture.Http.RequestCount);
+            return;
+        }
         Assert.Equal(new[] { "+104", "-102" }, fixture.Writes);
         var audit = await db.LifecycleEvents.AsNoTracking().SingleAsync(x => x.EventType == "PROMOTION_DISCORD_RANK_ACTION_APPLIED");
         Assert.True(LifecycleMetadataMatcher.HasUlongProperty(audit.MetadataJson, "DiscordUserId", target));
@@ -325,6 +360,60 @@ public sealed partial class DiscordMissingActionBehaviorTests
             });
         }
 
+        public async Task SeedRankIdentityAsync(string change)
+        {
+            if (change is "normalized" or "collapsed-space")
+            {
+                Player.Username = "Test_Player";
+                discordName = change == "normalized" ? "test player" : "TestPlayer";
+            }
+            if (change is "aborted-alias" or "unchosen-alias")
+            {
+                var other = new Player { Username = "Other", Status = PlayerStatus.ACTIVE };
+                discordName = other.Username;
+                db.Add(other);
+                db.Add(new LifecycleEvent
+                {
+                    PlayerId = Player.Id, Status = "DONE", EventType = "MERGE_ACTION_APPLIED",
+                    MetadataJson = change == "aborted-alias"
+                        ? JsonUtil.Serialize(new { Action = "abort", NewPlayer = Player.Username, SuggestedPrevious = other.Username })
+                        : JsonUtil.Serialize(new
+                        {
+                            Action = "confirm", NewPlayer = Player.Username, SuggestedPrevious = "Chosen",
+                            CandidatePreviousPlayers = new[] { new { PreviousPlayer = other.Username } }
+                        })
+                });
+            }
+            await db.SaveChangesAsync();
+        }
+
+        public async Task AddReservationAsync(string change)
+        {
+            if (change is not ("new-player-reserved" or "exact-previous" or "only-historical" or "temple-reserved")) return;
+            if (change == "temple-reserved")
+            {
+                db.Add(new LifecycleEvent { PlayerId = Player.Id, EventType = TempleNameChangeReviewEventTypes.Required });
+                return;
+            }
+            var required = new LifecycleEvent
+            {
+                PlayerId = 99, EventType = "MERGE_ACTION_REQUIRED",
+                MetadataJson = JsonUtil.Serialize(new { NewPlayer = change == "new-player-reserved" ? Player.Username : "New" })
+            };
+            db.Add(required);
+            await db.SaveChangesAsync();
+            if (change == "new-player-reserved") return;
+            // The newer, unrelated post belongs to a different requirement for the same owner.
+            LifecycleEvent Post(int id, string previous) => new()
+            {
+                PlayerId = required.PlayerId, EventType = "MERGE_DISCORD_POSTED", Status = "DONE",
+                CreatedAt = DateTimeOffset.UtcNow.AddSeconds(id),
+                MetadataJson = JsonUtil.Serialize(new { RequiredEventId = id, SuggestedPrevious = previous })
+            };
+            db.AddRange(Post(required.Id, change == "exact-previous" ? Player.Username : "Different"),
+                Post(required.Id + 1, change == "exact-previous" ? "Different" : Player.Username));
+        }
+
         public void Change(string change)
         {
             scenario = change;
@@ -335,6 +424,9 @@ public sealed partial class DiscordMissingActionBehaviorTests
             if (change == "removed") Player.Status = PlayerStatus.REMOVED_CONFIRMED;
             if (change == "discord-renamed") discordName = "Other";
             if (change == "near-match") discordName = "SyntheticX";
+            if (change == "manual-remap")
+                ((DiscordBotOptions)typeof(DiscordPromotionBotWorker).GetField("_options", BindingFlags.NonPublic | BindingFlags.Instance)!
+                    .GetValue(Worker)!).RankRoleIds["Brassican"] = "500";
             if (change == "inactive") Player.Status = PlayerStatus.MISSING_PENDING_REVIEW;
             if (change == "merge-controlled")
                 db.Add(CreateMergeEvent(99, "MERGE_SUGGESTED", Player.Username, Player.Id));
@@ -374,7 +466,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         private static IRole FakeRole(ulong id) => RankProxy.Create<IRole>((name, _) => name switch
         {
             "get_Id" => id,
-            "get_Name" => id == 999 ? "Unrelated" : RankRules.AssignableClanRanks[(int)id - 101],
+            "get_Name" => id switch { 999 => "Unrelated", 500 => "Brassican", _ => RankRules.AssignableClanRanks[(int)id - 101] },
             _ => throw new NotSupportedException(name)
         });
 

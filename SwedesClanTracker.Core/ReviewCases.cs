@@ -149,8 +149,10 @@ public sealed class ReviewCases
         return matches.Length == 1 ? matches[0] : null;
     }
 
+    public bool IsControlledByTemple(int playerId) => templeRenames.Contains(playerId);
+
     public bool IsControlled(ReviewIdentity player, int? exceptMergeId = null) =>
-        templeRenames.Contains(player.Id) || IsControlledByMerge(player, exceptMergeId);
+        IsControlledByTemple(player.Id) || IsControlledByMerge(player, exceptMergeId);
 
     // Temple decisions must ignore their own reservation, not the competing
     // suggestion whose required companion has not been repaired yet.
