@@ -192,6 +192,19 @@ Optional Windows service maintenance, separate from Pi deployment:
 - `scripts/windows/update-services.ps1`
 - `scripts/windows/uninstall-services.ps1`
 
+For the local Windows services, preview install/update/uninstall with `-WhatIf`.
+To apply changes open PowerShell **as Administrator** first; the scripts never
+relaunch themselves. Use distinct literal service names. Install supplies missing
+environment defaults and replaces only nonempty options you pass. Omitted settings
+(including custom bindings) and existing logon accounts are preserved; specify
+`-UseLocalSystem` explicitly to reset an existing account. New services default
+to LocalSystem. A failed start now fails the operation. Check both services after
+a failure: configuration changes are not transactional. The check script expects
+two running services and an HTTP 401 or 200 response (reachability, not an auth test).
+
+Offline command-double regression: `powershell -NoProfile -File scripts/windows/tests/service-regression.ps1`
+(or `pwsh` on Windows).
+
 Discord profile switching setup (one-time on your workstation):
 ```powershell
 Copy-Item deploy\env\discord-profiles.example.json deploy\env\discord-profiles.json
