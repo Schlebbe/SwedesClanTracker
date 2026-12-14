@@ -41,23 +41,34 @@ verification without opening a fresh missing case on every routine scan.
 A competing merge (even a suggestion awaiting its companion row), changed
 identity or new missing episode blocks the handoff for investigation. Posting a
 merge card cannot complete a confirmed handoff in place of live verification.
+
 ## Recovering review cards
 
 An admin can run `/requeue-review-card player:<name>` in the configured guild.
 The check and its response are private. It covers Temple/WOM missing, rename,
 WOM-only (use the WOM **subject**, not its tracker storage row) and WOM rank
 mismatch cards. A live card in the configured channel is refreshed in place
-on the next eligible scan. A confirmed missing message can be replaced.
-A timeout or conflicting identity is not proof of deletion. Retry the check,
-or use the web review where available. If the current channel is inaccessible,
-restore read/history, send and embed access or configure a working channel.
+on the next eligible scan. Automatic replacement requires `UnknownMessage`
+or a successful deletion of that exact channel/message. Discord.Net can also
+return null for a missing message, but this alone cannot distinguish other
+404s. A timeout or conflicting identity is not proof of deletion. Retry the
+check or use the web review where available. If the current channel is
+inaccessible, restore read/history, send and embed access or configure a
+working channel.
 
-For an old channel that is still live, forbidden or gone, the check offers
-a `replace` code. Rerun the same command with that code to explicitly retire
-**one** original receipt. The code binds the case, receipt and destination.
+For an old channel that is still live, forbidden or gone, or an unconfirmed
+null lookup, the check offers a private `replace` code. Rerun the same command
+with that code to explicitly retire **one** original receipt. The code binds
+the case, receipt and destination and is omitted from the saved command options.
 The old message may stay visible; its controls no longer work after replacement.
+A closed missing/rank episode blocking a later case must belong to the same
+verified player. WOM-only posts follow the subject and requirement ID even
+when roster sync moves their storage row. Aborting a replacement inline
+rename posts a fresh pending promotion instead of restoring the retired message.
 A new message starts without controls. It must be readable in the configured
-channel before registration; the next successful case scan adds controls.
+channel before registration. The next eligible scan checks that destination
+and the current case again before adding controls. If the channel changes
+again before activation, run the command again for the new destination.
 A lost Discord response or failed database commit can leave an inert placeholder.
 Check again before retrying. Refresh open missing/rename reviews (including
 web forms): replacement rotates the affected case version, not its evidence.

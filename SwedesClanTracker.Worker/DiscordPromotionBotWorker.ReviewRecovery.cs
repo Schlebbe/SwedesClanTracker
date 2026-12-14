@@ -30,7 +30,10 @@ public partial class DiscordPromotionBotWorker
     private static async Task<LifecycleEvent?> LatestReviewPostAsync(TrackerDbContext db, LifecycleEvent required,
         string type, CancellationToken ct)
     {
-        var query = db.LifecycleEvents.AsNoTracking().Where(x => x.PlayerId == required.PlayerId && x.EventType == type)
+        // Sync can move a WOM-only requirement between arbitrary player rows.
+        // Its globally unique requirement ID, not either anchor, owns the post.
+        var query = db.LifecycleEvents.AsNoTracking().Where(x => x.EventType == type &&
+                (type == "WOM_ONLY_DISCORD_POSTED" || x.PlayerId == required.PlayerId))
             .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id);
         if (type is not ("WOM_ONLY_DISCORD_POSTED" or "MERGE_DISCORD_POSTED"))
             return await query.FirstOrDefaultAsync(ct);
@@ -71,6 +74,38 @@ public partial class DiscordPromotionBotWorker
         }
     }
 
+    private static bool SameWomOnlyCard(LifecycleEvent required, LifecycleEvent post) =>
+        ExtractString(required.MetadataJson, "Username") is { Length: > 0 } expected &&
+        ExtractString(post.MetadataJson, "Username") is { Length: > 0 } posted &&
+        SameRankUsername(expected, posted);
+
+    private static bool IsPendingActivation(LifecycleEvent? post) =>
+        post is not null && MetadataStringEquals(post.MetadataJson, "ActivationPending", "true");
+
+    private static Task<(bool Current, IDbContextTransaction? Tx)> LockActivationAsync(
+        TrackerDbContext db, LifecycleEvent required, LifecycleEvent post, CancellationToken ct) =>
+        IsPendingActivation(post) ? LockReviewSlotAsync(db, required, post.EventType, post, ct)
+            : Task.FromResult<(bool, IDbContextTransaction?)>((true, null));
+
+    // The placeholder can survive a restart and a channel change. Re-read the
+    // slot and current case *after* Discord lookup, before publishing controls.
+    private async Task<bool> CanActivateAsync(TrackerDbContext db, LifecycleEvent required, LifecycleEvent post,
+        IUserMessage message, string subject, CancellationToken ct, ReviewCase? review = null, string? rank = null)
+    {
+        if (!IsPendingActivation(post)) return true;
+        if (!IsRecoveryChannel(message.Channel, _options.ChannelId) ||
+            !MetadataUlongEquals(post.MetadataJson, "GuildId", _options.GuildId) ||
+            !MetadataUlongEquals(post.MetadataJson, "ChannelId", _options.ChannelId) ||
+            !IsOwnCard(message, ExtractUlong(post.MetadataJson, "DiscordMessageId") ?? 0, _options.ChannelId,
+                ExtractUlong(post.MetadataJson, "BotId") ?? 0)) return false;
+        if (review is not null && !await review.IsCurrentAsync(db, ct)) return false;
+        if (rank is not null && !await db.Players.AsNoTracking().AnyAsync(x =>
+                x.Id == required.PlayerId && x.CurrentRank == rank, ct)) return false;
+        return (await ReadRecoveryCardsAsync(db, subject, ct)).Any(x => x.Post.Id == post.Id &&
+            x.Post.MetadataJson == post.MetadataJson && x.Required.Id == required.Id &&
+            x.Required.MetadataJson == required.MetadataJson);
+    }
+
     private async Task<List<RecoveryCard>> ReadRecoveryCardsAsync(TrackerDbContext db, string name, CancellationToken ct)
     {
         var cards = new List<RecoveryCard>();
@@ -88,18 +123,37 @@ public partial class DiscordPromotionBotWorker
         {
             var post = await LatestReviewPostAsync(db, required, type, ct);
             if (post is null || WasRequeued(post) || post.Status != "DONE" ||
-                !MetadataIntEquals(post.MetadataJson, "RequiredEventId", required.Id) ||
+                ExtractInt(post.MetadataJson, "RequiredEventId") is not int previousId || previousId <= 0 ||
                 ExtractUlong(post.MetadataJson, "ChannelId") is not ulong channel || channel == 0 ||
                 ExtractUlong(post.MetadataJson, "DiscordMessageId") is not ulong message || message == 0) return;
             var metadata = ReadLifecycleMetadata(post.MetadataJson);
+            var rendered = PickLifecycleValue(metadata, "Player", "Username", "NewPlayer");
             if ((metadata.ContainsKey("GuildId") && !MetadataUlongEquals(post.MetadataJson, "GuildId", _options.GuildId)) ||
-                (PickLifecycleValue(metadata, "Player", "Username", "NewPlayer") is { } rendered && !SameRankUsername(subject, rendered)))
-                return;
+                (rendered is not null && !SameRankUsername(subject, rendered)) ||
+                (type == "WOM_ONLY_DISCORD_POSTED" && !SameWomOnlyCard(required, post))) return;
+
+            // Missing/rank posters share a slot across successive episodes.
+            // Permit an older blocking receipt only for a proven closed
+            // predecessor of this same subject, owner and requirement family.
+            LifecycleEvent? previous = null;
+            if (previousId != required.Id)
+            {
+                if (type is not ("TEMPLE_MISSING_DISCORD_POSTED" or "WOM_MISSING_DISCORD_POSTED" or "WOM_RANK_MISMATCH_DISCORD_POSTED") ||
+                    rendered is null || previousId >= post.Id || post.Id >= required.Id ||
+                    open.Count(x => x.EventType == required.EventType && x.PlayerId == required.PlayerId) != 1) return;
+                previous = await db.LifecycleEvents.AsNoTracking().SingleOrDefaultAsync(x => x.Id == previousId &&
+                    x.PlayerId == required.PlayerId && x.EventType == required.EventType && x.Status == "DONE", ct);
+                if (previous is null) return;
+                foreach (var episode in new[] { previous, required })
+                    if (PickLifecycleValue(ReadLifecycleMetadata(episode.MetadataJson), "Username", "Player") is { } expected &&
+                        !SameRankUsername(subject, expected)) return;
+            }
             var code = ReviewCases.Fingerprint(new
             {
                 _options.GuildId, _options.ChannelId, subject, version,
                 Required = new { required.PlayerId, required.Id, required.EventType, required.MetadataJson },
-                Posted = new { post.Id, post.EventType, post.MetadataJson }
+                Previous = previous is null ? null : new { previous.Id, previous.MetadataJson },
+                Posted = new { post.Id, post.PlayerId, post.EventType, post.MetadataJson }
             });
             cards.Add(new(kind, subject, required, post, code, channel, message));
         }
@@ -157,7 +211,7 @@ public partial class DiscordPromotionBotWorker
         message is IUserMessage && id > 0 && message.Id == id && message.Channel.Id == channel &&
         author > 0 && message.Author.Id == author;
 
-    private enum OriginalCard { Unknown, Live, Missing, Inaccessible, Invalid }
+    private enum OriginalCard { Unknown, Live, Missing, Unverified, Inaccessible, Invalid }
 
     private async Task<OriginalCard> CheckOriginalAsync(RecoveryCard card, ulong author, CancellationToken ct)
     {
@@ -168,13 +222,9 @@ public partial class DiscordPromotionBotWorker
                 return testHooks?.ResolveMessageChannelAsync is null ? OriginalCard.Inaccessible : OriginalCard.Unknown;
             if (!IsRecoveryChannel(channel, card.OldChannel)) return OriginalCard.Invalid;
             var message = await channel.GetMessageAsync(card.OldMessage, options: RecoveryRequest(ct));
-            if (message is null)
-            {
-                // A cached channel can disappear during the read. A null message
-                // proves absence only if the channel itself is still reachable.
-                var confirmed = await ReadRecoveryChannelAsync(card.OldChannel, ct);
-                return IsRecoveryChannel(confirmed, card.OldChannel) ? OriginalCard.Missing : OriginalCard.Unknown;
-            }
+            // Discord.Net maps different 404s to null. A reachable channel
+            // alone cannot turn that into proof of message deletion.
+            if (message is null) return OriginalCard.Unverified;
             return IsOwnCard(message, card.OldMessage, channel.Id, author) ? OriginalCard.Live : OriginalCard.Invalid;
         }
         catch (Discord.Net.HttpException ex) when (ex.DiscordCode == DiscordErrorCode.UnknownMessage)
@@ -246,12 +296,17 @@ public partial class DiscordPromotionBotWorker
             return NoDestination;
         }
 
-        if (state != OriginalCard.Missing && moved && !replace)
+        if (state != OriginalCard.Missing && (moved || state == OriginalCard.Unverified) && !replace)
         {
-            var reason = state == OriginalCard.Inaccessible ? "I can't access the old card" : "The original is live in another channel";
+            var reason = state switch
+            {
+                OriginalCard.Inaccessible => "I can't access the old card",
+                OriginalCard.Unverified => "Discord didn't return the card, but deletion isn't confirmed",
+                _ => "The original is live in another channel"
+            };
             return $"{reason}. To retire its controls and replace it in <#{destination.Id}>, rerun /requeue-review-card for the same player with `replace:{card.Version}`. The old message may stay visible.";
         }
-        if (replace && !moved) return CardChanged;
+        if (replace && !moved && state == OriginalCard.Live) return CardChanged;
 
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
@@ -299,6 +354,13 @@ public partial class DiscordPromotionBotWorker
         data["RequeuedAt"] = now;
         data["ReplacedByDiscordMessageId"] = sent.Id;
         old.MetadataJson = data.ToJsonString();
+        // Never carry earlier decision evidence into the successor's receipt.
+        if (!MetadataIntEquals(old.MetadataJson, "RequiredEventId", card.Required.Id))
+        {
+            data.Clear();
+            data["Player"] = card.Subject;
+            data["RequiredEventId"] = card.Required.Id;
+        }
         data.Remove("RequeuedAt");
         data.Remove("ReplacedByDiscordMessageId");
         data.Remove("ReviewVersion");
@@ -307,19 +369,21 @@ public partial class DiscordPromotionBotWorker
         data["ChannelId"] = destination.Id;
         data["DiscordMessageId"] = sent.Id;
         data["GuildId"] = _options.GuildId;
+        data["BotId"] = botId;
+        data["ActivationPending"] = true;
         data["RefreshRequested"] = true;
         db.Add(new LifecycleEvent
         {
-            PlayerId = old.PlayerId, EventType = old.EventType, Status = "DONE", MetadataJson = data.ToJsonString(),
+            PlayerId = card.Required.PlayerId, EventType = old.EventType, Status = "DONE", MetadataJson = data.ToJsonString(),
             CreatedAt = now < old.CreatedAt ? old.CreatedAt : now
         });
         db.Add(new LifecycleEvent
         {
-            PlayerId = old.PlayerId, EventType = ReviewCases.ReplacedCard, Status = "DONE", CreatedAt = now,
+            PlayerId = card.Required.PlayerId, EventType = ReviewCases.ReplacedCard, Status = "DONE", CreatedAt = now,
             MetadataJson = JsonUtil.Serialize(new
             {
                 RequiredEventId = card.Required.Id, PreviousPostId = old.Id, card.OldChannel, card.OldMessage,
-                Player = card.Subject, HandledByDiscordUserId = adminId, ChannelId = destination.Id,
+                card.Kind, Player = card.Subject, HandledByDiscordUserId = adminId, ChannelId = destination.Id,
                 DiscordMessageId = sent.Id, Reason = state.ToString()
             })
         });

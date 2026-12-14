@@ -13,6 +13,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
     [InlineData("unavailable")]
     [InlineData("forbidden")]
     [InlineData("delete-timeout")]
+    [InlineData("delete-then-confirmed-missing")]
     [InlineData("gone")]
     [InlineData("malformed")]
     [InlineData("replaced-during-lookup")]
@@ -44,6 +45,8 @@ public sealed partial class DiscordMissingActionBehaviorTests
             ResolveMessageChannelAsync = async id =>
             {
                 lookups++;
+                if (!first && scenario == "delete-then-confirmed-missing")
+                    throw new Discord.Net.HttpException(HttpStatusCode.NotFound, null!, DiscordErrorCode.UnknownMessage);
                 if (!first) return channel;
                 switch (scenario)
                 {
@@ -52,6 +55,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
                     case "gone":
                         throw new Discord.Net.HttpException(HttpStatusCode.NotFound, null!, DiscordErrorCode.UnknownMessage);
                     case "delete-timeout":
+                    case "delete-then-confirmed-missing":
                         state.Message = DispatchProxy.Create<IUserMessage, LostDeleteResponse>();
                         ((LostDeleteResponse)state.Message).Delete = () =>
                         {
@@ -94,11 +98,13 @@ public sealed partial class DiscordMissingActionBehaviorTests
         db.ChangeTracker.Clear();
         await Tick();
         await Tick();
-        var recovered = scenario is "unavailable" or "forbidden" or "delete-timeout";
-        Assert.Equal(recovered ? 2 : scenario == "malformed" ? 0 : 1, lookups);
+        // A timeout followed only by SDK null is not proof of deletion.
+        // A later typed UnknownMessage does resolve that same pending attempt.
+        var recovered = scenario is "unavailable" or "forbidden" or "delete-then-confirmed-missing";
+        Assert.Equal(recovered ? 2 : scenario == "malformed" ? 0 : scenario == "delete-timeout" ? 3 : 1, lookups);
         Assert.Equal(scenario is "unavailable" or "forbidden" ? 1 : 0, state.DeleteCalls);
-        Assert.Equal(scenario == "delete-timeout" ? 1 : 0, deletes);
-        Assert.Equal("DONE", (await Read(request.Id)).Status);
+        Assert.Equal(scenario.StartsWith("delete-") ? 1 : 0, deletes);
+        Assert.Equal(scenario == "delete-timeout" ? "FAILED" : "DONE", (await Read(request.Id)).Status);
         Assert.Equal(recovered || scenario == "gone", (await Read(post.Id)).MetadataJson.Contains("RequeuedAt"));
         Assert.Equal(recovered || scenario == "gone" ? 1 : 0,
             await db.LifecycleEvents.CountAsync(x => x.EventType == "DISCORD_POSTED_MESSAGE_MISSING"));
