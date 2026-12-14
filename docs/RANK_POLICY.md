@@ -74,8 +74,10 @@ ID) with the current pet value, without changing that snapshot. An open
 rename review involving the player can block approval.
 
 Approval can update Wise Old Man (WOM) as well as local standing. A stored
-exact match remains a database-only approval with no WOM request unless a
-prior write for this member is unresolved. A stored observation
+exact match always remains a database-only approval. It skips even the WOM
+read unless a prior write for this member is unresolved. In that case the
+fresh role must match the target; if not, verify the roster and dismiss the
+stale proposal before requesting a new one. A stored observation
 (`WomRoleAtEvaluation`) is not permission to overwrite a live role. Any
 approval that might write to WOM, including a retry or a candidate with an
 unknown role, first checks a fresh roster.
@@ -100,11 +102,11 @@ A known non-send or an explicit 4xx rejection (except 408) closes the attempt.
 
 When a write is unresolved, even a replacement card or changed target requires
 a fresh check. A lower observation is **not** permission to repeat the PUT
-or write a lesser rank. Only a strictly higher promotion can send a new PUT,
-and only once the fresh role reaches or exceeds the outstanding target and
-the usual approval checks pass. An exact roster match can update the current
-eligible standing without a PUT. It does not prove who changed WOM or close
-another target's evidence.
+or write a lesser rank. Only a write-capable proposal for a strictly higher
+promotion can send a new PUT, and only once the fresh role reaches or exceeds
+the outstanding target and the usual approval checks pass. An exact roster
+match can update the current eligible standing without a PUT. It does not
+prove who changed WOM or close another target's evidence.
 
 Verify the member and role in WOM. If a higher rank is correct, an authorized
 administrator can import it via **Sync to WOM (rank)** on the current mismatch

@@ -281,6 +281,47 @@ public sealed class PromotionWomRecoveryTests
     }
 
     [Fact]
+    public async Task Verifying_an_interrupted_write_never_upgrades_a_database_only_card_to_an_external_write()
+    {
+        await using var db = Memory();
+        var id = await SeedAsync(db);
+        var wom = new Wom { Timeout = true, PassiveRole = "Captain" };
+        Assert.Equal(503, Assert.IsAssignableFrom<ObjectResult>(await Web(db, wom, "first").Approve(id, default)).StatusCode);
+        var original = await db.LifecycleEvents.AsNoTracking().SingleAsync();
+        var player = await db.Players.SingleAsync();
+        player.ManualPetOverride = 10;
+        await db.SaveChangesAsync();
+        await new TrackerSyncService(db, new Stats(), wom).ProcessPlayerAsync(player.Id, default);
+        db.ChangeTracker.Clear();
+        var next = await db.PromotionCandidates.SingleAsync(c => c.NewRank == "Captain");
+        Assert.Equal(PromotionCandidateType.wom_already_at_new_rank, next.CandidateType);
+
+        // A fresh Commander satisfies the earlier attempt, but the operator
+        // was only offered a database update, not permission to change WOM.
+        wom.Timeout = false;
+        wom.Role = "Commander";
+        var result = Assert.IsAssignableFrom<ObjectResult>(await Web(db, wom, "next").Approve(next.Id, default));
+        Assert.Equal(409, result.StatusCode);
+        Assert.Contains("database only", Assert.IsType<ProblemDetails>(result.Value).Detail!, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(2, wom.Reads);
+        Assert.Equal(1, wom.Writes);
+        Assert.Equal("Commander", wom.ExternalRole);
+        Assert.Equal("Brassican", (await db.Players.AsNoTracking().SingleAsync()).CurrentRank);
+        Assert.Equal(PromotionStatus.PENDING, (await db.PromotionCandidates.AsNoTracking().SingleAsync(c => c.Id == next.Id)).Status);
+        var unresolved = await db.LifecycleEvents.AsNoTracking().SingleAsync(e => e.EventType == Attempt);
+        Assert.Equal("OPEN", unresolved.Status);
+        Assert.Equal(original.MetadataJson, unresolved.MetadataJson);
+        Assert.False(await db.LifecycleEvents.AnyAsync(e => e.EventType == "WOM_ROLE_UPDATE_APPLIED"));
+
+        wom.Role = "Captain";
+        Assert.IsType<OkObjectResult>(await Web(db, wom, "next").Approve(next.Id, default));
+        Assert.Equal(1, wom.Writes);
+        Assert.Equal("Captain", (await db.Players.AsNoTracking().SingleAsync()).CurrentRank);
+        Assert.True(Meta(await db.LifecycleEvents.SingleAsync(e => e.EventType == "WOM_ROLE_UPDATE_APPLIED"))
+            .GetProperty("Skipped").GetBoolean());
+    }
+
+    [Fact]
     public async Task An_exact_roster_match_cannot_reconcile_two_players_with_the_same_WOM_name()
     {
         await using var db = Memory();

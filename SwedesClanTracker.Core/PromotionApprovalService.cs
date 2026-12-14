@@ -184,6 +184,11 @@ public sealed class PromotionApprovalService(
             if (timeout.IsCancellationRequested) return Unavailable(candidate.CandidateType, "The role check timed out.");
             if (candidateType == PromotionCandidateType.needs_wom_rank_update)
             {
+                // A recovery read can invalidate a database-only proposal,
+                // never grant permission for a provider write.
+                if (candidate.CandidateType == PromotionCandidateType.wom_already_at_new_rank)
+                    return new(false, false, candidate.CandidateType,
+                        "This promotion is database only. Verify the current Wise Old Man role and refresh the proposal.");
                 if (pending.BlocksWrite(womRoleBefore))
                     return new(false, false, candidateType, PromotionWomAttempt.Verify);
 
