@@ -76,7 +76,13 @@ public sealed class SlowSyncTests
         string? replacement = null;
         clients.DuringRoster = async () =>
         {
-            Assert.IsType<OkObjectResult>(await Reviews(admin).RemoveFromDb(removed.Id, default, version));
+            // The admin sees a newer Temple roster while sync still holds the old three names.
+            using var fresh = new ReviewControllerTests.FakeHttp { TempleJson = "[]" };
+            Assert.IsType<OkObjectResult>(await Reviews(admin, fresh).RemoveFromDb(removed.Id, default, version));
+            Assert.Equal("?id=449", fresh.TempleReadQuery);
+            Assert.Equal(1, fresh.Calls);
+            Assert.Empty(fresh.WomMethods);
+
             // Same player, name, status and payload, but a different missing episode.
             foreach (var row in await admin.LifecycleEvents.Where(e => e.PlayerId == changed.Id).ToListAsync())
             {
@@ -343,7 +349,8 @@ public sealed class SlowSyncTests
                 (e.Id == old.Id || e.Id == request.Id) && e.Status == "OPEN"));
         });
 
-    private static ReviewController Reviews(TrackerDbContext db) => new(db, new ConfigurationBuilder().Build(), null!, null!)
+    private static ReviewController Reviews(TrackerDbContext db, ReviewControllerTests.FakeHttp? http = null) =>
+        new(db, new ConfigurationBuilder().Build(), http ?? new ReviewControllerTests.FakeHttp(), null!)
     {
         ControllerContext = new() { HttpContext = new DefaultHttpContext() }
     };
