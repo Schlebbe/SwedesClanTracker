@@ -25,7 +25,9 @@ public class DiscordScheduledDeleteTests : IAsyncDisposable
     private readonly DiscordPromotionBotWorker _worker;
     private readonly RecordingHandler _http = new();
     private readonly CapturingLogger _logs = new();
-    private readonly FakeChannel _channel = (FakeChannel)DispatchProxy.Create<IMessageChannel, FakeChannel>();
+    private const ulong FixtureGuildId = 555;
+    private readonly DiscordSocketClient _client = DiscordRankAuditPrivacyTests.CreateOfflineClient();
+    private readonly FakeChannel _channel = (FakeChannel)DispatchProxy.Create<ITextChannel, FakeChannel>();
 
     public DiscordScheduledDeleteTests()
     {
@@ -50,8 +52,8 @@ public class DiscordScheduledDeleteTests : IAsyncDisposable
             {
                 ResolveMessageChannelAsync = id => Task.FromResult<object?>(id == 123 ? _channel : null)
             }, _clock);
-        SetField(_worker, "_client", RuntimeHelpers.GetUninitializedObject(typeof(DiscordSocketClient)));
-        SetField(_worker, "_options", new DiscordBotOptions { ChannelId = 123 });
+        SetField(_worker, "_client", _client);
+        SetField(_worker, "_options", new DiscordBotOptions { ChannelId = 123, GuildId = FixtureGuildId });
     }
 
     [Fact]
@@ -548,6 +550,8 @@ public class DiscordScheduledDeleteTests : IAsyncDisposable
             {
                 case "get_Id":
                     return 123UL;
+                case "get_GuildId":
+                    return FixtureGuildId;
                 case nameof(IMessageChannel.GetMessageAsync):
                     return Task.FromResult<IMessage?>(_messages.GetValueOrDefault((ulong)args![0]!));
                 case nameof(IMessageChannel.SendMessageAsync):
@@ -588,6 +592,7 @@ public class DiscordScheduledDeleteTests : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _worker.Dispose();
+        _client.Dispose();
         _http.Dispose();
         await _services.DisposeAsync();
     }
