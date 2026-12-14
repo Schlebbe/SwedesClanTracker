@@ -260,10 +260,9 @@ Discord only needs outbound internet access from the Pi. No inbound Discord fire
 
 ## Notes
 - Promotion candidates are created only as `PENDING`; never auto-approved.
-- Pet rules implemented:
-  - manual override always wins
-  - API pet count only increases stored value
-  - HTTP 402 from pets endpoint is ignored
+- Pet overrides are temporary: an accepted sync clears an override once
+  the stored count reaches it. See [pet counts and transfers](docs/RANK_POLICY.md#pet-counts-and-transfers-current-behavior)
+  for manual edits, approval, hiscores and rename behavior.
 - Player refresh scheduling:
   - Manual-front requests run first. `/update` for missing or new players uses the review queue instead.
   - Discord saves each accepted request before signaling the queue. The single tracker worker recovers OPEN requests on its next roster pass; notifications for the same player can share a fetch. Only the requests picked up for that attempt are acknowledged with its saved stats or contamination warning. Missing members finish with missing-review handling instead.

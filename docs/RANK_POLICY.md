@@ -17,6 +17,13 @@ fallback when no higher requirement matches. `Officer` and `Astral` are not
 active ranks. Legacy database values are handled by the explicit transition
 mapping; they are not silently reintroduced into the active policy.
 
+[RankRules and RankEvaluator](../SwedesClanTracker.Core/Domain.cs) define
+the active ladder and matching rules. Discord's `/rank-conditions`
+formats the evaluator's descriptions, with a separate label for the default.
+When changing the table, check both those descriptions and the
+[boundary tests](../SwedesClanTracker.Core.Tests/RankRulesTests.cs). The
+archived one-time mappings are not live rank rules.
+
 ## Eligibility rules
 
 Every metric comparison is inclusive. A rank matches when **any** condition in
@@ -46,8 +53,11 @@ the highest rank it has earned rather than the first matching rank.
 
 ## Eligibility versus standing
 
-`EligibleRank` is the rank justified by the latest accepted snapshot. It is a
-calculated observation, not an instruction to demote the player.
+On an accepted [player sync](../SwedesClanTracker.Core/SyncService.cs),
+`EligibleRank` records what the evaluated stats qualify for. A rejected
+contaminated sample leaves eligibility, stored pets and `LastSynced` intact.
+Eligibility can also change outside a sync (see below). It is not a demotion
+instruction or proof that someone currently holds the role.
 
 `CurrentRank` is the stored standing. Sync may refresh `EligibleRank` and may
 create a promotion candidate when eligibility is higher than the standing,
@@ -56,12 +66,23 @@ current eligibility is grandfathered indefinitely until an operator performs
 an explicit, separately reviewed change. A temporary stat drop is therefore
 not an earned demotion.
 
-Promotion approval and any in-game/WOM/Discord role change are separate
-workflow actions. A planned cutover target or report row is not proof that a
-live role has already changed. When the authoritative game role is not
-verified, the manual change is deferred rather than guessed.
+[Approval](../SwedesClanTracker.Core/PromotionApprovalService.cs) checks
+that the pending promotion still belongs to the active player, that its
+starting and target ranks match the known standing and eligibility, and that
+the target is higher. It re-evaluates the latest snapshot (timestamp, then
+ID) with the current pet value, without changing that snapshot. An open
+rename review involving the player can block approval.
+
+Approval can update Wise Old Man (WOM) as well as local standing. A stored
+observation (`WomRoleAtEvaluation`) is not proof of the live role. An
+approved promotion does not verify an in-game change or a Discord role.
 
 ## WOM and legacy values
+
+Rank comparisons trim names, replace underscores with spaces and ignore
+case. Unknown names also sort at position zero, so `RankOrder` alone cannot
+identify Brassican. Use `IsKnownClanRank` for admission and
+`IsExactKnownClanRankMatch` for equality.
 
 The following distinctions are intentional:
 
@@ -69,8 +90,10 @@ The following distinctions are intentional:
   alias for any clan rank.
 - Legacy WOM `Recruit` remains a protected/special role. It must not be
   treated as ordinary Brassican.
-- Other special or unknown WOM roles remain protected from automatic rank
-  alignment.
+- Other nonblank, unrecognized WOM labels are special and excluded from
+  routine promotion creation. Missing or blank role data is not a special
+  role: a candidate may be created with `unknown_wom_role`, which must be
+  resolved before approval.
 - `Brassican` itself is not special. A Brassican player with a WOM `Member`
   role has a real mismatch that remains visible for review.
 
@@ -81,12 +104,42 @@ history, or audit exports. Compatibility code
 for those records must remain narrow and must never make a retired value
 assignable again.
 
+The [Discord bot](../SwedesClanTracker.Worker/DiscordPromotionBotWorker.cs)
+also offers `Imp` in the explicit `/wom-role-update` command, not in the clan
+ladder. Importing an observed WOM role into the tracker is a separate manual
+mismatch action. The posted card and current review must agree on the active
+player, starting standing and incoming assignable rank. The incoming rank
+can replace a legacy standing; this is not automatic eligibility scoring.
+
+## Pet counts and transfers: current behavior
+
+These are observations about the existing workflows, not a decision to
+standardize them on one precedence rule:
+
+- Sync raises `StoredPetCount` only for a higher provider count. HTTP 402
+  from the pets endpoint supplies no new value. The manual override wins
+  while higher; an accepted sync clears it when the stored count catches up
+  or already exceeds it.
+- Discord `/set-pets` accepts a nonnegative count. With a prior snapshot it
+  reevaluates eligibility immediately and saves a snapshot if stats differ,
+  without advancing the provider refresh time. With no snapshot it only sets
+  the override. The [legacy API](../SwedesClanTracker.Api/Controllers/TrackerController.cs)
+  `POST /api/players/{id}/manual-pets` sets or clears the override without
+  recalculating eligibility.
+- Until sync, a lower override can affect approval
+  (`ManualPetOverride ?? StoredPetCount`) while Discord pet hiscores still
+  show the larger count. Do not infer eligibility from that leaderboard.
+- A [rename merge](../SwedesClanTracker.Core/MergeReviewService.cs) keeps
+  the previous identity's standing, the greater stored count and the higher
+  eligibility. A non-null override on the new identity replaces the old
+  override. This transfers evidence, not a fresh provider calculation.
+
 ## Grandfathering and manual presentation
 
 Standing protection continues during normal operation:
 
 - sync never performs automatic rank downgrades;
-- protected/special/ignored/identity-uncertain rows stay in review; and
+- exclusions or missing evidence are not permission to change standing; and
 - the actual game roster remains authoritative for in-game assignments.
 
 Rank imagery is a separate presentation concern. Use the existing text or
