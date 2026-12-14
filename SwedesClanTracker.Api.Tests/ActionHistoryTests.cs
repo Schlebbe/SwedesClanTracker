@@ -52,7 +52,7 @@ public sealed class ActionHistoryTests
         Assert.Null(item.Actor);
         Assert.Equal("DONE", item.Status);
         Assert.Equal(When, item.OccurredAt);
-        Assert.DoesNotContain(item.Evidence, x => IsAccepted(x.Label) && x.Value != null);
+        Assert.DoesNotContain(item.Evidence, x => IsResult(x.Label) && x.Value != null);
         var text = item.Evidence.Single(x => x.Label == "Observation").Value!;
         Assert.DoesNotContain("accepted", text, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("resolved", text, StringComparison.OrdinalIgnoreCase);
@@ -69,7 +69,7 @@ public sealed class ActionHistoryTests
 
         var legacy = Assert.Single(Value<IEnumerable<ActivityEventDto>>(await new ActivityController(db).Get(null, null, default)));
         Assert.Equal(item.Label, legacy.Title);
-        Assert.DoesNotContain(legacy.Details, x => IsAccepted(x.Label));
+        Assert.DoesNotContain(legacy.Details, x => IsResult(x.Label));
         Assert.DoesNotContain("accepted", legacy.Description, StringComparison.OrdinalIgnoreCase);
         var app = new AppController(db, Config);
         var changes = Value<HomeResponseDto>(await app.GetHome(default)).MeaningfulChanges;
@@ -88,16 +88,16 @@ public sealed class ActionHistoryTests
     [Theory]
     [InlineData(Promotion, """{"Action":"approve","CandidateId":7,"NewRank":"General","AcceptedRank":"Captain","HandledBy":"Officer"}""", "Accepted rank")]
     [InlineData(DiscordRank, """{"Action":"set","CandidateId":7,"RequestedRank":"General","AcceptedRank":"Captain","Success":true,"HandledBy":"Officer"}""", "Accepted rank")]
-    [InlineData(Role, """{"Player":"Stone","RequestedRole":"General","UpdatedRole":"Captain","Success":true,"HandledBy":"Officer"}""", "Accepted role")]
-    [InlineData(Mismatch, """{"Player":"Stone","Action":"sync_db_to_wom","RequestedRole":"General","UpdatedRole":"Captain","Stale":false,"HandledBy":"Officer"}""", "Wise Old Man rank after")]
+    [InlineData(Role, """{"Player":"Stone","RequestedRole":"General","UpdatedRole":"Captain","Success":true,"HandledBy":"Officer"}""", "Recorded role")]
+    [InlineData(Mismatch, """{"Player":"Stone","Action":"sync_db_to_wom","RequestedRole":"General","UpdatedRole":"Captain","Stale":false,"HandledBy":"Officer"}""", "Recorded role")]
     [InlineData(Mismatch, """{"Player":"Stone","Action":"sync_wom_to_db","ExpectedRank":"General","DbRankAfter":"Captain","Stale":false,"HandledBy":"Officer"}""", "Database rank after")]
-    public async Task Only_explicit_result_becomes_the_accepted_value(string type, string json, string resultLabel)
+    public async Task Only_explicit_results_become_rank_or_role_evidence(string type, string json, string resultLabel)
     {
         await using var db = await HistoryAsync(type, json);
         var service = new ReadOnlyConsoleQueryService(db, Config);
         var item = Assert.Single((await service.GetActivityAsync(null, null, null, null, null, null, null, 10, default)).Items);
         Assert.Equal("Officer", item.Actor);
-        var accepted = Assert.Single(item.Evidence, x => IsAccepted(x.Label) && x.Value != null);
+        var accepted = Assert.Single(item.Evidence, x => IsResult(x.Label) && x.Value != null);
         Assert.Equal(resultLabel, accepted.Label);
         Assert.Equal("Captain", accepted.Value);
         if (type == DiscordRank)
@@ -110,11 +110,34 @@ public sealed class ActionHistoryTests
         var profile = await service.GetProfileAsync(1, null, default);
         Assert.Equal("Captain", Assert.Single(profile!.LifecycleEvents).Evidence.Single(x => x.Label == resultLabel).Value);
         var legacy = Assert.Single(Value<IEnumerable<ActivityEventDto>>(await new ActivityController(db).Get(null, null, default)));
-        Assert.Equal("Captain", Assert.Single(legacy.Details, x => IsAccepted(x.Label)).Value);
+        Assert.Equal("Captain", Assert.Single(legacy.Details, x => IsResult(x.Label)).Value);
     }
 
-    private static bool IsAccepted(string label) => label.Replace(" ", "").ToLowerInvariant() is
-        "acceptedrank" or "acceptedrole" or "updatedrole" or "databaserankafter" or "wiseoldmanrankafter" or "dbrankafter" or "womrankafter";
+    [Theory]
+    [InlineData(Mismatch, """{"Player":"Stone","Action":"sync_db_to_wom","DbRankBefore":"General","RequestedRole":"General","UpdatedRole":"Captain","WomRankAfter":"Captain","HttpStatus":200,"Stale":false}""", "Wise Old Man rank update recorded", "Captain")]
+    [InlineData(Mismatch, """{"Player":"Stone","Action":"sync_db_to_wom","RequestedRole":"General","WomRankAfter":"Captain","HttpStatus":200,"Stale":false}""", "Wise Old Man rank update recorded", "Captain")]
+    [InlineData(Mismatch, """{"Player":"Stone","Action":"sync_db_to_wom","RequestedRole":"General","UpdatedRole":"General","HttpStatus":200,"Stale":false}""", "Wise Old Man rank update recorded", "General")]
+    [InlineData(Role, """{"Player":"Stone","RequestedRole":"General","UpdatedRole":"General","HttpStatus":200,"Success":true}""", "Wise Old Man role update recorded", "General")]
+    public async Task Outbound_role_history_does_not_claim_verified_provider_state(
+        string type, string json, string expectedTitle, string recorded)
+    {
+        await using var db = await HistoryAsync(type, json);
+        var console = new ReadOnlyConsoleController(new(db, Config));
+        var item = Assert.Single((await console.GetActivity(null, null, null, null, null, null, null)).Items);
+        var expected = $"Stone: {expectedTitle}: Requested role: General; Recorded role: {recorded}.";
+        Assert.Equal(expectedTitle, item.Label);
+        Assert.Equal(expected, item.Evidence.Single(x => x.Label == "Observation").Value);
+        var recent = Assert.Single((await console.GetOverview(default)).RecentChanges);
+        Assert.Equal(expectedTitle, recent.Label);
+        Assert.Equal(expected, recent.Detail);
+
+        var legacy = Assert.Single(Value<IEnumerable<ActivityEventDto>>(await new ActivityController(db).Get(null, null, default)));
+        Assert.Equal(expectedTitle, legacy.Title);
+        Assert.Equal(expected, legacy.Description);
+    }
+
+    private static bool IsResult(string label) => label.Replace(" ", "").ToLowerInvariant() is
+        "acceptedrank" or "recordedrole" or "acceptedrole" or "updatedrole" or "databaserankafter" or "wiseoldmanrankafter" or "dbrankafter" or "womrankafter";
 
     private static readonly DateTimeOffset When = DateTimeOffset.UtcNow.AddMinutes(-2);
     private static readonly IConfiguration Config = new ConfigurationBuilder().Build();

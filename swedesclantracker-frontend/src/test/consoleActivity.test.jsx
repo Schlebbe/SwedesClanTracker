@@ -97,3 +97,21 @@ it("distinguishes a completed record from a successful Discord rank update", asy
   expect(screen.queryByText("Done")).not.toBeInTheDocument();
   expect(screen.queryByText(/Accepted rank/i)).not.toBeInTheDocument();
 });
+
+it("highlights a recorded WOM result without treating the requested role as verified", async () => {
+  fetch.mockResolvedValueOnce(Response.json({ items: [{
+    eventId: "9",
+    eventType: "WOM_RANK_MISMATCH_ACTION_APPLIED",
+    status: "DONE",
+    label: "Wise Old Man rank update recorded",
+    evidence: [
+      { label: "Observation", value: "Stone: Wise Old Man rank update recorded: Requested role: General; Recorded role: Captain." },
+      { label: "Requested role", value: "General" },
+      { label: "Recorded role", value: "Captain" },
+    ],
+  }] }));
+  renderActivity("");
+  expect(await screen.findByText("Wise Old Man rank update recorded")).toBeVisible();
+  expect(screen.getByText("Recorded role:").parentElement).toHaveTextContent("Recorded role: Captain");
+  expect(screen.queryByText(/Accepted role|rank synced/i)).not.toBeInTheDocument();
+});

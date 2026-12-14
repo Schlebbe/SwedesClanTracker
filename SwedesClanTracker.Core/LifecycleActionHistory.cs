@@ -99,9 +99,11 @@ public sealed record LifecycleActionHistory(
             case "WOM_ROLE_UPDATE_APPLIED":
                 // Failed slash commands have stored the requested role in UpdatedRole.
                 if (success != true) return Unknown();
-                if (Text("UpdatedRole") is not { } role) return Result("Wise Old Man update succeeded (role unknown)");
-                Fact("Accepted role", role);
-                return Result("Wise Old Man role updated");
+                // A successful HTTP response may not include a role; the client can
+                // record the requested value instead. This is not a fresh roster read.
+                if (Text("UpdatedRole") is not { } role) return Result("Wise Old Man role update recorded (role unknown)");
+                Fact("Recorded role", role);
+                return Result("Wise Old Man role update recorded");
 
             case "WOM_RANK_MISMATCH_ACTION_APPLIED":
                 if (action == "ignore") return Result("Rank mismatch ignored");
@@ -109,12 +111,13 @@ public sealed record LifecycleActionHistory(
                 if (action == "sync_wom_to_db" && Text("DbRankAfter") is { } databaseRank)
                 {
                     Fact("Database rank after", databaseRank);
-                    return Result("Tracker rank synced from Wise Old Man");
+                    return Result("Tracker rank update recorded");
                 }
                 if (action == "sync_db_to_wom" && (Text("UpdatedRole") ?? Text("WomRankAfter")) is { } womRank)
                 {
-                    Fact("Wise Old Man rank after", womRank);
-                    return Result("Wise Old Man rank synced from tracker");
+                    // A 2xx may still report a different role than the tracker requested.
+                    Fact("Recorded role", womRank);
+                    return Result("Wise Old Man rank update recorded");
                 }
                 return Unknown();
 

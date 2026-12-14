@@ -39,6 +39,20 @@ public sealed class DiscordHistoryTests
         Assert.Contains("<t:1700000000:R>", field.Name);
     }
 
+    [Theory]
+    [InlineData("Captain")]
+    [InlineData("General")]
+    public void History_embed_reports_the_WOM_update_without_claiming_ranks_are_in_sync(string recorded)
+    {
+        var field = Render("WOM_RANK_MISMATCH_ACTION_APPLIED", JsonUtil.Serialize(new
+        {
+            Player = "Target", Action = "sync_db_to_wom", RequestedRole = "General", DbRankBefore = "General",
+            UpdatedRole = recorded, WomRankAfter = recorded, Stale = false, HttpStatus = 200, HandledBy = "Officer"
+        }));
+        Assert.Equal("<t:1700000000:R> | Wise Old Man rank update recorded", field.Name);
+        Assert.Equal($"`Target`: Wise Old Man rank update recorded: Requested role: General; Recorded role: {recorded}.\nHandled by Officer", field.Value);
+    }
+
     // Exercise both the heading and body produced by /history without connecting a bot.
     private static EmbedField Render(string eventType, string json)
     {
