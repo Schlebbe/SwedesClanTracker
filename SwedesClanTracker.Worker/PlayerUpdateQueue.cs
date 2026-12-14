@@ -18,7 +18,8 @@ public class PlayerUpdateQueue : IPlayerUpdateQueue
     private readonly LinkedList<int> _normalQueue = new();
     private readonly Dictionary<int, QueueTier> _set = [];
     private readonly object _lock = new();
-    private readonly SemaphoreSlim _signal = new(0);
+    // Readiness belongs to the queue, not to individual inserts or priority upgrades.
+    private TaskCompletionSource _notEmpty = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private enum QueueTier
     {
@@ -58,11 +59,12 @@ public class PlayerUpdateQueue : IPlayerUpdateQueue
                 }
             }
 
+            var wasEmpty = _set.Count == 0;
             var targetQueue = GetQueue(tier);
             if (tier == QueueTier.Manual) targetQueue.AddFirst(playerId);
             else targetQueue.AddLast(playerId);
             _set[playerId] = tier;
-            _signal.Release();
+            if (wasEmpty) _notEmpty.SetResult();
         }
     }
 
@@ -90,6 +92,7 @@ public class PlayerUpdateQueue : IPlayerUpdateQueue
         playerId = queue.First.Value;
         queue.RemoveFirst();
         _set.Remove(playerId);
+        if (_set.Count == 0) _notEmpty = new(TaskCreationOptions.RunContinuationsAsynchronously);
         return true;
     }
 
@@ -106,17 +109,21 @@ public class PlayerUpdateQueue : IPlayerUpdateQueue
     public async Task WaitForItemAsync(TimeSpan timeout, CancellationToken ct)
     {
         if (timeout <= TimeSpan.Zero) return;
+        ct.ThrowIfCancellationRequested();
+
+        Task ready;
+        lock (_lock)
+        {
+            ready = _notEmpty.Task;
+        }
+
         try
         {
-            await _signal.WaitAsync(timeout, ct);
+            await ready.WaitAsync(timeout, ct);
         }
-        catch (OperationCanceledException)
+        catch (TimeoutException)
         {
-            throw;
-        }
-        catch
-        {
-            // ignore timeout
+            // The worker also wakes when its next roster sync is due.
         }
     }
 }
