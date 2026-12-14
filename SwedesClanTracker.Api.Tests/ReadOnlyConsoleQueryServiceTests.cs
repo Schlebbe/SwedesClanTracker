@@ -125,7 +125,7 @@ public sealed class ReadOnlyConsoleQueryServiceTests
     }
 
     [Fact]
-    public async Task Review_projection_supersedes_wom_only_case_for_suggested_previous_identity()
+    public async Task Name_only_merge_supersedes_only_the_matching_untracked_wom_subject()
     {
         await using var db = CreateDatabase();
         var now = DateTimeOffset.UtcNow;
@@ -137,7 +137,7 @@ public sealed class ReadOnlyConsoleQueryServiceTests
             {
                 PlayerId = current.Id,
                 EventType = "MERGE_ACTION_REQUIRED",
-                MetadataJson = JsonUtil.Serialize(new { current.Username, SuggestedPrevious = "Ironhold" }),
+                MetadataJson = JsonUtil.Serialize(new { current.Username, SuggestedPrevious = "Iron_Hold" }),
                 Status = "OPEN",
                 CreatedAt = now
             },
@@ -145,25 +145,53 @@ public sealed class ReadOnlyConsoleQueryServiceTests
             {
                 PlayerId = current.Id,
                 EventType = "WOM_ONLY_ACTION_REQUIRED",
-                MetadataJson = JsonUtil.Serialize(new { Username = "Ironhold", ActualWomRole = "Member" }),
+                MetadataJson = JsonUtil.Serialize(new { Username = "iron hold", ActualWomRole = "Member" }),
                 Status = "OPEN",
                 CreatedAt = now.AddMinutes(-1)
+            },
+            new LifecycleEvent
+            {
+                PlayerId = current.Id,
+                EventType = "WOM_ONLY_ACTION_REQUIRED",
+                MetadataJson = JsonUtil.Serialize(new { Username = "Unrelated", ActualWomRole = "Member" }),
+                Status = "OPEN",
+                CreatedAt = now.AddMinutes(-2)
             });
         await db.SaveChangesAsync();
 
-        var queue = await CreateService(db).GetReviewQueueAsync(null, null, null, 1, 50, CancellationToken.None);
+        var console = new ReadOnlyConsoleController(CreateService(db));
+        var queue = await console.GetReviews(null, null, null);
 
+        Assert.Equal(3, queue.TotalCount);
         var merge = Assert.Single(queue.Items, x => x.Family == "rename-merge");
-        var womOnly = Assert.Single(queue.Items, x => x.Family == "wom-only");
+        var womOnly = Assert.Single(queue.Items, x => x.Subject == "iron hold");
+        var unrelated = Assert.Single(queue.Items, x => x.Subject == "Unrelated");
+        Assert.Null(womOnly.PlayerId);
+        Assert.Null(unrelated.PlayerId);
         Assert.Equal("open", merge.State);
         Assert.Equal("superseded", womOnly.State);
         Assert.Empty(womOnly.Actions);
         Assert.Contains(womOnly.Warnings, warning => warning.Contains("WOM-only", StringComparison.OrdinalIgnoreCase));
-        Assert.Contains(merge.SupersededCases, related => related.CaseId == womOnly.CaseId);
+        Assert.Equal("open", unrelated.State);
+        Assert.Equal(womOnly.CaseId, Assert.Single(merge.SupersededCases).CaseId);
+        Assert.Equal(1, Assert.Single(queue.Lanes, x => x.Family == "wom-only").Count);
+
+        var open = await console.GetReviews("wom-only", "open", null);
+        Assert.Equal(1, open.TotalCount);
+        Assert.Equal(unrelated.CaseId, Assert.Single(open.Items).CaseId);
+        var result = await console.GetReviewDetail(unrelated.CaseId, CancellationToken.None);
+        var detail = Assert.IsType<ConsoleReviewDetailResponse>(Assert.IsType<OkObjectResult>(result.Result).Value);
+        Assert.Equal("open", detail.Case.State);
+        Assert.Empty(detail.SuppressedSignals);
+        Assert.Equal(new[] { "add-temple", "ignore" }, detail.Case.Actions.Select(x => x.ActionId));
+        Assert.False(detail.CanExecute);
+        Assert.Equal(3, await db.LifecycleEvents.CountAsync(x => x.Status == "OPEN"));
     }
 
-    [Fact]
-    public async Task Review_projection_suppresses_previous_identity_actions_but_retains_evidence()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Review_projection_suppresses_previous_identity_actions_but_retains_evidence(bool includeName)
     {
         await using var db = CreateDatabase();
         var now = DateTimeOffset.UtcNow;
@@ -193,7 +221,7 @@ public sealed class ReadOnlyConsoleQueryServiceTests
                 MetadataJson = JsonUtil.Serialize(new
                 {
                     current.Username,
-                    SuggestedPrevious = previous.Username,
+                    SuggestedPrevious = includeName ? previous.Username : null,
                     SuggestedPreviousPlayerId = previous.Id
                 }),
                 Status = "OPEN",

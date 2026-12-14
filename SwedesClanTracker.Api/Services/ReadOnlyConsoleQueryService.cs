@@ -682,17 +682,17 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
 
     private static bool IsCaseControlledByMerge(ReviewCaseData item, ReviewCaseData merge)
     {
-        if (item.Family is not ("temple-missing" or "wom-missing" or "wom-only") ||
-            string.IsNullOrWhiteSpace(merge.SuggestedPreviousUsername) && !merge.SuggestedPreviousPlayerId.HasValue)
+        if (item.Family is not ("temple-missing" or "wom-missing" or "wom-only"))
         {
             return false;
         }
 
-        return merge.SuggestedPreviousPlayerId == item.PlayerId ||
-            string.Equals(
-                MergeReviewPolicy.Normalize(merge.SuggestedPreviousUsername),
-                MergeReviewPolicy.Normalize(item.Subject),
-                StringComparison.OrdinalIgnoreCase);
+        // A name-only suggestion and an untracked WOM subject both lack a player ID.
+        if (merge.SuggestedPreviousPlayerId is int previousId && previousId == item.PlayerId) return true;
+
+        var previousName = MergeReviewPolicy.Normalize(merge.SuggestedPreviousUsername);
+        return !string.IsNullOrWhiteSpace(previousName) &&
+               string.Equals(previousName, MergeReviewPolicy.Normalize(item.Subject), StringComparison.OrdinalIgnoreCase);
     }
 
     private static ReviewCaseData CreatePromotionCase(PromotionCandidate candidate, DateTimeOffset now)
