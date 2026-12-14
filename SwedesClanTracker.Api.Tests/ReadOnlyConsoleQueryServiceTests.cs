@@ -188,6 +188,55 @@ public sealed class ReadOnlyConsoleQueryServiceTests
         Assert.Equal(3, await db.LifecycleEvents.CountAsync(x => x.Status == "OPEN"));
     }
 
+    [Fact]
+    public async Task Blank_normalized_suggestion_needs_a_posted_name_to_supersede_a_wom_subject()
+    {
+        await using var db = CreateDatabase();
+        var now = DateTimeOffset.UtcNow;
+        var current = new Player { Username = "Stonehall", Status = PlayerStatus.MERGE_SUGGESTED, LastSeen = now };
+        db.Players.Add(current);
+        await db.SaveChangesAsync();
+        db.LifecycleEvents.Add(new LifecycleEvent
+        {
+            PlayerId = current.Id,
+            EventType = "MERGE_ACTION_REQUIRED",
+            MetadataJson = JsonUtil.Serialize(new { current.Username, SuggestedPrevious = "__" }),
+            Status = "OPEN",
+            CreatedAt = now
+        });
+        foreach (var username in new[] { "_", "Iron Hold" })
+        {
+            db.LifecycleEvents.Add(new LifecycleEvent
+            {
+                PlayerId = current.Id,
+                EventType = "WOM_ONLY_ACTION_REQUIRED",
+                MetadataJson = JsonUtil.Serialize(new { Username = username, ActualWomRole = "Member" }),
+                Status = "OPEN",
+                CreatedAt = now
+            });
+        }
+        await db.SaveChangesAsync();
+
+        var console = new ReadOnlyConsoleController(CreateService(db));
+        var before = await console.GetReviews("wom-only", null, null);
+        Assert.Equal(2, before.TotalCount);
+        Assert.All(before.Items, item => Assert.Equal("open", item.State));
+
+        db.LifecycleEvents.Add(new LifecycleEvent
+        {
+            PlayerId = current.Id,
+            EventType = "MERGE_DISCORD_POSTED",
+            MetadataJson = JsonUtil.Serialize(new { current.Username, SuggestedPrevious = "iron_hold" }),
+            Status = "DONE",
+            CreatedAt = now.AddSeconds(1)
+        });
+        await db.SaveChangesAsync();
+
+        var after = await console.GetReviews("wom-only", null, null);
+        Assert.Equal("open", Assert.Single(after.Items, x => x.Subject == "_").State);
+        Assert.Equal("superseded", Assert.Single(after.Items, x => x.Subject == "Iron Hold").State);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -221,7 +270,7 @@ public sealed class ReadOnlyConsoleQueryServiceTests
                 MetadataJson = JsonUtil.Serialize(new
                 {
                     current.Username,
-                    SuggestedPrevious = includeName ? previous.Username : null,
+                    SuggestedPrevious = includeName ? previous.Username : "",
                     SuggestedPreviousPlayerId = previous.Id
                 }),
                 Status = "OPEN",
