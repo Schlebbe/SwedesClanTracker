@@ -270,6 +270,29 @@ public sealed class ReviewControllerTests
         }
     }
 
+    [Theory]
+    [InlineData("MERGE_SUGGESTED")]
+    [InlineData("MERGE_ACTION_REQUIRED")]
+    public async Task Web_status_cannot_repair_or_duplicate_a_partial_merge_case(string remainingType)
+    {
+        await using var db = CreateDbContext();
+        var (controller, http, player, _, _, version) = await SeedMissingAsync(db);
+        Assert.IsType<OkResult>(await controller.SetStatus(player.Id, new(PlayerStatus.MERGE_SUGGESTED), default, version));
+        var review = Assert.IsType<ReviewCase>((await ReviewCases.ReadAsync(db, default)).Get(player.Id));
+        var incomplete = await db.LifecycleEvents.SingleAsync(x => review.EventIds.Contains(x.Id) &&
+            (x.EventType == "MERGE_SUGGESTED" || x.EventType == "MERGE_ACTION_REQUIRED") && x.EventType != remainingType);
+        incomplete.Status = "DONE";
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        Assert.IsType<ConflictObjectResult>(await controller.SetStatus(
+            player.Id, new(PlayerStatus.MERGE_SUGGESTED), default, review.Version));
+        Assert.Null((await ReviewCases.ReadAsync(db, default)).Get(player.Id));
+        var remaining = Assert.Single(await db.LifecycleEvents.Where(x => x.EventType.StartsWith("MERGE_") && x.Status == "OPEN").ToArrayAsync());
+        Assert.Equal(remainingType, remaining.EventType);
+        Assert.Equal(0, http.Calls);
+    }
+
     [Fact]
     public async Task Web_status_creates_an_immediately_bound_manual_case_and_reassign_requires_both_versions()
     {

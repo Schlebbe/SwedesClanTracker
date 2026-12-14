@@ -16,13 +16,27 @@ public sealed record OpenMergeReviewReference(
 /// </summary>
 public static class MergeReviewPolicy
 {
-    public static async Task<IReadOnlyList<OpenMergeReviewReference>> GetOpenReferencesAsync(
+    public static Task<IReadOnlyList<OpenMergeReviewReference>> GetOpenReferencesAsync(
         TrackerDbContext db,
-        CancellationToken ct)
+        CancellationToken ct) => GetOpenReferencesAsync(db, ct, includeStaged: false);
+
+    internal static async Task<IReadOnlyList<OpenMergeReviewReference>> GetOpenReferencesAsync(
+        TrackerDbContext db,
+        CancellationToken ct,
+        bool includeStaged)
     {
         var openMerges = await db.LifecycleEvents
             .Where(x => x.EventType == "MERGE_ACTION_REQUIRED" && x.Status == "OPEN")
             .ToListAsync(ct);
+        // Only a roster pass needs its own pending repairs. Decision/version reads
+        // must continue to use persisted evidence, not work awaiting SaveChanges.
+        if (includeStaged)
+        {
+            openMerges.AddRange(db.ChangeTracker.Entries<LifecycleEvent>()
+                .Where(x => x.State == EntityState.Added && x.Entity.EventType == "MERGE_ACTION_REQUIRED" &&
+                    x.Entity.Status == "OPEN")
+                .Select(x => x.Entity));
+        }
         var postedMerges = await db.LifecycleEvents
             .Where(x => x.EventType == "MERGE_DISCORD_POSTED")
             .OrderByDescending(x => x.CreatedAt)

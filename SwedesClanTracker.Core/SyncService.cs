@@ -73,7 +73,11 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
         // WOM-dependent status, rank, and review work remains unchanged and is
         // intentionally allowed to propagate its fetch failure to the worker.
         var womRoles = await wiseOldManClient.GetMemberRolesAsync(ct);
-        var openMergeReviews = await MergeReviewPolicy.GetOpenReferencesAsync(db, ct);
+        // Repair before evaluating ANY previous identity, regardless of iteration order.
+        // A missing Temple subject will leave merge review below, so never open a new companion for it.
+        await RepairMergeCompanionsAsync(existing.Where(p => p.Status == PlayerStatus.MERGE_SUGGESTED &&
+            rosterSet.Contains(NormalizeUsername(p.Username))).ToArray(), now, ct);
+        var openMergeReviews = await MergeReviewPolicy.GetOpenReferencesAsync(db, ct, includeStaged: true);
         var templeHandoffs = await db.LifecycleEvents.AsNoTracking()
             .Where(x => x.EventType == TempleNameChangeReviewEventTypes.Required && x.Status == "OPEN")
             .ToListAsync(ct);
@@ -98,11 +102,7 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
             if (rosterSet.Contains(NormalizeUsername(player.Username)))
             {
                 player.LastSeen = now;
-                if (missingInWom && player.Status == PlayerStatus.MERGE_SUGGESTED)
-                {
-                    await EnsureOpenMergeSuggestedEventAsync(player, ct);
-                }
-                else if (missingInWom && player.Status != PlayerStatus.REMOVED_CONFIRMED)
+                if (missingInWom && player.Status is not (PlayerStatus.MERGE_SUGGESTED or PlayerStatus.REMOVED_CONFIRMED))
                 {
                     player.Status = PlayerStatus.MISSING_PENDING_REVIEW;
                     await CloseOpenLifecycleEventsAsync(player.Id, ct, "NEW_PLAYER", "MERGE_SUGGESTED", "MERGE_ACTION_REQUIRED");
@@ -374,7 +374,7 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
 
     private async Task<HashSet<string>> GetMergePendingPreviousUsernamesAsync(CancellationToken ct)
     {
-        var references = await MergeReviewPolicy.GetOpenReferencesAsync(db, ct);
+        var references = await MergeReviewPolicy.GetOpenReferencesAsync(db, ct, includeStaged: true);
         var usernames = references
             .Select(x => x.SuggestedPreviousUsername)
             .Where(x => !string.IsNullOrWhiteSpace(x))
@@ -715,10 +715,6 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
             resolvedEventTypes.Add("MERGE_SUGGESTED");
             resolvedEventTypes.Add("MERGE_ACTION_REQUIRED");
         }
-        else
-        {
-            await EnsureOpenMergeSuggestedEventAsync(player, ct);
-        }
         resolvedEventTypes.Add("DISCORD_MARK_RENAME_SUSPECT");
         if (player.Status != PlayerStatus.MISSING_PENDING_REVIEW)
         {
@@ -742,50 +738,38 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
         }
     }
 
-    private async Task EnsureOpenMergeSuggestedEventAsync(Player player, CancellationToken ct)
+    private async Task RepairMergeCompanionsAsync(Player[] players, DateTimeOffset now, CancellationToken ct)
     {
-        var hasOpenMergeSuggested = await db.LifecycleEvents.AnyAsync(x =>
-            x.PlayerId == player.Id &&
-            x.EventType == "MERGE_SUGGESTED" &&
-            x.Status == "OPEN", ct);
-        var hasOpenMergeRequired = await db.LifecycleEvents.AnyAsync(x =>
-            x.PlayerId == player.Id &&
-            x.EventType == "MERGE_ACTION_REQUIRED" &&
-            x.Status == "OPEN", ct);
-
-        // Never overwrite existing open metadata here. Only ensure missing companion event exists.
-        if (hasOpenMergeSuggested && hasOpenMergeRequired)
+        if (players.Length == 0) return;
+        var ids = players.Select(p => p.Id).ToArray();
+        await db.LifecycleEvents.Where(e => ids.Contains(e.PlayerId) && e.Status == "OPEN" &&
+            (e.EventType == "MERGE_ACTION_REQUIRED" || e.EventType == "MERGE_SUGGESTED")).LoadAsync(ct);
+        // EF queries alone miss Added rows. Work from both persisted and staged
+        // evidence, never rewrite history or choose between conflicting payloads.
+        var evidence = db.LifecycleEvents.Local.Where(e => e.Status == "OPEN" &&
+            e.EventType is "MERGE_SUGGESTED" or "MERGE_ACTION_REQUIRED").ToLookup(e => e.PlayerId);
+        foreach (var player in players)
         {
-            return;
-        }
+            var rows = evidence[player.Id];
+            var suggested = rows.Any(e => e.EventType == "MERGE_SUGGESTED");
+            var required = rows.Any(e => e.EventType == "MERGE_ACTION_REQUIRED");
+            if (suggested && required) continue;
+            var payloads = rows.Select(e => e.MetadataJson).Distinct().Take(2).ToArray();
+            if (payloads.Length > 1) continue;
+            var metadata = payloads.SingleOrDefault() ??
+                JsonUtil.Serialize(new { NewPlayer = player.Username, Source = "status-normalizer", DetectedAt = now });
+            if (!suggested) Add("MERGE_SUGGESTED");
+            if (!required) Add("MERGE_ACTION_REQUIRED");
 
-        if (hasOpenMergeSuggested && !hasOpenMergeRequired)
-        {
-            var sourceMetadata = await db.LifecycleEvents
-                .Where(x => x.PlayerId == player.Id && x.EventType == "MERGE_SUGGESTED" && x.Status == "OPEN")
-                .OrderByDescending(x => x.CreatedAt)
-                .ThenByDescending(x => x.Id)
-                .Select(x => x.MetadataJson)
-                .FirstAsync(ct);
-            await UpsertOpenLifecycleEventFromJsonAsync(player.Id, "MERGE_ACTION_REQUIRED", sourceMetadata, ct);
-            return;
+            void Add(string eventType) => db.LifecycleEvents.Add(new LifecycleEvent
+            {
+                PlayerId = player.Id,
+                EventType = eventType,
+                MetadataJson = metadata,
+                Status = "OPEN",
+                CreatedAt = now
+            });
         }
-
-        if (!hasOpenMergeSuggested && hasOpenMergeRequired)
-        {
-            var sourceMetadata = await db.LifecycleEvents
-                .Where(x => x.PlayerId == player.Id && x.EventType == "MERGE_ACTION_REQUIRED" && x.Status == "OPEN")
-                .OrderByDescending(x => x.CreatedAt)
-                .ThenByDescending(x => x.Id)
-                .Select(x => x.MetadataJson)
-                .FirstAsync(ct);
-            await UpsertOpenLifecycleEventFromJsonAsync(player.Id, "MERGE_SUGGESTED", sourceMetadata, ct);
-            return;
-        }
-
-        var metadata = new { NewPlayer = player.Username, Source = "status-normalizer", DetectedAt = DateTimeOffset.UtcNow };
-        await UpsertOpenLifecycleEventAsync(player.Id, "MERGE_SUGGESTED", metadata, ct);
-        await UpsertOpenLifecycleEventAsync(player.Id, "MERGE_ACTION_REQUIRED", metadata, ct);
     }
 
     private async Task UpsertOpenLifecycleEventAsync(int playerId, string eventType, object metadata, CancellationToken ct)
@@ -813,36 +797,6 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
             PlayerId = playerId,
             EventType = eventType,
             MetadataJson = JsonUtil.Serialize(metadata),
-            Status = "OPEN",
-            CreatedAt = DateTimeOffset.UtcNow
-        });
-    }
-
-    private async Task UpsertOpenLifecycleEventFromJsonAsync(int playerId, string eventType, string metadataJson, CancellationToken ct)
-    {
-        var openEvents = await db.LifecycleEvents
-            .Where(x => x.PlayerId == playerId && x.EventType == eventType && x.Status == "OPEN")
-            .OrderBy(x => x.CreatedAt)
-            .ThenBy(x => x.Id)
-            .ToListAsync(ct);
-        if (openEvents.Count > 0)
-        {
-            if (!openEvents[0].MetadataJson.Contains("\"SuggestedPrevious\":"))
-            {
-                openEvents[0].MetadataJson = metadataJson;
-            }
-            foreach (var duplicate in openEvents.Skip(1))
-            {
-                duplicate.Status = "DONE";
-            }
-            return;
-        }
-
-        db.LifecycleEvents.Add(new LifecycleEvent
-        {
-            PlayerId = playerId,
-            EventType = eventType,
-            MetadataJson = metadataJson,
             Status = "OPEN",
             CreatedAt = DateTimeOffset.UtcNow
         });

@@ -309,6 +309,79 @@ public class TrackerSyncServiceTests
         Assert.Equal(1, wom.GetMemberRolesCalls);
     }
 
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    public async Task Roster_repairs_merge_companions_once_without_replacing_evidence_or_releasing_the_previous_identity(
+        bool suggestion, bool requirement, bool staged)
+    {
+        await using var db = CreateDbContext();
+        // Sort the previous name first: its suppression must not depend on roster processing order.
+        var previous = new Player { Username = "Alpha", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        var current = new Player { Username = "Zed", Status = PlayerStatus.MERGE_SUGGESTED };
+        db.AddRange(previous, current);
+        await db.SaveChangesAsync();
+        var metadata = JsonUtil.Serialize(new
+        {
+            NewPlayer = current.Username, SuggestedPrevious = previous.Username, SuggestedPreviousPlayerId = previous.Id
+        });
+        if (suggestion)
+            db.Add(new LifecycleEvent { PlayerId = current.Id, EventType = "MERGE_SUGGESTED", MetadataJson = metadata });
+        if (requirement)
+            db.Add(new LifecycleEvent { PlayerId = current.Id, EventType = "MERGE_ACTION_REQUIRED", MetadataJson = metadata });
+        if (!staged) await db.SaveChangesAsync();
+
+        var service = new TrackerSyncService(db, new FakeTempleClient([current.Username]),
+            new FakeWiseOldManClient(new Dictionary<string, string>()));
+        string? version = null;
+        for (var pass = 0; pass < 2; pass++)
+        {
+            Assert.Equal([current.Id], await service.SyncRosterAndQueueAsync(default));
+            db.ChangeTracker.Clear();
+            var events = await db.LifecycleEvents.AsNoTracking().Where(x => x.PlayerId == current.Id).ToArrayAsync();
+            Assert.Equal(["MERGE_ACTION_REQUIRED", "MERGE_SUGGESTED"], events.Select(x => x.EventType).Order());
+            Assert.All(events, e => Assert.Equal("OPEN", e.Status));
+            Assert.Equal(events[0].MetadataJson, events[1].MetadataJson);
+            var review = Assert.IsType<ReviewCase>((await ReviewCases.ReadAsync(db, default)).Get(current.Id));
+            Assert.Equal(PlayerStatus.MERGE_SUGGESTED, review.Player.Status);
+            if (suggestion || requirement)
+            {
+                Assert.Equal(metadata, review.SuggestionMetadata);
+                Assert.Equal(previous.Id, review.SuggestedPrevious?.Id);
+                Assert.False(await db.LifecycleEvents.AnyAsync(x => x.PlayerId == previous.Id));
+            }
+            else Assert.Null(review.SuggestedPrevious);
+            version ??= review.Version;
+            Assert.Equal(version, review.Version);
+        }
+    }
+
+    [Theory]
+    [InlineData("MERGE_SUGGESTED")]
+    [InlineData("MERGE_ACTION_REQUIRED")]
+    public async Task Roster_does_not_stage_a_new_companion_for_a_merge_subject_now_missing_from_temple(string existingType)
+    {
+        await using var db = CreateDbContext();
+        var player = new Player { Username = "Gone", Status = PlayerStatus.MERGE_SUGGESTED };
+        db.Add(player);
+        await db.SaveChangesAsync();
+        db.Add(new LifecycleEvent { PlayerId = player.Id, EventType = existingType });
+        await db.SaveChangesAsync();
+        var service = new TrackerSyncService(db, new FakeTempleClient([]), new FakeWiseOldManClient(new Dictionary<string, string>()));
+
+        await service.SyncRosterAndQueueAsync(default);
+        db.ChangeTracker.Clear();
+
+        var old = Assert.Single(await db.LifecycleEvents.Where(x => x.EventType.StartsWith("MERGE_")).ToArrayAsync());
+        Assert.Equal(existingType, old.EventType);
+        Assert.Equal("DONE", old.Status);
+        Assert.True((await ReviewCases.ReadAsync(db, default)).Get(player.Id)?.IsMissing);
+    }
+
     [Fact]
     public async Task SyncRosterAndQueueAsync_keeps_merge_review_open_when_new_name_is_missing_from_wom()
     {
