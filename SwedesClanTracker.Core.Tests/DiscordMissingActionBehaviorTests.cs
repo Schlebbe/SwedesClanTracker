@@ -1222,17 +1222,21 @@ public sealed partial class DiscordMissingActionBehaviorTests
     }
 
     [Theory]
-    [InlineData("Member")]
-    [InlineData("  mEmBeR ")]
+    [InlineData("Member", "Brassican", true)]
+    [InlineData("  mEmBeR ", "Captain", true)]
+    [InlineData("Member", "Member")]
+    [InlineData("Member", "Imp")]
+    [InlineData("Member", "Unknown")]
     [InlineData("Imp")]
     [InlineData("Recruit")]
     [InlineData("Unknown")]
     [InlineData("")]
     [InlineData(null)]
-    public async Task Wom_rank_card_hides_non_clan_import_but_keeps_review_actions(string? role)
+    public async Task Wom_rank_card_hides_non_clan_import_but_keeps_review_actions(
+        string? role, string rank = "Brassican", bool export = false)
     {
         await using var db = CreateDbContext();
-        var (_, required) = await SeedMismatchAsync(db, "Brassican", role);
+        var (_, required) = await SeedMismatchAsync(db, rank, role);
         var state = new FakeMessageState();
         var channel = CreateFakeMessageChannel(state, 321UL, 900UL);
         await using var provider = BuildProvider(db, new FakeWiseOldManClient());
@@ -1245,9 +1249,18 @@ public sealed partial class DiscordMissingActionBehaviorTests
         await InvokePrivateAsync(worker, "PostWomRankMismatchMessages", CancellationToken.None);
 
         var suffix = $"{required.PlayerId}:{required.Id}";
-        AssertActualButtons(state, [$"womrank:dismiss:{suffix}", $"womrank:ignore:{suffix}"]);
+        var expected = new List<string> { $"womrank:dismiss:{suffix}", $"womrank:ignore:{suffix}" };
+        if (export)
+        {
+            var button = Assert.Single(ReadMessageButtons(state.Message!), b => b.CustomId.StartsWith($"womrank:sync_db_to_wom:{suffix}:"));
+            Assert.Equal($"Set WOM to {rank}", button.Label);
+            Assert.Contains(button.Label!, state.Description);
+            expected.Insert(0, button.CustomId);
+        }
+        else Assert.DoesNotContain("Set WOM to", state.Description);
+        AssertActualButtons(state, expected);
         Assert.Contains("can't be imported", state.Description);
-        Assert.DoesNotContain("Sync to WOM", state.Description);
+        Assert.DoesNotContain("Set tracker to", state.Description);
         Assert.Equal("OPEN", required.Status);
     }
 
@@ -2050,8 +2063,12 @@ public sealed partial class DiscordMissingActionBehaviorTests
         public Func<Task<IReadOnlyDictionary<string, string>>>? FreshRolesRead { get; set; }
         public Task<IReadOnlyDictionary<string, string>> GetMemberRolesFreshAsync(CancellationToken ct) =>
             FreshRolesRead?.Invoke() ?? GetMemberRolesAsync(ct);
-        public Task<string?> GetMemberRoleFreshAsync(string username, CancellationToken ct) =>
-            GetMemberRoleAsync(username, ct);
+        public int FreshRoleReads { get; private set; }
+        public Task<string?> GetMemberRoleFreshAsync(string username, CancellationToken ct)
+        {
+            FreshRoleReads++;
+            return GetMemberRoleAsync(username, ct);
+        }
 
         public Task<IReadOnlyDictionary<string, string>> GetMemberRolesAsync(CancellationToken ct) =>
             Task.FromResult<IReadOnlyDictionary<string, string>>(
@@ -2060,8 +2077,10 @@ public sealed partial class DiscordMissingActionBehaviorTests
                     .ToDictionary(x => x.Key, x => x.Value!, StringComparer.OrdinalIgnoreCase));
         public Task<bool> IsImpAccountAsync(string username, CancellationToken ct) => Task.FromResult(false);
         public int Writes { get; private set; }
+        public string? LastUpdatedRole { get; private set; }
         public Task<WomRoleUpdateResult> UpdateMemberRoleAsync(string username, string role, CancellationToken ct, bool invalidateCache = true)
         {
+            LastUpdatedRole = role;
             Writes++;
             return Task.FromResult(new WomRoleUpdateResult(true, 200, "ok", role, null, username));
         }
@@ -2197,7 +2216,6 @@ public sealed partial class DiscordMissingActionBehaviorTests
     [InlineData(true, false)]
     [InlineData(false, false)]
     [InlineData(false, true)]
-    [InlineData(false, true, "member")]
     [InlineData(false, true, "iMp")]
     public async Task Stale_promotion_button_does_not_record_an_action_or_offer_a_discord_rank_change(
         bool legacy, bool validTrackerRank, string current = "Captain")

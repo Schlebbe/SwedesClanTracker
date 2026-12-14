@@ -231,7 +231,8 @@ public sealed class DiscordRankAuditPrivacyTests
     }
 
     [Theory]
-    [InlineData(" meMber ", "captain", false)]
+    [InlineData(" meMber ", "captain", true)]
+    [InlineData("Member", "brassican", true)]
     [InlineData("Imp", "commander", false)]
     [InlineData("Member", "imp", false)]
     [InlineData("Goblin", "commander", false)]
@@ -250,6 +251,15 @@ public sealed class DiscordRankAuditPrivacyTests
         var audit = trace.RoleAudit!.Value;
         Assert.Equal(allowed, audit.GetProperty("Success").GetBoolean());
         Assert.Equal(allowed ? target : null, audit.GetProperty("UpdatedRole").GetString());
+    }
+
+    [Fact]
+    public async Task Manual_role_command_rejects_Member_as_a_target_before_reading_the_roster()
+    {
+        var trace = await DispatchAsync("wom-role-update", current: "Brassican", target: "member");
+        Assert.Empty(trace.Wom.Calls);
+        Assert.Null(trace.RoleAudit);
+        Assert.Equal("WiseOldMan Role Update Failed", trace.Packets[1].GetProperty("embeds")[0].GetProperty("title").GetString());
     }
 
     [Fact]

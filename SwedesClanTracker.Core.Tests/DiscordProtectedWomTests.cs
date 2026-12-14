@@ -130,8 +130,54 @@ public sealed partial class DiscordMissingActionBehaviorTests
         }
     }
 
+    [Fact]
+    public async Task Manual_pets_propose_a_Member_promotion_but_only_a_fresh_individual_approval_writes_it()
+    {
+        await using var db = CreateDbContext();
+        var player = new Player { Username = "Example", Status = PlayerStatus.ACTIVE, ManualPetOverride = 10 };
+        player.Snapshots.Add(new PlayerSnapshot { Timestamp = DateTimeOffset.UtcNow.AddMinutes(-1) });
+        db.Add(player);
+        await db.SaveChangesAsync();
+        var wom = new FakeWiseOldManClient(new Dictionary<string, string?> { [player.Username] = " mEmBeR " });
+        await using var services = new ServiceCollection().AddSingleton(db)
+            .AddSingleton<IPromotionApprovalService>(new PromotionApprovalService(db, wom)).BuildServiceProvider();
+        var responses = new List<string>();
+        using var worker = CreateWorker(services, new RecordingHttpClientFactory(), new()
+        {
+            RespondToComponentAsync = (_, text, _) => { responses.Add(text); return Task.CompletedTask; },
+            UpdateComponentMessageAsync = (_, _) => Task.CompletedTask,
+            RenderPromotionControls = _ => { }
+        });
+
+        await InvokePrivateAsync(worker, "ReevaluatePlayerForManualPetsAsync", db, wom, player);
+        await db.SaveChangesAsync();
+        var candidate = await db.PromotionCandidates.SingleAsync();
+        Assert.Equal(PromotionCandidateType.needs_wom_rank_update, candidate.CandidateType);
+        Assert.Equal("Captain", candidate.NewRank);
+        Assert.Equal("Brassican", player.CurrentRank);
+        Assert.Equal(0, wom.Writes);
+        db.Add(new LifecycleEvent
+        {
+            PlayerId = player.Id, EventType = "PROMOTION_DISCORD_POSTED", Status = "DONE",
+            MetadataJson = JsonUtil.Serialize(new
+            {
+                CandidateId = candidate.Id, PlayerName = player.Username, PostedPlayerId = player.Id,
+                ChannelId = 321, DiscordMessageId = 900, DiscordMatchCandidates = Array.Empty<object>()
+            })
+        });
+        await db.SaveChangesAsync();
+
+        await InvokeHandlerAsync(worker, "ProcessButtonActionAsync", CreateComponent(), ["promo", "approve", candidate.Id.ToString()]);
+
+        Assert.Empty(responses);
+        Assert.Equal(1, wom.FreshRoleReads);
+        Assert.Equal(1, wom.Writes);
+        Assert.Equal("Captain", wom.LastUpdatedRole);
+        Assert.Equal(PromotionStatus.APPROVED, candidate.Status);
+        Assert.Equal("Captain", player.CurrentRank);
+    }
+
     [Theory]
-    [InlineData(" mEmBeR ")]
     [InlineData("Imp")]
     [InlineData("Short_Green_Guy")]
     public async Task Manual_pets_can_raise_eligibility_but_not_propose_a_protected_promotion(string current)
@@ -165,6 +211,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
     [InlineData("legacy")]
     [InlineData("legacy-short")]
     [InlineData("wrong-version")]
+    [InlineData("import-version")]
     [InlineData("requeued")]
     [InlineData("different-message")]
     [InlineData("inactive")]
@@ -185,23 +232,53 @@ public sealed partial class DiscordMissingActionBehaviorTests
         await CheckOutboundMismatchAsync(db, change, role, allowed);
     }
 
+    [Theory]
+    [InlineData("valid", " meMber ", true)]
+    [InlineData("fresh", "Brassican")]
+    [InlineData("fresh", "Imp")]
+    [InlineData("fresh", "Unknown")]
+    [InlineData("fresh", null)]
+    [InlineData("offline")]
+    [InlineData("legacy")]
+    [InlineData("wrong-version")]
+    [InlineData("forged-import")]
+    [InlineData("changed-receipt")]
+    [InlineData("changed-requirement")]
+    [InlineData("newer-post")]
+    [InlineData("newer-post-during-read")]
+    [InlineData("changed-receipt-during-read")]
+    [InlineData("role-during-read")]
+    [InlineData("changed-rank")]
+    [InlineData("open-attempt")]
+    [InlineData("ignored")]
+    [InlineData("ignored-during-read")]
+    [InlineData("merge-during-read")]
+    public async Task Member_export_requires_its_own_current_receipt_and_fresh_role(
+        string change, string? role = "Member", bool allowed = false)
+    {
+        await using var db = CreateDbContext();
+        await CheckOutboundMismatchAsync(db, change, role, allowed, displayed: "Member", target: "Brassican");
+    }
+
     [PostgresFact]
-    public async Task Postgres_WOM_mismatch_card_blocks_Member_and_permits_a_current_regular_rank()
+    public async Task Postgres_WOM_mismatch_card_blocks_role_drift_and_permits_exact_Member_export()
     {
         await using var cluster = new DisposablePostgres();
         await cluster.StartAsync();
         await using var db = await cluster.OpenAsync();
         await db.Database.MigrateAsync();
-        await CheckOutboundMismatchAsync(db, "fresh", "Member", false);
-        await CheckOutboundMismatchAsync(db, "valid", "Brassican", true, reuse: true);
+        await CheckOutboundMismatchAsync(db, "fresh", "Brassican", false, displayed: "Member");
+        await CheckOutboundMismatchAsync(db, "valid", "Member", true, reuse: true, displayed: "Member");
     }
 
     private static async Task CheckOutboundMismatchAsync(
-        TrackerDbContext db, string change, string? role, bool allowed, bool reuse = false)
+        TrackerDbContext db, string change, string? role, bool allowed, bool reuse = false,
+        string displayed = "Brassican", string target = "Captain")
     {
+        if (change == "reconciled") displayed = "Commander";
         var (player, required) = reuse
             ? (await db.Players.SingleAsync(), await db.LifecycleEvents.SingleAsync(x => x.EventType == "WOM_RANK_MISMATCH_REQUIRED"))
-            : await SeedMismatchAsync(db, "Captain", change == "reconciled" ? "Commander" : "Brassican");
+            : await SeedMismatchAsync(db, target, displayed);
         var state = new FakeMessageState();
         var channel = CreateFakeMessageChannel(state, 321UL, 900UL);
         var responses = new List<string>();
@@ -224,6 +301,20 @@ public sealed partial class DiscordMissingActionBehaviorTests
         if (change == "legacy") parts = parts[..4];
         if (change == "legacy-short") parts = parts[..3];
         if (change == "wrong-version") parts[^1] = "stale";
+        if (change == "import-version")
+            parts[^1] = Assert.Single(ReadMessageButtons(state.Message!),
+                b => b.CustomId.StartsWith("womrank:sync_wom_to_db:")).CustomId.Split(':')[^1];
+        if (change == "forged-import") parts[1] = "sync_wom_to_db";
+        if (change == "changed-receipt") post.MetadataJson = post.MetadataJson.Replace("Member", "Commander");
+        if (change == "changed-requirement") required.MetadataJson = required.MetadataJson.Replace("Member", "Commander");
+        void Supersede() => db.Add(new LifecycleEvent
+        {
+            PlayerId = player.Id, EventType = post.EventType, Status = "DONE", CreatedAt = post.CreatedAt.AddSeconds(1),
+            MetadataJson = post.MetadataJson.Replace("\"DiscordMessageId\":900", "\"DiscordMessageId\":901")
+        });
+        void Ignore() => db.Add(new LifecycleEvent { PlayerId = player.Id, EventType = "WOM_RANK_MISMATCH_IGNORED" });
+        if (change == "newer-post") Supersede();
+        if (change == "ignored") Ignore();
         if (change == "requeued") post.MetadataJson = post.MetadataJson.Replace("{", """{"RequeuedAt":"earlier",""");
         if (change == "inactive") player.Status = PlayerStatus.MISSING_PENDING_REVIEW;
         if (change == "changed-rank") player.CurrentRank = "General";
@@ -254,6 +345,14 @@ public sealed partial class DiscordMissingActionBehaviorTests
         wom.DuringRoleRead = async _ =>
         {
             if (change == "offline") throw new HttpRequestException();
+            if (change == "ignored-during-read") Ignore();
+            if (change == "newer-post-during-read") Supersede();
+            if (change == "changed-receipt-during-read")
+                (await db.LifecycleEvents.SingleAsync(x => x.Id == post.Id)).MetadataJson =
+                    post.MetadataJson.Replace("Member", "Commander");
+            if (change == "role-during-read")
+                (await db.LifecycleEvents.SingleAsync(x => x.Id == required.Id)).MetadataJson =
+                    required.MetadataJson.Replace("Member", "Commander");
             if (change == "merge-during-read") db.Add(new LifecycleEvent { PlayerId = player.Id, EventType = "MERGE_SUGGESTED" });
             if (change == "duplicate-during-read") db.Add(new Player { Username = "test_player" });
             if (change == "rank-during-read") (await db.Players.SingleAsync()).CurrentRank = "General";
@@ -265,10 +364,14 @@ public sealed partial class DiscordMissingActionBehaviorTests
             await db.SaveChangesAsync();
         };
 
+        var readsBeforeClick = wom.FreshRoleReads;
         await InvokeHandlerAsync(worker, "ProcessButtonActionAsync", CreateComponent(change == "different-message" ? 901UL : 900UL), parts);
 
         Assert.Equal(0, http.RequestCount); // No raw HTTP escape hatch.
         Assert.Equal(allowed ? 1 : 0, wom.Writes);
+        Assert.Equal(allowed ? target : null, wom.LastUpdatedRole);
+        if (allowed || change is "fresh" or "offline" || change.EndsWith("-during-read"))
+            Assert.Equal(readsBeforeClick + 1, wom.FreshRoleReads);
         Assert.Equal(allowed ? 1 : 0, edits);
         Assert.Equal(allowed ? 0 : 1, responses.Count);
         db.ChangeTracker.Clear();
@@ -276,7 +379,10 @@ public sealed partial class DiscordMissingActionBehaviorTests
         Assert.Equal(allowed ? "DONE" : "OPEN", (await db.LifecycleEvents.SingleAsync(x => x.Id == required.Id)).Status);
         Assert.Equal(allowed ? 1 : 0, await db.LifecycleEvents.CountAsync(x => x.EventType == "WOM_RANK_MISMATCH_ACTION_APPLIED"));
         var description = (state.ModifiedEmbed ?? state.SentEmbed)!.Description;
-        Assert.Contains("Set WOM to Captain", description);
-        Assert.Contains(change == "reconciled" ? "Set tracker to Commander" : "Set tracker to Brassican", description);
+        Assert.Contains($"Set WOM to {target}", description);
+        if (displayed == "Member") Assert.DoesNotContain("Set tracker to", description);
+        else Assert.Contains($"Set tracker to {displayed}", description);
+        if (change is "ignored" or "ignored-during-read")
+            Assert.True(await db.LifecycleEvents.AnyAsync(x => x.EventType == "WOM_RANK_MISMATCH_IGNORED" && x.Status == "OPEN"));
     }
 }
