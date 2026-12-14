@@ -186,6 +186,126 @@ public sealed class PromotionWomRecoveryTests
         Assert.Equal(PromotionStatus.APPROVED, (await db.PromotionCandidates.SingleAsync()).Status);
     }
 
+    [PostgresFact]
+    public async Task Changed_eligibility_cannot_write_a_lower_role_after_an_interrupted_higher_promotion()
+    {
+        await using var cluster = new DisposablePostgres();
+        await cluster.StartAsync();
+        await using var db = await cluster.OpenAsync();
+        await db.Database.MigrateAsync();
+        await CheckRetargetedApprovalAsync(db, "Brassican");
+    }
+
+    [Fact]
+    public async Task A_new_stored_match_cannot_bypass_an_unresolved_higher_promotion()
+    {
+        await using var db = Memory();
+        await CheckRetargetedApprovalAsync(db, "Commander");
+    }
+
+    private static async Task CheckRetargetedApprovalAsync(TrackerDbContext db, string laterCachedRole)
+    {
+        var player = new Player { Username = "Retarget", Status = PlayerStatus.ACTIVE };
+        db.Players.Add(player);
+        await db.SaveChangesAsync();
+        var wom = new Wom { Timeout = true, PassiveRole = "Brassican" };
+        var sync = new TrackerSyncService(db, new Stats(), wom);
+        var tracker = new TrackerController(db, sync);
+        async Task<PromotionCandidate> Recalculate(int pets, string target)
+        {
+            db.ChangeTracker.Clear();
+            Assert.IsType<OkResult>(await tracker.SetManualPets(player.Id, new SetManualPetRequest(pets), default));
+            await sync.ProcessPlayerAsync(player.Id, default);
+            db.ChangeTracker.Clear();
+            return await db.PromotionCandidates.SingleAsync(c => c.NewRank == target && c.Status == PromotionStatus.PENDING);
+        }
+
+        var higher = await Recalculate(10, "Captain");
+        Assert.Equal(503, Assert.IsAssignableFrom<ObjectResult>(await Web(db, wom).Approve(higher.Id, default)).StatusCode);
+        Assert.Equal("Captain", wom.ExternalRole); // fake applied the PUT but lost the reply
+        wom.Timeout = false;
+        wom.PassiveRole = laterCachedRole;
+        var lower = await Recalculate(9, "Commander");
+        Assert.Equal(laterCachedRole, lower.WomRoleAtEvaluation);
+        Assert.Equal(409, Assert.IsAssignableFrom<ObjectResult>(await Web(db, wom).Approve(lower.Id, default)).StatusCode);
+        Assert.Equal(2, wom.Reads);
+        Assert.Equal(1, wom.Writes);
+        Assert.Equal("Captain", wom.ExternalRole);
+        Assert.Equal("Brassican", (await db.Players.AsNoTracking().SingleAsync()).CurrentRank);
+        var original = await db.LifecycleEvents.AsNoTracking().SingleAsync(e => e.EventType == Attempt);
+        Assert.Equal("OPEN", original.Status);
+        Assert.Equal("Captain", Meta(original).GetProperty("RequestedRole").GetString());
+        Assert.False(await db.LifecycleEvents.AnyAsync(e => e.EventType == "PROMOTION_DISCORD_ACTION_APPLIED"));
+
+        // The external role finally becomes visible. It is not proof of eligibility.
+        wom.Role = "Captain";
+        Assert.Equal(409, Assert.IsAssignableFrom<ObjectResult>(await Web(db, wom).Approve(lower.Id, default)).StatusCode);
+        Assert.Equal(409, Assert.IsAssignableFrom<ObjectResult>(await Web(db, wom).Approve(higher.Id, default)).StatusCode);
+        await Recalculate(10, "Captain");
+        Assert.IsType<OkObjectResult>(await Web(db, wom).Approve(higher.Id, default));
+        Assert.Equal(1, wom.Writes);
+        Assert.Equal("Captain", (await db.Players.AsNoTracking().SingleAsync()).CurrentRank);
+        var reconciled = await db.LifecycleEvents.AsNoTracking().SingleAsync(e => e.Id == original.Id);
+        Assert.Equal("DONE", reconciled.Status);
+        Assert.Equal(original.MetadataJson, reconciled.MetadataJson);
+    }
+
+    [Fact]
+    public async Task A_strictly_higher_promotion_requires_a_fresh_role_at_least_as_high_as_the_open_attempt()
+    {
+        await using var db = Memory();
+        var id = await SeedAsync(db);
+        var wom = new Wom { Timeout = true, PassiveRole = "Brassican" };
+        Assert.Equal(503, Assert.IsAssignableFrom<ObjectResult>(await Web(db, wom, "first").Approve(id, default)).StatusCode);
+        var original = await db.LifecycleEvents.AsNoTracking().SingleAsync();
+        var player = await db.Players.SingleAsync();
+        player.ManualPetOverride = 10;
+        await db.SaveChangesAsync();
+        await new TrackerSyncService(db, new Stats(), wom).ProcessPlayerAsync(player.Id, default);
+        var next = await db.PromotionCandidates.SingleAsync(c => c.NewRank == "Captain");
+        wom.Timeout = false;
+        Assert.Equal(409, Assert.IsAssignableFrom<ObjectResult>(await Web(db, wom, "next").Approve(next.Id, default)).StatusCode);
+        Assert.Equal(1, wom.Writes);
+        wom.Role = "Commander";
+        var ok = Assert.IsType<OkObjectResult>(await Web(db, wom, "next").Approve(next.Id, default));
+        Assert.Equal("Captain", JsonSerializer.SerializeToElement(ok.Value).GetProperty("UpdatedRole").GetString());
+        Assert.Equal(2, wom.Writes);
+        Assert.Equal(3, wom.Reads);
+        var unresolved = await db.LifecycleEvents.AsNoTracking().SingleAsync(e => e.Id == original.Id);
+        Assert.Equal("OPEN", unresolved.Status);
+        Assert.Equal(original.MetadataJson, unresolved.MetadataJson);
+        var applied = Meta(await db.LifecycleEvents.AsNoTracking().SingleAsync(e => e.EventType == "WOM_ROLE_UPDATE_APPLIED"));
+        Assert.Equal("next", applied.GetProperty("HandledBy").GetString());
+        Assert.Equal("Commander", applied.GetProperty("PreviousWomRole").GetString());
+        Assert.False(applied.GetProperty("Skipped").GetBoolean());
+    }
+
+    [Fact]
+    public async Task An_exact_roster_match_cannot_reconcile_two_players_with_the_same_WOM_name()
+    {
+        await using var db = Memory();
+        var id = await SeedAsync(db);
+        var wom = new Wom { Timeout = true };
+        Assert.Equal(503, Assert.IsAssignableFrom<ObjectResult>(await Web(db, wom).Approve(id, default)).StatusCode);
+        db.Players.Add(new Player { Username = "synthetic", Status = PlayerStatus.ACTIVE });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        wom.Role = "Commander";
+        var result = Assert.IsAssignableFrom<ObjectResult>(await Web(db, wom).Approve(id, default));
+        Assert.Equal(409, result.StatusCode);
+        Assert.Equal(1, wom.Writes);
+        Assert.Equal("OPEN", (await db.LifecycleEvents.SingleAsync()).Status);
+        Assert.Equal(PromotionStatus.PENDING, (await db.PromotionCandidates.SingleAsync()).Status);
+    }
+
+    private sealed class Stats : ITempleClient
+    {
+        public Task<PlayerStatsDto?> GetPlayerStatsAsync(string username, CancellationToken ct) =>
+            Task.FromResult<PlayerStatsDto?>(new(2200, 0, 0, 0));
+        public Task<int?> GetPetsAsync(string username, CancellationToken ct) => Task.FromResult<int?>(0);
+        public Task<IReadOnlyList<string>> GetRosterAsync(CancellationToken ct) => throw new NotSupportedException();
+    }
+
     private static TrackerDbContext Memory() => new(new DbContextOptionsBuilder<TrackerDbContext>()
         .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
 
@@ -223,6 +343,8 @@ public sealed class PromotionWomRecoveryTests
         public int Writes;
         public int Reads;
         public string? Role = "Brassican";
+        public string? PassiveRole;
+        public string? ExternalRole;
         public bool Timeout;
         public bool Rejected;
         public Func<Task>? OnWrite;
@@ -240,10 +362,12 @@ public sealed class PromotionWomRecoveryTests
             Writes++;
             if (OnWrite is not null) await OnWrite();
             if (Rejected) return new(false, 403, "private response", null, null, null);
+            ExternalRole = role;
             return Timeout ? new(false, 0, "private response", null, null, null) : new(true, 200, "ok", role, 42, username);
         }
 
-        public Task<string?> GetMemberRoleAsync(string u, CancellationToken ct) => throw new NotSupportedException();
+        public Task<string?> GetMemberRoleAsync(string u, CancellationToken ct) =>
+            PassiveRole is null ? throw new NotSupportedException() : Task.FromResult<string?>(PassiveRole);
         public Task<IReadOnlyDictionary<string, string>> GetMemberRolesAsync(CancellationToken ct) => throw new NotSupportedException();
         public Task<bool> IsImpAccountAsync(string u, CancellationToken ct) => throw new NotSupportedException();
         public Task<(bool Success, string Details)> RemoveMemberAsync(string u, CancellationToken ct) => throw new NotSupportedException();

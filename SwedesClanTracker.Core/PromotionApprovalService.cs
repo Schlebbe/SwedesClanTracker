@@ -97,7 +97,8 @@ public sealed class PromotionApprovalService(
             x.PlayerId == candidate.PlayerId && x.OldRank == candidate.OldRank && x.NewRank == candidate.NewRank &&
             x.CandidateType == candidate.CandidateType && x.WomRoleAtEvaluation == candidate.WomRoleAtEvaluation, ct);
 
-    private async Task<string?> CheckEligibilityAsync(PromotionCandidate candidate, Player player, CancellationToken ct)
+    private async Task<string?> CheckEligibilityAsync(
+        PromotionCandidate candidate, Player player, CancellationToken ct, bool recovering = false)
     {
         if (candidate.PlayerId != player.Id || db.Entry(player).State != EntityState.Unchanged ||
             !await IsStillPendingAsync(candidate, ct))
@@ -127,6 +128,9 @@ public sealed class PromotionApprovalService(
         latest.PetCount = RankRules.EffectivePetCount(player.StoredPetCount, player.ManualPetOverride);
         if (!RankRules.IsExactKnownClanRankMatch(RankEvaluator.Evaluate(latest).Rank, candidate.NewRank))
             return "The latest stats no longer support this promotion. Refresh the player.";
+
+        if (recovering && (await ReviewCases.ReadAsync(db, ct)).IsAmbiguous(player.Username))
+            return "Multiple tracker identities match this Wise Old Man name. Verify the player before retrying.";
 
         if (await MergeReviewPolicy.BlocksPromotionAsync(db, player.Id, player.Username, ct))
             return "Promotion paused while the rename review is open.";
@@ -173,14 +177,14 @@ public sealed class PromotionApprovalService(
 
             // Lifecycle inserts do not require the player's lock. A rename can
             // become actionable while the fresh roster request is in flight.
-            var rejection = await CheckEligibilityAsync(candidate, player, ct);
+            var rejection = await CheckEligibilityAsync(candidate, player, ct, pending.RequiresVerification);
             if (rejection is not null) return new(false, false, candidate.CandidateType, rejection);
 
             ct.ThrowIfCancellationRequested();
             if (timeout.IsCancellationRequested) return Unavailable(candidate.CandidateType, "The role check timed out.");
             if (candidateType == PromotionCandidateType.needs_wom_rank_update)
             {
-                if (pending.RequiresVerification)
+                if (pending.BlocksWrite(womRoleBefore))
                     return new(false, false, candidateType, PromotionWomAttempt.Verify);
 
                 // Commit evidence outside the approval transaction. Never release
@@ -196,7 +200,7 @@ public sealed class PromotionApprovalService(
                 var attempt = new PromotionWomAttempt(candidate.Id, player.Id, player.Username,
                     candidate.OldRank, candidate.NewRank, womRoleBefore, handledBy, source);
                 write = await attempt.StartAsync(journal, timeout.Token);
-                rejection = await CheckEligibilityAsync(candidate, player, ct);
+                rejection = await CheckEligibilityAsync(candidate, player, ct, pending.RequiresVerification);
                 if (rejection is not null || timeout.IsCancellationRequested)
                 {
                     await attempt.RecordAsync(journal, write, null);
@@ -233,8 +237,8 @@ public sealed class PromotionApprovalService(
             ? "Wise Old Man already matched the candidate when it was evaluated; database rank updated without a Wise Old Man request."
             : "A fresh Wise Old Man check matched the target. Database rank updated without a role write.");
 
-        // Only a fresh match reaches this point with an unresolved attempt.
-        // Retain its own actor and outcome, separate from this skipped write.
+        // Close only exact owner/target matches. Keep the prior actor and
+        // outcome separate, even if a different promotion is approved later.
         foreach (var previous in pending.Matching) previous.Status = "DONE";
         var applied = write ?? new LifecycleEvent { PlayerId = player.Id };
         if (write is null) db.Add(applied);
@@ -266,7 +270,7 @@ public sealed class PromotionApprovalService(
             Retryable: false,
             candidateType,
             details,
-            pending.RequiresVerification ? null : womUpdate ?? new WomRoleUpdateResult(true, 0, details, womRoleBefore, null, null));
+            womUpdate ?? (pending.RequiresVerification ? null : new WomRoleUpdateResult(true, 0, details, womRoleBefore, null, null)));
     }
 
     private async Task<(string? Role, PromotionApprovalResult? Error)> ReadFreshRoleAsync(

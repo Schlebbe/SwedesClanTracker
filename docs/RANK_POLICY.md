@@ -75,7 +75,7 @@ rename review involving the player can block approval.
 
 Approval can update Wise Old Man (WOM) as well as local standing. A stored
 exact match remains a database-only approval with no WOM request unless a
-prior write to this target is unresolved. A stored observation
+prior write for this member is unresolved. A stored observation
 (`WomRoleAtEvaluation`) is not permission to overwrite a live role. Any
 approval that might write to WOM, including a retry or a candidate with an
 unknown role, first checks a fresh roster.
@@ -98,14 +98,20 @@ approval commits. If the approval rolls back, the attempt survives. Its
 changed. `Unknown` covers both a lost response and a stop before dispatch.
 A known non-send or an explicit 4xx rejection (except 408) closes the attempt.
 
-When a write is unresolved, even a replacement card for that target requires
-a fresh check. A lower role is **not** permission to repeat the PUT. Verify
-the member and the intended change in WOM. If necessary, an authorized
-administrator can separately correct the role there. Retry approval only
-after verification, or dismiss an obsolete proposal. A fresh exact match
-can update local standing and records a skipped write; it does not prove
-which request changed WOM. A renamed or transferred original proposal must
-be replaced rather than resumed. There is no background replay.
+When a write is unresolved, even a replacement card or changed target requires
+a fresh check. A lower observation is **not** permission to repeat the PUT
+or write a lesser rank. Only a strictly higher promotion can send a new PUT,
+and only once the fresh role reaches or exceeds the outstanding target and
+the usual approval checks pass. An exact roster match can update the current
+eligible standing without a PUT. It does not prove who changed WOM or close
+another target's evidence.
+
+Verify the member and role in WOM. If a higher rank is correct, an authorized
+administrator can import it via **Sync to WOM (rank)** on the current mismatch
+card (this updates the tracker). Correct WOM separately only if appropriate.
+Retry approval after verification, or dismiss an obsolete proposal. A renamed
+or transferred original proposal must be replaced rather than resumed.
+There is no background replay.
 
 ## WOM and legacy values
 
