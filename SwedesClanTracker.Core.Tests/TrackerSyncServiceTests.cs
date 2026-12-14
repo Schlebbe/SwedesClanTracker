@@ -1,10 +1,251 @@
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
 using SwedesClanTracker.Core;
+using SwedesClanTracker.Worker;
 
 namespace SwedesClanTracker.Core.Tests;
 
 public class TrackerSyncServiceTests
 {
+    [Fact]
+    public async Task Discovery_keeps_its_first_rename_opportunity_before_the_next_wom_missing_scan()
+    {
+        await using var db = CreateDbContext();
+        var former = new Player { Username = "Former", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        var normal = new Player { Username = "Normal", Status = PlayerStatus.ACTIVE };
+        db.Players.AddRange(former, normal,
+            new Player { Username = "Missing A", Status = PlayerStatus.MISSING_PENDING_REVIEW },
+            new Player { Username = "Missing B", Status = PlayerStatus.MISSING_PENDING_REVIEW });
+        await db.SaveChangesAsync();
+        db.PlayerSnapshots.Add(new PlayerSnapshot
+        {
+            PlayerId = former.Id, Timestamp = DateTimeOffset.UtcNow.AddHours(-2),
+            TotalLevel = 2088, Ehb = 290, Ehp = 627, Collections = 325, PetCount = 4
+        });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        var temple = new FakeTempleClient(["Normal", "Missing A", "Missing B", "Renamed"]);
+        var wom = new FakeWiseOldManClient(new Dictionary<string, string> { ["Normal"] = "Brassican" });
+        var sync = new TrackerSyncService(db, temple, wom);
+        var queue = new PlayerUpdateQueue();
+        await TrackerWorker.QueueRosterAsync(sync, db, queue, default);
+        var renamed = await db.Players.AsNoTracking().SingleAsync(p => p.Username == "Renamed");
+        Assert.Equal(PlayerStatus.NEW_PENDING_REVIEW, renamed.Status);
+
+        // Three successful attempts fit before the next default roster check.
+        for (var slot = 0; slot < 3; slot++)
+        {
+            db.ChangeTracker.Clear();
+            Assert.True(queue.TryDequeue(out var id));
+            var stats = id == renamed.Id
+                ? new PlayerStatsDto(2088, 290, 627, 325)
+                : new PlayerStatsDto(1500, 10, 20, 50);
+            await new TrackerSyncService(db, new FakeTempleClient([], stats, 4), wom)
+                .ProcessPlayerAsync(id, default);
+        }
+
+        db.ChangeTracker.Clear();
+        await TrackerWorker.QueueRosterAsync(sync, db, queue, default);
+        db.ChangeTracker.Clear();
+        Assert.Equal(PlayerStatus.MERGE_SUGGESTED, (await db.Players.SingleAsync(p => p.Id == renamed.Id)).Status);
+        var review = await db.LifecycleEvents.SingleAsync(e => e.PlayerId == renamed.Id &&
+            e.EventType == "MERGE_ACTION_REQUIRED" && e.Status == "OPEN");
+        using var metadata = JsonDocument.Parse(review.MetadataJson);
+        Assert.Equal(former.Id, metadata.RootElement.GetProperty("SuggestedPreviousPlayerId").GetInt32());
+        Assert.True(queue.TryDequeue(out var next));
+        Assert.Equal(normal.Id, next);
+    }
+
+    [Theory]
+    [InlineData("immediate", true)]
+    [InlineData("wom-recovered", true)]
+    [InlineData("interrupted", true)]
+    [InlineData("no-evidence", false)]
+    [InlineData("changed-name", false)]
+    [InlineData("changed-after-recovery", false)]
+    [InlineData("migrated-snapshot", false)]
+    [InlineData("accepted-while-missing", false)]
+    [InlineData("already-active", false)]
+    [InlineData("first-nonmatch", false)]
+    public async Task Discovery_rename_uses_the_same_first_observation_across_wom_churn(string path, bool shouldMatch)
+    {
+        await using var db = CreateDbContext();
+        var former = new Player { Username = "Former", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        var unrelated = new Player { Username = "Unrelated", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        db.AddRange(former, unrelated);
+        if (path == "already-active")
+            db.Add(new Player { Username = "New Name", Status = PlayerStatus.ACTIVE });
+        await db.SaveChangesAsync();
+        var now = DateTimeOffset.UtcNow;
+        db.AddRange(
+            new PlayerSnapshot { PlayerId = former.Id, Timestamp = now.AddHours(-2),
+                TotalLevel = 2088, Ehb = 290, Ehp = 627, Collections = 325, PetCount = 4 },
+            new PlayerSnapshot { PlayerId = former.Id, Timestamp = now.AddHours(-1),
+                TotalLevel = 2088, Ehb = 990, Ehp = 627, Collections = 325, PetCount = 4 },
+            new PlayerSnapshot { PlayerId = unrelated.Id, Timestamp = now.AddHours(-1),
+                TotalLevel = 1400, Ehb = 2, Ehp = 50, Collections = 10, PetCount = 0 });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        var wom = new MutableWiseOldManClient();
+        var matching = new PlayerStatsDto(2088, 290, 627, 325);
+        string name = "New Name";
+        TrackerSyncService Service(PlayerStatsDto? stats = null) =>
+            new(db, new FakeTempleClient([name.Replace(' ', '_')], stats, 4), wom);
+        if (path is not ("immediate" or "already-active"))
+        {
+            wom.GetMemberRolesException = new HttpRequestException("WOM unavailable");
+            await Assert.ThrowsAsync<HttpRequestException>(() => Service().SyncRosterAndQueueAsync(default));
+            wom.GetMemberRolesException = null;
+            db.ChangeTracker.Clear();
+            if (path == "no-evidence")
+            {
+                (await db.LifecycleEvents.SingleAsync(e => e.EventType == "NEW_PLAYER")).Status = "DONE";
+                await db.SaveChangesAsync();
+            }
+        }
+
+        if (path is not ("immediate" or "wom-recovered"))
+        {
+            var subject = Assert.Single(await Service().SyncRosterAndQueueAsync(default));
+            db.ChangeTracker.Clear();
+            var missing = await db.Players.SingleAsync(p => p.Id == subject);
+            Assert.Equal(PlayerStatus.MISSING_PENDING_REVIEW, missing.Status);
+            if (path == "changed-name")
+            {
+                missing.Username = name = "Changed";
+                await db.SaveChangesAsync();
+            }
+            // No accepted stats while missing is different from a completed observation.
+            await Service(path == "accepted-while-missing" ? matching : null).ProcessPlayerAsync(subject, default);
+            db.ChangeTracker.Clear();
+        }
+
+        wom.Roles = new Dictionary<string, string> { [name] = "Brassican" };
+        var id = Assert.Single(await Service().SyncRosterAndQueueAsync(default));
+        db.ChangeTracker.Clear();
+        if (path is not ("immediate" or "wom-recovered"))
+            Assert.Equal(PlayerStatus.ACTIVE, (await db.Players.AsNoTracking().SingleAsync(p => p.Id == id)).Status);
+        if (path == "changed-after-recovery")
+        {
+            (await db.Players.SingleAsync(p => p.Id == id)).Username = "Changed";
+            await db.SaveChangesAsync();
+        }
+        if (path == "migrated-snapshot")
+        {
+            db.Add(new PlayerSnapshot { PlayerId = id, Timestamp = now,
+                TotalLevel = 2088, Ehb = 290, Ehp = 627, Collections = 325, PetCount = 4 });
+            await db.SaveChangesAsync();
+        }
+        // A no-data refresh does not consume the opportunity. The second accepted
+        // sample must not create another suggestion, even if it matches perfectly.
+        await Service().ProcessPlayerAsync(id, default);
+        db.ChangeTracker.Clear();
+        await Service(path == "first-nonmatch" ? new(1800, 40, 100, 25) : matching).ProcessPlayerAsync(id, default);
+        db.ChangeTracker.Clear();
+        await Service(matching).ProcessPlayerAsync(id, default);
+        db.ChangeTracker.Clear();
+        var expected = shouldMatch ? PlayerStatus.MERGE_SUGGESTED : PlayerStatus.ACTIVE;
+        Assert.Equal(expected, (await db.Players.SingleAsync(p => p.Id == id)).Status);
+        var reviews = await db.LifecycleEvents.Where(e => e.PlayerId == id && e.EventType == "MERGE_ACTION_REQUIRED").ToListAsync();
+        Assert.DoesNotContain(await db.LifecycleEvents.Where(e => e.PlayerId == id && e.Status == "OPEN").ToListAsync(),
+            e => e.EventType == RenameReviewEventTypes.RecheckRequested);
+        if (!shouldMatch)
+        {
+            Assert.Empty(reviews);
+            return;
+        }
+        var review = Assert.Single(reviews);
+        Assert.Equal("OPEN", review.Status);
+        Assert.True(LifecycleMetadataMatcher.HasIntProperty(review.MetadataJson, "SuggestedPreviousPlayerId", former.Id));
+        Assert.True(LifecycleMetadataMatcher.HasStringProperty(review.MetadataJson, "Source", "sync-auto-rename"));
+        Assert.DoesNotContain(unrelated.Username, review.MetadataJson);
+    }
+
+    [Fact]
+    public async Task Refilled_new_players_with_no_stats_do_not_extend_discovery_priority()
+    {
+        await using var db = CreateDbContext();
+        var normal = new Player { Username = "Normal", Status = PlayerStatus.ACTIVE };
+        var second = new Player { Username = "Other", Status = PlayerStatus.ACTIVE };
+        db.Players.AddRange(normal, second);
+        await db.SaveChangesAsync();
+        var names = Enumerable.Range(1, 50).Select(i => $"New{i:00}")
+            .Append(normal.Username).Append(second.Username).ToArray();
+        var temple = new FakeTempleClient(names, stats: null);
+        var wom = new FakeWiseOldManClient(names.ToDictionary(name => name, _ => "Brassican"));
+        var sync = new TrackerSyncService(db, temple, wom);
+        var queue = new PlayerUpdateQueue();
+
+        for (var pass = 0; pass < 4; pass++)
+        {
+            db.ChangeTracker.Clear();
+            await TrackerWorker.QueueRosterAsync(sync, db, queue, default);
+            for (var slot = 0; slot < 3; slot++)
+            {
+                Assert.True(queue.TryDequeue(out var id));
+                // Two normals keep the backlog nonempty even after one gets its turn.
+                if (pass > 0 && slot == 0)
+                    Assert.Equal(pass % 2 == 1 ? normal.Id : second.Id, id);
+                else
+                    Assert.NotEqual(PlayerStatus.ACTIVE, (await db.Players.FindAsync(id))!.Status);
+                db.ChangeTracker.Clear();
+                await sync.ProcessPlayerAsync(id, default);
+            }
+        }
+
+        Assert.Equal(50, await db.Players.CountAsync(p => p.Status == PlayerStatus.NEW_PENDING_REVIEW));
+        Assert.Equal(50, await db.LifecycleEvents.CountAsync(e => e.EventType == "NEW_PLAYER" && e.Status == "OPEN"));
+    }
+
+    [Postgres.PostgresFact]
+    public async Task Postgres_discovery_rolls_back_both_players_if_evidence_fails_then_survives_wom_failure()
+    {
+        await using var cluster = new Postgres.DisposablePostgres();
+        await cluster.StartAsync();
+        var temple = new FakeTempleClient(["Alpha", "Beta"]);
+        var wom = new MutableWiseOldManClient { GetMemberRolesException = new HttpRequestException() };
+        await using (var db = await cluster.OpenAsync())
+        {
+            await db.Database.MigrateAsync();
+            // The player insert succeeds; only the second save can trip this check.
+            await db.Database.ExecuteSqlRawAsync("""
+                ALTER TABLE "LifecycleEvents" ADD CONSTRAINT refuse_discovery
+                    CHECK ("EventType" <> 'NEW_PLAYER');
+                """);
+            var sync = new TrackerSyncService(db, temple, wom);
+            var failure = await Assert.ThrowsAsync<DbUpdateException>(() => sync.SyncRosterAndQueueAsync(default));
+            Assert.Equal("refuse_discovery", Assert.IsType<Npgsql.PostgresException>(failure.InnerException).ConstraintName);
+            Assert.Equal(0, wom.GetMemberRolesCalls);
+        }
+
+        await using (var retry = await cluster.OpenAsync())
+        {
+            Assert.Empty(await retry.Players.ToListAsync());
+            Assert.Empty(await retry.LifecycleEvents.ToListAsync());
+            await retry.Database.ExecuteSqlRawAsync("""
+                ALTER TABLE "LifecycleEvents" DROP CONSTRAINT refuse_discovery;
+                """);
+            var sync = new TrackerSyncService(retry, temple, wom);
+            await Assert.ThrowsAsync<HttpRequestException>(() => sync.SyncRosterAndQueueAsync(default));
+        }
+
+        await using var read = await cluster.OpenAsync();
+        var players = await read.Players.OrderBy(x => x.Username).ToListAsync();
+        Assert.Equal(["Alpha", "Beta"], players.Select(x => x.Username));
+        var events = await read.LifecycleEvents.ToListAsync();
+        Assert.Equal(2, events.Count);
+        foreach (var player in players)
+        {
+            var evidence = Assert.Single(events, e => e.PlayerId == player.Id);
+            Assert.Equal("NEW_PLAYER", evidence.EventType);
+            Assert.Equal("OPEN", evidence.Status);
+            Assert.True(LifecycleMetadataMatcher.HasStringProperty(evidence.MetadataJson, "Username", player.Username));
+        }
+    }
+
     [Theory]
     [InlineData("rate-limit")]
     [InlineData("http")]
@@ -173,6 +414,79 @@ public class TrackerSyncServiceTests
         Assert.True(await db.LifecycleEvents.AnyAsync(x =>
             x.EventType == "NEW_PLAYER" && x.Status == "OPEN"));
         Assert.Equal(1, wom.GetMemberRolesCalls);
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    public async Task Roster_repairs_merge_companions_once_without_replacing_evidence_or_releasing_the_previous_identity(
+        bool suggestion, bool requirement, bool staged)
+    {
+        await using var db = CreateDbContext();
+        // Sort the previous name first: its suppression must not depend on roster processing order.
+        var previous = new Player { Username = "Alpha", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        var current = new Player { Username = "Zed", Status = PlayerStatus.MERGE_SUGGESTED };
+        db.AddRange(previous, current);
+        await db.SaveChangesAsync();
+        var metadata = JsonUtil.Serialize(new
+        {
+            NewPlayer = current.Username, SuggestedPrevious = previous.Username, SuggestedPreviousPlayerId = previous.Id
+        });
+        if (suggestion)
+            db.Add(new LifecycleEvent { PlayerId = current.Id, EventType = "MERGE_SUGGESTED", MetadataJson = metadata });
+        if (requirement)
+            db.Add(new LifecycleEvent { PlayerId = current.Id, EventType = "MERGE_ACTION_REQUIRED", MetadataJson = metadata });
+        if (!staged) await db.SaveChangesAsync();
+
+        var service = new TrackerSyncService(db, new FakeTempleClient([current.Username]),
+            new FakeWiseOldManClient(new Dictionary<string, string>()));
+        string? version = null;
+        for (var pass = 0; pass < 2; pass++)
+        {
+            Assert.Equal([current.Id], await service.SyncRosterAndQueueAsync(default));
+            db.ChangeTracker.Clear();
+            var events = await db.LifecycleEvents.AsNoTracking().Where(x => x.PlayerId == current.Id).ToArrayAsync();
+            Assert.Equal(["MERGE_ACTION_REQUIRED", "MERGE_SUGGESTED"], events.Select(x => x.EventType).Order());
+            Assert.All(events, e => Assert.Equal("OPEN", e.Status));
+            Assert.Equal(events[0].MetadataJson, events[1].MetadataJson);
+            var review = Assert.IsType<ReviewCase>((await ReviewCases.ReadAsync(db, default)).Get(current.Id));
+            Assert.Equal(PlayerStatus.MERGE_SUGGESTED, review.Player.Status);
+            if (suggestion || requirement)
+            {
+                Assert.Equal(metadata, review.SuggestionMetadata);
+                Assert.Equal(previous.Id, review.SuggestedPrevious?.Id);
+                Assert.False(await db.LifecycleEvents.AnyAsync(x => x.PlayerId == previous.Id));
+            }
+            else Assert.Null(review.SuggestedPrevious);
+            version ??= review.Version;
+            Assert.Equal(version, review.Version);
+        }
+    }
+
+    [Theory]
+    [InlineData("MERGE_SUGGESTED")]
+    [InlineData("MERGE_ACTION_REQUIRED")]
+    public async Task Roster_does_not_stage_a_new_companion_for_a_merge_subject_now_missing_from_temple(string existingType)
+    {
+        await using var db = CreateDbContext();
+        var player = new Player { Username = "Gone", Status = PlayerStatus.MERGE_SUGGESTED };
+        db.Add(player);
+        await db.SaveChangesAsync();
+        db.Add(new LifecycleEvent { PlayerId = player.Id, EventType = existingType });
+        await db.SaveChangesAsync();
+        var service = new TrackerSyncService(db, new FakeTempleClient([]), new FakeWiseOldManClient(new Dictionary<string, string>()));
+
+        await service.SyncRosterAndQueueAsync(default);
+        db.ChangeTracker.Clear();
+
+        var old = Assert.Single(await db.LifecycleEvents.Where(x => x.EventType.StartsWith("MERGE_")).ToArrayAsync());
+        Assert.Equal(existingType, old.EventType);
+        Assert.Equal("DONE", old.Status);
+        Assert.True((await ReviewCases.ReadAsync(db, default)).Get(player.Id)?.IsMissing);
     }
 
     [Fact]
@@ -454,8 +768,239 @@ public class TrackerSyncServiceTests
         Assert.DoesNotContain(events, x => x.EventType == "WOM_ONLY_ACTION_REQUIRED" && x.Status == "OPEN");
     }
 
+    [Theory]
+    [InlineData("""{"error":"Player not found"}""")]
+    [InlineData("""{"data":{"Overall_level":2200,"Ehb":null,"Ehp":0}}""")]
+    [InlineData("""{"data":{"Overall_level":0,"Ehb":0,"Ehp":0,"Collections":0}}""")]
+    [InlineData("""{"error":"Player not found","data":{"Overall_level":2200,"Ehb":0,"Ehp":0,"Collections":0}}""")]
+    public async Task Stale_Temple_name_with_unusable_stats_preserves_history_and_pending_reviews(string response)
+    {
+        await using var db = CreateDbContext();
+        var lastGood = DateTimeOffset.UtcNow.AddDays(-1);
+        var previous = new Player
+        {
+            Username = "OldName", Status = PlayerStatus.ACTIVE, CurrentRank = "Commander",
+            EligibleRank = "Captain", LastSeen = lastGood, LastSynced = lastGood,
+            StoredPetCount = 3, ManualPetOverride = 5
+        };
+        // A retained level and small EHB/EHP drops can pass the numeric contamination guard.
+        var snapshot = new PlayerSnapshot
+        {
+            Player = previous, Timestamp = lastGood, TotalLevel = 2200,
+            Ehb = 80, Ehp = 120, Collections = 800, PetCount = 5
+        };
+        var promotion = new PromotionCandidate
+        {
+            Player = previous, OldRank = "Commander", NewRank = "Captain", CreatedAt = lastGood
+        };
+        db.AddRange(snapshot, promotion);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        // WOM changed first. Temple still lists the old name until a manual rename.
+        using var handler = new OldNameHandler(response);
+        using var http = new HttpClient(handler);
+        var sync = new TrackerSyncService(db, new TempleClient(http, NullLogger<TempleClient>.Instance),
+            new FakeWiseOldManClient(new Dictionary<string, string> { ["NewName"] = "Commander" }));
+        var queue = new PlayerUpdateQueue();
+        await TrackerWorker.QueueRosterAsync(sync, db, queue, default);
+        Assert.True(queue.TryDequeue(out var id));
+        Assert.Equal(previous.Id, id);
+        await sync.ProcessPlayerAsync(id, default);
+        db.ChangeTracker.Clear();
+
+        var player = await db.Players.SingleAsync();
+        Assert.True(handler.RequestedStats);
+        Assert.Equal("OldName", player.Username);
+        Assert.Equal(PlayerStatus.MISSING_PENDING_REVIEW, player.Status);
+        Assert.Equal(lastGood, player.LastSynced);
+        Assert.Equal("Commander", player.CurrentRank);
+        Assert.Equal("Captain", player.EligibleRank);
+        Assert.Equal(3, player.StoredPetCount);
+        Assert.Equal(5, player.ManualPetOverride);
+        var retained = await db.PlayerSnapshots.SingleAsync();
+        Assert.Equal(snapshot.Id, retained.Id);
+        Assert.True(snapshot.HasSameStats(retained));
+        var pending = await db.PromotionCandidates.SingleAsync();
+        Assert.Equal(promotion.Id, pending.Id);
+        Assert.Equal(PromotionStatus.PENDING, pending.Status);
+        Assert.Equal("Captain", pending.NewRank);
+        var reviews = await db.LifecycleEvents.Where(e => e.Status == "OPEN").ToListAsync();
+        Assert.Contains(reviews, e => e.EventType == "WOM_MISSING_ACTION_REQUIRED" && e.PlayerId == id);
+        Assert.Contains(reviews, e => e.EventType == "WOM_ONLY_ACTION_REQUIRED" &&
+            LifecycleMetadataMatcher.HasStringProperty(e.MetadataJson, "Username", "NewName"));
+    }
+
     [Fact]
-    public async Task ProcessPlayerAsync_does_not_create_promotion_for_unknown_wom_role()
+    public async Task Accepts_explicit_zero_metrics_in_a_successful_Temple_sample()
+    {
+        await using var db = CreateDbContext();
+        using var http = new HttpClient(new OldNameHandler(
+            """{"data":{"Overall_level":2200,"Ehb":0,"Ehp":0,"Collections":0}}"""));
+        var sync = new TrackerSyncService(db, new TempleClient(http, NullLogger<TempleClient>.Instance),
+            new FakeWiseOldManClient(new Dictionary<string, string> { ["OldName"] = "Brassican" }));
+        var queue = new PlayerUpdateQueue();
+        await TrackerWorker.QueueRosterAsync(sync, db, queue, default);
+        Assert.True(queue.TryDequeue(out var id));
+        await sync.ProcessPlayerAsync(id, default);
+        db.ChangeTracker.Clear();
+
+        var snapshot = await db.PlayerSnapshots.SingleAsync();
+        Assert.Equal(2200, snapshot.TotalLevel);
+        Assert.Equal(0, snapshot.Ehb);
+        Assert.Equal(0, snapshot.Ehp);
+        Assert.Equal(0, snapshot.Collections);
+        Assert.Equal(7, snapshot.PetCount);
+        var player = await db.Players.SingleAsync();
+        Assert.Equal(snapshot.Timestamp, player.LastSynced);
+        Assert.Equal("Commander", player.EligibleRank);
+    }
+
+    private sealed class OldNameHandler(string stats) : HttpMessageHandler
+    {
+        public bool RequestedStats { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/player_stats.php") RequestedStats = true;
+            var json = request.RequestUri.AbsolutePath switch
+            {
+                "/api/groupmembers.php" => """["OldName"]""",
+                "/api/player_stats.php" when request.RequestUri.Query.Contains("player=OldName&") => stats,
+                "/api/collection-log/player_collection_log.php" => """{"data":{"total_collections_in_response":7}}""",
+                _ => throw new InvalidOperationException("Unexpected Temple request.")
+            };
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(json) });
+        }
+    }
+
+    [Theory]
+    [InlineData(null, 9, 12, 12)]
+    [InlineData(7, 9, 12, 12)]
+    [InlineData(11, 11, 12, 12)]
+    [InlineData(12, 12, null, 12)]
+    [InlineData(13, 13, null, 13)]
+    public async Task Accepted_sync_clears_the_manual_pet_floor_when_Temple_catches_up(
+        int? reported, int stored, int? manual, int effective)
+    {
+        await using var db = CreateDbContext();
+        var player = new Player
+        {
+            Username = "Synthetic", Status = PlayerStatus.ACTIVE, StoredPetCount = 9, ManualPetOverride = 12
+        };
+        db.Add(player);
+        await db.SaveChangesAsync();
+        var sync = new TrackerSyncService(db,
+            new FakeTempleClient([], new PlayerStatsDto(2100, 0, 0, 0), reported),
+            new FakeWiseOldManClient(new Dictionary<string, string> { [player.Username] = "Brassican" }));
+
+        await sync.ProcessPlayerAsync(player.Id, default);
+
+        db.ChangeTracker.Clear();
+        var saved = await db.Players.SingleAsync();
+        Assert.Equal(stored, saved.StoredPetCount);
+        Assert.Equal(manual, saved.ManualPetOverride);
+        Assert.Equal("Captain", saved.EligibleRank);
+        Assert.Equal(effective, (await db.PlayerSnapshots.SingleAsync()).PetCount);
+    }
+
+    [Fact]
+    public async Task ProcessPlayerAsync_persists_only_one_contamination_warning_until_a_clean_sync()
+    {
+        var options = new DbContextOptionsBuilder<TrackerDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString())
+            .Options;
+        var lastSync = DateTimeOffset.UtcNow.AddDays(-1);
+        var player = new Player
+        {
+            Username = "GuardTest", Status = PlayerStatus.ACTIVE, CurrentRank = "Brassican",
+            EligibleRank = "Commander", LastSeen = lastSync, LastSynced = lastSync,
+            StoredPetCount = 3, ManualPetOverride = 5
+        };
+        var trusted = new PlayerSnapshot
+        {
+            Player = player, Timestamp = lastSync, TotalLevel = 2200,
+            Ehb = 300, Ehp = 350, Collections = 400, PetCount = 5
+        };
+        var pending = new PromotionCandidate
+        {
+            Player = player, OldRank = "Brassican", NewRank = "Commander", CreatedAt = lastSync
+        };
+        await using (var seed = new TrackerDbContext(options))
+        {
+            seed.AddRange(trusted, pending);
+            await seed.SaveChangesAsync();
+        }
+
+        // The worker disposes the scope after processing; the caller never saves for it.
+        async Task SyncAsync(int level, int pets)
+        {
+            await using var db = new TrackerDbContext(options);
+            var service = new TrackerSyncService(
+                db, new FakeTempleClient([], new PlayerStatsDto(level, 301, 351, 401), pets),
+                new FakeWiseOldManClient(new Dictionary<string, string> { [player.Username] = "Brassican" }));
+            await service.ProcessPlayerAsync(player.Id, CancellationToken.None);
+        }
+
+        int? warningId = null;
+        foreach (var level in new[] { 1800, 1900 })
+        {
+            await SyncAsync(level, pets: 15);
+
+            await using var check = new TrackerDbContext(options);
+            var warning = await check.LifecycleEvents.SingleAsync();
+            warningId ??= warning.Id;
+            Assert.Equal(warningId, warning.Id);
+            Assert.Equal(player.Id, warning.PlayerId);
+            Assert.Equal(PlayerSnapshotContaminationGuard.EventType, warning.EventType);
+            Assert.Equal("OPEN", warning.Status);
+            using var metadata = JsonDocument.Parse(warning.MetadataJson);
+            Assert.Equal(trusted.Id, metadata.RootElement.GetProperty("LatestSnapshotId").GetInt32());
+            Assert.Equal(level, metadata.RootElement.GetProperty("NewTotalLevel").GetInt32());
+            Assert.Equal("total-level-decreased", metadata.RootElement.GetProperty("Reasons")[0].GetString());
+
+            var unchanged = await check.Players.SingleAsync();
+            Assert.Equal(lastSync, unchanged.LastSynced);
+            Assert.Equal(lastSync, unchanged.LastSeen);
+            Assert.Equal(PlayerStatus.ACTIVE, unchanged.Status);
+            Assert.Equal("Brassican", unchanged.CurrentRank);
+            Assert.Equal("Commander", unchanged.EligibleRank);
+            Assert.Equal(3, unchanged.StoredPetCount);
+            Assert.Equal(5, unchanged.ManualPetOverride);
+            var snapshot = await check.PlayerSnapshots.SingleAsync();
+            Assert.Equal(trusted.Id, snapshot.Id);
+            Assert.Equal(lastSync, snapshot.Timestamp);
+            Assert.True(trusted.HasSameStats(snapshot));
+            var promotion = await check.PromotionCandidates.SingleAsync();
+            Assert.Equal(pending.Id, promotion.Id);
+            Assert.Equal(PromotionStatus.PENDING, promotion.Status);
+            Assert.Equal("Brassican", promotion.OldRank);
+            Assert.Equal("Commander", promotion.NewRank);
+        }
+
+        await SyncAsync(2201, pets: 6);
+
+        await using var recovered = new TrackerDbContext(options);
+        var closed = await recovered.LifecycleEvents.SingleAsync();
+        Assert.Equal(warningId, closed.Id);
+        Assert.Equal("DONE", closed.Status);
+        var refreshed = await recovered.Players.SingleAsync();
+        Assert.True(refreshed.LastSynced > lastSync);
+        Assert.Equal(6, refreshed.StoredPetCount);
+        Assert.Null(refreshed.ManualPetOverride);
+        Assert.Equal(2, await recovered.PlayerSnapshots.CountAsync());
+        var accepted = await recovered.PlayerSnapshots.SingleAsync(x => x.Id != trusted.Id);
+        Assert.Equal(2201, accepted.TotalLevel);
+        Assert.Equal(refreshed.LastSynced, accepted.Timestamp);
+    }
+
+    [Theory]
+    [InlineData("goblin", false)]
+    [InlineData(" mEmBeR ", true)]
+    [InlineData("Unrecognised", false)]
+    [InlineData("iMp", false)]
+    [InlineData("Brassican", true)]
+    public async Task ProcessPlayerAsync_gates_qualified_commander_promotion_by_wom_role(string womRole, bool expectPromotion)
     {
         await using var db = CreateDbContext();
         var player = new Player
@@ -471,15 +1016,29 @@ public class TrackerSyncServiceTests
 
         var service = new TrackerSyncService(
             db,
-            new FakeTempleClient([], new PlayerStatsDto(2100, 0, 0, 0)),
+            new FakeTempleClient([], new PlayerStatsDto(2200, 0, 0, 0)),
             new FakeWiseOldManClient(new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
-                ["Wwarden"] = "goblin"
+                ["Wwarden"] = womRole
             }));
 
         await service.ProcessPlayerAsync(player.Id, CancellationToken.None);
 
-        Assert.Empty(await db.PromotionCandidates.ToListAsync());
+        db.ChangeTracker.Clear();
+        Assert.Equal("Commander", (await db.Players.SingleAsync()).EligibleRank);
+        Assert.Equal(expectPromotion, await db.LifecycleEvents.AnyAsync(x => x.EventType == "PROMOTION_CANDIDATE_CREATED"));
+        if (!expectPromotion)
+        {
+            Assert.Empty(await db.PromotionCandidates.ToListAsync());
+            return;
+        }
+
+        var candidate = await db.PromotionCandidates.SingleAsync();
+        Assert.Equal(PromotionStatus.PENDING, candidate.Status);
+        Assert.Equal("Brassican", candidate.OldRank);
+        Assert.Equal("Commander", candidate.NewRank);
+        Assert.Equal(PromotionCandidateType.needs_wom_rank_update, candidate.CandidateType);
+        Assert.Equal(womRole.Trim(), candidate.WomRoleAtEvaluation);
     }
 
     [Fact]
@@ -511,7 +1070,7 @@ public class TrackerSyncServiceTests
         await db.SaveChangesAsync();
         var service = new TrackerSyncService(
             db, new FakeTempleClient([], new PlayerStatsDto(2200, 1000, 0, 0)),
-            new FakeWiseOldManClient(new Dictionary<string, string> { [player.Username] = "Member" }));
+            new FakeWiseOldManClient(new Dictionary<string, string> { [player.Username] = "Commander" }));
 
         await service.ProcessPlayerAsync(player.Id, CancellationToken.None);
         await service.ProcessPlayerAsync(player.Id, CancellationToken.None);
@@ -552,8 +1111,10 @@ public class TrackerSyncServiceTests
         Assert.Equal("Commander", candidate.WomRoleAtEvaluation);
     }
 
-    [Fact]
-    public async Task SyncRosterAndQueueAsync_creates_rank_mismatch_after_database_only_rank_is_applied()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SyncRosterAndQueueAsync_reports_a_Member_mismatch_unless_ignored(bool ignored)
     {
         await using var db = CreateDbContext();
         var player = new Player
@@ -575,11 +1136,17 @@ public class TrackerSyncServiceTests
                 ["Gynofobi"] = "Member"
             }));
 
+        if (ignored)
+        {
+            db.LifecycleEvents.Add(new LifecycleEvent { PlayerId = player.Id, EventType = "WOM_RANK_MISMATCH_IGNORED" });
+            await db.SaveChangesAsync();
+        }
         await service.SyncRosterAndQueueAsync(CancellationToken.None);
 
-        Assert.Contains(
-            await db.LifecycleEvents.ToListAsync(),
-            x => x.EventType == "WOM_RANK_MISMATCH_REQUIRED" && x.Status == "OPEN");
+        Assert.Equal(!ignored, await db.LifecycleEvents.AnyAsync(
+            x => x.EventType == "WOM_RANK_MISMATCH_REQUIRED" && x.Status == "OPEN"));
+        Assert.Equal(ignored, await db.LifecycleEvents.AnyAsync(
+            x => x.EventType == "WOM_RANK_MISMATCH_IGNORED" && x.Status == "OPEN"));
     }
 
     [Fact]

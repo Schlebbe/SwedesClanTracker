@@ -7,12 +7,13 @@ param(
     [string]$User = $(if ($env:PI_USER) { $env:PI_USER } else { "sebastian" }),
     [string]$KeyPath = $(if ($env:PI_SSH_KEY_PATH) { $env:PI_SSH_KEY_PATH } else { $codexKey = Join-Path $HOME ".codex\keys\swedesclantracker-pi\.codex_pi_ed25519"; if (Test-Path -LiteralPath $codexKey) { $codexKey } else { Join-Path $HOME ".ssh\id_ed25519" } }),
     [string]$KnownHostsPath = $(if ($env:PI_SSH_KNOWN_HOSTS_PATH) { $env:PI_SSH_KNOWN_HOSTS_PATH } else { $codexKnownHosts = Join-Path $HOME ".codex\keys\swedesclantracker-pi\.codex_known_hosts"; if (Test-Path -LiteralPath $codexKnownHosts) { $codexKnownHosts } else { Join-Path $HOME ".ssh\known_hosts" } }),
-    [string]$DiscordToken = $env:DISCORD_BOT_TOKEN,
+    [string]$DiscordToken,
     [switch]$NoPause,
     [switch]$NoRestart
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "discord-profile-common.ps1")
 
 try {
     if (-not (Test-Path -LiteralPath $ProfilesPath)) {
@@ -42,7 +43,7 @@ try {
     }
 
     $target = "/etc/swedesclantracker/worker.env on $User@$HostOrIp"
-    $changeDescription = if ($NoRestart) { "Apply Discord profile '$ProfileName' without restarting worker" } else { "Apply Discord profile '$ProfileName' and restart worker" }
+    $changeDescription = if ($NoRestart) { "Apply Discord profile '$ProfileName' without restarting worker" } else { "Apply Discord profile '$ProfileName' and restart worker only if the file changes" }
     if (-not $PSCmdlet.ShouldProcess($target, $changeDescription)) {
         Write-Host "OK: Discord profile switch canceled"
         Write-Host "Details: No changes made."
@@ -65,14 +66,7 @@ try {
         DiscordPetHiscoresChannelId = [string]$profile.PetHiscoresChannelId
     }
     if ($profile.PSObject.Properties.Name -contains "RankRoleIds") {
-        $rankRoleEntries = @()
-        if ($null -ne $profile.RankRoleIds) {
-            foreach ($roleProperty in $profile.RankRoleIds.PSObject.Properties) {
-                if (-not [string]::IsNullOrWhiteSpace([string]$roleProperty.Value)) {
-                    $rankRoleEntries += "$($roleProperty.Name)=$($roleProperty.Value)"
-                }
-            }
-        }
+        $rankRoleEntries = @(Get-ProfileRankEntries $profile)
         if ($rankRoleEntries.Count -gt 0) {
             $setParameters.DiscordRankRoleIds = [string[]]$rankRoleEntries
         }
@@ -80,7 +74,7 @@ try {
             $setParameters.ClearDiscordRankRoleIds = $true
         }
     }
-    if (-not [string]::IsNullOrWhiteSpace($DiscordToken)) {
+    if ($PSBoundParameters.ContainsKey("DiscordToken")) {
         $setParameters.DiscordToken = $DiscordToken
     }
     if ($NoPause) { $setParameters.NoPause = $true }

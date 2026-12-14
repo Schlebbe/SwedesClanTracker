@@ -21,13 +21,29 @@ public sealed record ConsoleHealthSummaryResponse(
     ConsoleHealthComponentResponse Worker,
     ConsoleHealthComponentResponse Database,
     ConsoleHealthComponentResponse LatestSync,
-    ConsoleReadinessSummaryResponse Readiness);
+    ConsoleReadinessSummaryResponse Readiness,
+    ConsoleHealthComponentResponse Discord,
+    ConsoleRosterSyncResponse RosterSync);
+
+public sealed record ConsoleRosterSyncResponse(
+    string State,
+    string Detail,
+    int? TotalCount,
+    int? OverdueCount,
+    int? NeverSyncedCount,
+    DateTimeOffset? OldestSyncAt)
+{
+    public int? StaleCount => OverdueCount + NeverSyncedCount;
+}
 
 public sealed record ConsoleHealthComponentResponse(
     string State,
     string Detail,
     DateTimeOffset? ObservedAt,
-    string? RelatedPlayer);
+    string? RelatedPlayer)
+{
+    public string? ReportedState { get; init; }
+}
 
 public sealed record ConsoleReadinessSummaryResponse(
     string State,
@@ -215,7 +231,12 @@ public sealed record ConsoleActivityResponse(
     int TotalCount,
     IReadOnlyList<string> EventTypes,
     IReadOnlyList<string> Statuses,
-    IReadOnlyList<ConsoleActivityEventResponse> Items);
+    IReadOnlyList<ConsoleActivityEventResponse> Items)
+{
+    // Number checked before the in-memory player/source/correlation filters, not a match count.
+    public int WindowSize { get; init; }
+    public bool HasEarlierEvents { get; init; }
+}
 
 public sealed record ConsoleActivityEventResponse(
     string EventId,

@@ -2,8 +2,10 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Security.Claims;
 using System.Text;
+using SwedesClanTracker.Api.Services;
 using SwedesClanTracker.Core;
 
 namespace SwedesClanTracker.Api.Controllers;
@@ -42,14 +44,14 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
                     !suppressedByMerge && eventsForPlayer.Any(x => x.Status == "OPEN" &&
                         (x.EventType == "TEMPLE_MISSING_ACTION_REQUIRED" ||
                          x.EventType == "WOM_MISSING_ACTION_REQUIRED" ||
-                         x.EventType == "WOM_ONLY_ACTION_REQUIRED" ||
                          x.EventType == "MERGE_ACTION_REQUIRED"));
                 var latestPosted = eventsForPlayer.FirstOrDefault(x =>
                     x.EventType == "TEMPLE_MISSING_DISCORD_POSTED" ||
                     x.EventType == "WOM_MISSING_DISCORD_POSTED" ||
-                    x.EventType == "WOM_ONLY_DISCORD_POSTED" ||
                     x.EventType == "MERGE_DISCORD_POSTED");
-                var latestMissingSignal = eventsForPlayer.FirstOrDefault(x => x.EventType == "DISCORD_POSTED_MESSAGE_MISSING");
+                var latestMissingSignal = eventsForPlayer.FirstOrDefault(x =>
+                    x.EventType == "DISCORD_POSTED_MESSAGE_MISSING" &&
+                    !ActivitySubject.TryReadWomOnly(x.EventType, x.MetadataJson, out _));
 
                 cardState = suppressedByMerge
                     ? "Suppressed by rename review"
@@ -144,97 +146,97 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
             p.Username != review.Player.Username || p.Status != review.Player.Status ||
             !review.IsMissing || !review.TempleRequiredId.HasValue)
             return Conflict(ReviewCases.Stale);
-        var templeGroupId = config.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
+        var templeGroupId = TempleRoster.GetGroupId(config);
+        if (templeGroupId <= 0) return BadRequest("Temple group ID is invalid.");
         var templeApiKey = config["TempleOsrs:ApiKey"] ?? "";
         var womGroupId = config.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
         var womVerificationCode = config["WiseOldMan:VerificationCode"] ?? "";
         if (string.IsNullOrWhiteSpace(templeApiKey)) return BadRequest("Temple API key missing.");
 
         var client = httpClientFactory.CreateClient();
-        var templeBody = new FormUrlEncodedContent(new Dictionary<string, string>
+        using var templeBody = new FormUrlEncodedContent(new Dictionary<string, string>
         {
             ["id"] = templeGroupId.ToString(),
             ["key"] = templeApiKey,
             ["players"] = p.Username
         });
-        var templeResp = await client.PostAsync("https://templeosrs.com/api/add_group_member.php", templeBody, ct);
-        if (!templeResp.IsSuccessStatusCode) return BadRequest($"Temple add failed ({(int)templeResp.StatusCode}).");
+        var providers = new MissingProviderOutcomes();
+        providers.Temple = await ReadWriteOutcomeAsync(
+            client.PostAsync("https://templeosrs.com/api/add_group_member.php", templeBody, ct), ct);
+        if (providers.Temple.Request != MissingWrite.Accepted) return ProviderFailure(providers);
 
         if (womGroupId > 0 && !string.IsNullOrWhiteSpace(womVerificationCode))
         {
-            if (!await review.IsCurrentAsync(db, ct)) return Conflict(ReviewCases.ChangedDuringRequest);
-            var womBody = JsonSerializer.Serialize(new
-            {
-                verificationCode = womVerificationCode,
-                members = new[] { new { username = p.Username, role = "member" } }
-            });
-            var womReq = new HttpRequestMessage(HttpMethod.Post, $"https://api.wiseoldman.net/v2/groups/{womGroupId}/members")
-            {
-                Content = new StringContent(womBody, Encoding.UTF8, "application/json")
-            };
-            var womResp = await client.SendAsync(womReq, ct);
-            if (!womResp.IsSuccessStatusCode)
-            {
-                var alreadyInWom = await IsPlayerInWiseOldManGroupAsync(client, p.Username, womGroupId, ct);
-                if (alreadyInWom is not true)
-                {
-                    return BadRequest(alreadyInWom is null
-                        ? "WiseOldMan add failed and membership could not be verified."
-                        : $"WiseOldMan add failed ({(int)womResp.StatusCode}).");
-                }
-            }
+            if (!await review.IsCurrentAsync(db, ct)) return Conflict(NotApplied(providers, ReviewCases.ChangedDuringRequest));
+            providers.Wom = await ChangeWomMembershipAsync(client, p.Username, womGroupId, womVerificationCode, add: true, ct);
+            if (providers.Wom.Request != MissingWrite.Accepted && providers.Wom.Membership != MissingMembership.Present)
+                return ProviderFailure(providers);
         }
+        else providers.Wom = new(MissingWrite.SkippedUnconfigured);
 
-        if (!await review.IsCurrentAsync(db, ct)) return Conflict(ReviewCases.ChangedDuringRequest);
+        if (!await review.IsCurrentAsync(db, ct)) return Conflict(NotApplied(providers, ReviewCases.ChangedDuringRequest));
         p.Status = PlayerStatus.ACTIVE;
         await CloseReviewLifecycleEventsResolvedByStatusAsync(p, review, User.FindFirstValue(ClaimTypes.Name) ?? "web-admin", ct);
-        QueueTempleMissingDiscordUpdate(review, "add");
+        QueueTempleMissingDiscordUpdate(review, "add", providers);
         await db.SaveChangesAsync(ct);
         if (tx is not null) await tx.CommitAsync(ct);
-        return Ok(new { player = p.Username, action = "added_to_temple_and_wom" });
+        return Ok(new
+        {
+            player = p.Username, action = "added_to_temple_and_wom", // Legacy operation ID, not membership evidence.
+            trackerResult = p.Status.ToString(), message = $"Tracker reactivated. {providers.Describe()}", providers
+        });
     }
 
     [HttpPost("players/{id:int}/temple-missing/remove-db")]
     public async Task<IActionResult> RemoveFromDb(int id, CancellationToken ct, [FromQuery] string? reviewVersion = null)
     {
-        await using var tx = await ReviewCases.LockAsync(db, ct, id);
         var cases = await ReviewCases.ReadAsync(db, ct);
         var review = cases.Get(id);
-        var p = await db.Players.FirstOrDefaultAsync(x => x.Id == id, ct);
-        if (p is null) return NotFound();
-        if (review is null || !review.Matches(reviewVersion) || cases.IsControlled(review.Player) ||
-            p.Username != review.Player.Username || p.Status != review.Player.Status ||
+        if (review is null && !await db.Players.AnyAsync(x => x.Id == id, ct)) return NotFound();
+        if (review is null || !review.Matches(reviewVersion) || !MissingReviewLifecycle.HasSingleOwner(cases, review) ||
             !review.IsMissing || !review.TempleRequiredId.HasValue)
             return Conflict(ReviewCases.Stale);
+
+        // A pending card is not evidence that Temple still omits this member.
+        // Do the read before locking, even when WOM writes are disabled.
+        var sighting = await MissingReviewLifecycle.LastSightingAsync(db, id, ct);
+        var providers = new MissingProviderOutcomes();
+        var client = httpClientFactory.CreateClient();
+        bool? present;
+        try
+        {
+            var members = await TempleRoster.FetchNormalizedAsync(client, TempleRoster.GetGroupId(config), ct);
+            present = members.Contains(UsernameRules.NormalizeUsername(review.Player.Username));
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested &&
+            ex is HttpRequestException or OperationCanceledException or InvalidOperationException or JsonException)
+        {
+            present = null;
+        }
+        providers.Temple = providers.Temple.WithMembership(present);
+        if (present is not false) return Conflict(NotApplied(providers, MissingReviewLifecycle.RemovalBlocked));
+
+        var gate = await ReviewCases.LockMissingAsync(db, id, ct);
+        if (!gate.Acquired) return Conflict(NotApplied(providers, MissingReviewLifecycle.Busy));
+        await using var tx = gate.Transaction;
+        var p = await db.Players.FirstOrDefaultAsync(x => x.Id == id, ct);
+        if (p is null || p.Username != review.Player.Username || p.Status != review.Player.Status ||
+            !await MissingReviewLifecycle.IsObservationCurrentAsync(db, review, ct, sighting))
+            return Conflict(NotApplied(providers, ReviewCases.ChangedDuringRequest));
+
         var womGroupId = config.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
         var womVerificationCode = config["WiseOldMan:VerificationCode"] ?? "";
         if (womGroupId > 0 && !string.IsNullOrWhiteSpace(womVerificationCode))
         {
-            var client = httpClientFactory.CreateClient();
-            var womBody = JsonSerializer.Serialize(new
-            {
-                verificationCode = womVerificationCode,
-                members = new[] { p.Username }
-            });
-            var womReq = new HttpRequestMessage(HttpMethod.Delete, $"https://api.wiseoldman.net/v2/groups/{womGroupId}/members")
-            {
-                Content = new StringContent(womBody, Encoding.UTF8, "application/json")
-            };
-            var womResp = await client.SendAsync(womReq, ct);
-            if (!womResp.IsSuccessStatusCode)
-            {
-                var stillInWom = await IsPlayerInWiseOldManGroupAsync(client, p.Username, womGroupId, ct);
-                if (stillInWom is not false)
-                {
-                    return BadRequest(stillInWom is null
-                        ? "WiseOldMan remove failed and membership could not be verified."
-                        : $"WiseOldMan remove failed ({(int)womResp.StatusCode}).");
-                }
-            }
+            providers.Wom = await ChangeWomMembershipAsync(client, p.Username, womGroupId, womVerificationCode, add: false, ct);
+            if (providers.Wom.Request != MissingWrite.Accepted && providers.Wom.Membership != MissingMembership.Absent)
+                return ProviderFailure(providers);
         }
+        else providers.Wom = new(MissingWrite.SkippedUnconfigured);
 
-        if (!await review.IsCurrentAsync(db, ct)) return Conflict(ReviewCases.ChangedDuringRequest);
-        QueueTempleMissingDiscordUpdate(review, "remove");
+        if (!await MissingReviewLifecycle.IsObservationCurrentAsync(db, review, ct, sighting))
+            return Conflict(NotApplied(providers, ReviewCases.ChangedDuringRequest));
+        QueueTempleMissingDiscordUpdate(review, "remove", providers);
 
         // Keep the player row, snapshots, and lifecycle evidence as a tombstone.
         // A rename can be reported by WOM shortly after this action; deleting the
@@ -246,7 +248,11 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
             ct);
         await db.SaveChangesAsync(ct);
         if (tx is not null) await tx.CommitAsync(ct);
-        return Ok(new { player = p.Username, action = "removed_from_wom_and_tombstoned" });
+        return Ok(new
+        {
+            player = p.Username, action = "removed_from_wom_and_tombstoned", // Legacy operation ID.
+            trackerResult = p.Status.ToString(), message = $"Tracker removal recorded. {providers.Describe()}", providers
+        });
     }
 
     [HttpPost("players/{id:int}/requeue-discord-card")]
@@ -317,18 +323,57 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
         return Ok(new { message = result.Message });
     }
 
+    private static object NotApplied(MissingProviderOutcomes providers, string reason) =>
+        new { trackerResult = "NOT_APPLIED", message = $"{reason} {providers.Describe()}", providers };
+
+    private ObjectResult ProviderFailure(MissingProviderOutcomes providers)
+    {
+        var body = NotApplied(providers, "No tracker decision was saved. Check provider membership before retrying.");
+        return providers.Temple.Request == MissingWrite.Unknown || providers.Wom.Request == MissingWrite.Unknown
+            ? StatusCode(StatusCodes.Status502BadGateway, body)
+            : BadRequest(body);
+    }
+
+    private static async Task<MissingProviderOutcome> ReadWriteOutcomeAsync(
+        Task<HttpResponseMessage> request, CancellationToken ct)
+    {
+        try
+        {
+            using var response = await request;
+            return MissingProviderOutcome.From(response);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or OperationCanceledException)
+        {
+            return new(MissingWrite.Unknown);
+        }
+    }
+
+    private static async Task<MissingProviderOutcome> ChangeWomMembershipAsync(
+        HttpClient client, string username, int groupId, string verificationCode, bool add, CancellationToken ct)
+    {
+        var body = add
+            ? JsonSerializer.Serialize(new { verificationCode, members = new[] { new { username, role = "member" } } })
+            : JsonSerializer.Serialize(new { verificationCode, members = new[] { username } });
+        using var request = new HttpRequestMessage(add ? HttpMethod.Post : HttpMethod.Delete,
+            $"https://api.wiseoldman.net/v2/groups/{groupId}/members")
+        {
+            Content = new StringContent(body, Encoding.UTF8, "application/json")
+        };
+        var outcome = await ReadWriteOutcomeAsync(client.SendAsync(request, ct), ct);
+        // Legacy web policy only checks a fresh roster after a non-2xx response.
+        return outcome.Request == MissingWrite.Failed
+            ? outcome.WithMembership(await IsPlayerInWiseOldManGroupAsync(client, username, groupId, ct))
+            : outcome;
+    }
+
     private static async Task<bool?> IsPlayerInWiseOldManGroupAsync(HttpClient client, string username, int groupId, CancellationToken ct)
     {
         try
         {
-            var csv = await client.GetStringAsync($"https://api.wiseoldman.net/v2/groups/{groupId}/csv", ct);
-            var lines = csv.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            for (var i = 1; i < lines.Length; i++)
-            {
-                var firstField = lines[i].Split(',', 2)[0].Trim().Trim('"');
-                if (string.Equals(firstField, username, StringComparison.OrdinalIgnoreCase)) return true;
-            }
-            return false;
+            using var response = await client.GetAsync($"https://api.wiseoldman.net/v2/groups/{groupId}/csv", ct);
+            if (response.StatusCode != System.Net.HttpStatusCode.OK) return null;
+            var csv = await response.Content.ReadAsStringAsync(ct);
+            return MissingReviewLifecycle.WomMembership(WiseOldManClient.ParseRoles(csv), username);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -359,7 +404,7 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
         });
     }
 
-    private void QueueTempleMissingDiscordUpdate(ReviewCase review, string action)
+    private void QueueTempleMissingDiscordUpdate(ReviewCase review, string action, MissingProviderOutcomes providers)
     {
         var handledBy = User.FindFirstValue(ClaimTypes.Name) ?? "web-admin";
         db.LifecycleEvents.Add(new LifecycleEvent
@@ -371,6 +416,7 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
                 Player = review.Player.Username,
                 RequiredEventId = review.TempleRequiredId,
                 ReviewVersion = review.Version,
+                Providers = providers,
                 Action = action,
                 HandledBy = handledBy,
                 Source = "web"
@@ -460,7 +506,25 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
     }
 }
 
-public record SetStatusRequest(PlayerStatus Status);
+public record SetStatusRequest(
+    [property: JsonRequired, JsonConverter(typeof(SinglePlayerStatusConverter))] PlayerStatus Status);
+
+internal sealed class SinglePlayerStatusConverter : JsonConverter<PlayerStatus>
+{
+    public override PlayerStatus Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        // The global enum converter can combine comma-separated names into a different, valid status.
+        if (reader.TokenType == JsonTokenType.String && reader.GetString()!.Contains(','))
+            throw new JsonException("Specify a single player status.");
+
+        var status = JsonSerializer.Deserialize<PlayerStatus>(ref reader, options);
+        return Enum.IsDefined(status) ? status : throw new JsonException("Unknown player status.");
+    }
+
+    public override void Write(Utf8JsonWriter writer, PlayerStatus value, JsonSerializerOptions options) =>
+        JsonSerializer.Serialize(writer, value, options);
+}
+
 public record ReviewQueueRowDto(
     int Id,
     string Username,

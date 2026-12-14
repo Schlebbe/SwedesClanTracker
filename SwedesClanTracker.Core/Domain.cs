@@ -126,9 +126,6 @@ public static class RankRules
     private static readonly HashSet<string> NormalizedSpecialWomRoles =
         SpecialWomRoles.Select(NormalizeRankName).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-    private static readonly HashSet<string> NormalizedKnownNonClanWomRoles =
-        new(["member"], StringComparer.OrdinalIgnoreCase);
-
     public static IReadOnlyList<string> OrderedClanRanks => OrderedRankNames;
 
     public static IReadOnlyList<string> AssignableClanRanks => AssignableClanRankNames;
@@ -136,6 +133,10 @@ public static class RankRules
     public static string NormalizeRankName(string rank) => (rank ?? "").Replace('_', ' ').Trim();
 
     public static string ToWomRoleValue(string rank) => NormalizeRankName(rank).ToLowerInvariant().Replace(' ', '_');
+
+    // A manual count can raise eligibility between accepted Temple syncs, never lower the stored count.
+    public static int EffectivePetCount(int storedPetCount, int? manualPetOverride) =>
+        Math.Max(storedPetCount, manualPetOverride ?? storedPetCount);
 
     public static int RankOrder(string rank)
     {
@@ -153,13 +154,21 @@ public static class RankRules
         return OrderedRankNames.Any(x => string.Equals(x, normalized, StringComparison.OrdinalIgnoreCase));
     }
 
+    public static bool IsWomMember(string? role) =>
+        string.Equals(NormalizeRankName(role ?? ""), "member", StringComparison.OrdinalIgnoreCase);
+
     public static bool IsSpecialWomRole(string role)
     {
         var normalized = NormalizeRankName(role);
-        if (string.IsNullOrWhiteSpace(normalized) || NormalizedKnownNonClanWomRoles.Contains(normalized)) return false;
+        if (string.IsNullOrWhiteSpace(normalized) || IsWomMember(normalized)) return false;
 
         return NormalizedSpecialWomRoles.Contains(normalized) || !IsKnownClanRank(normalized);
     }
+
+    // Member is a promotable source, never a clan rank. Missing data can
+    // still generate an unknown-role proposal that requires a fresh check.
+    public static bool IsExcludedFromWomPromotion(string? role) =>
+        !string.IsNullOrWhiteSpace(role) && !IsKnownClanRank(role) && !IsWomMember(role);
 
     public static bool IsExactKnownClanRankMatch(string left, string right)
     {
@@ -170,12 +179,7 @@ public static class RankRules
     public static PromotionCandidateType ClassifyPromotionCandidate(string newRank, string? womRole)
     {
         if (string.IsNullOrWhiteSpace(womRole)) return PromotionCandidateType.unknown_wom_role;
-        if (string.Equals(NormalizeRankName(womRole), "member", StringComparison.OrdinalIgnoreCase))
-        {
-            // Member is a Wise Old Man non-clan role, not an alias for the
-            // assignable Brassican rank (or any other clan rank).
-            return PromotionCandidateType.needs_wom_rank_update;
-        }
+        if (IsWomMember(womRole)) return PromotionCandidateType.needs_wom_rank_update;
         if (IsSpecialWomRole(womRole)) return PromotionCandidateType.unknown_wom_role;
         if (!IsKnownClanRank(womRole)) return PromotionCandidateType.unknown_wom_role;
 
@@ -187,6 +191,14 @@ public static class RankRules
 
 public static class UsernameRules
 {
+    // Match WOM's standardizeUsername for role writes only. Do not change
+    // Temple roster, historical rename, or tracker display-name semantics.
+    internal static string WomRoleKey(string? input) =>
+        new string((input ?? "").Select(c => c is '-' or '_' or '\uFEFF' || char.IsWhiteSpace(c) ? ' ' : c).ToArray()).Trim();
+
+    internal static bool SameWomRoleSubject(string? left, string? right) =>
+        string.Equals(WomRoleKey(left), WomRoleKey(right), StringComparison.OrdinalIgnoreCase);
+
     public static string NormalizeUsername(string input) => (input ?? "").Replace('_', ' ').Trim();
 }
 
@@ -198,4 +210,5 @@ public static class JsonUtil
 public static class AppStatusConstants
 {
     public const string EventType = "APP_STATUS";
+    public const string TempleStatsOnly = "Wise Old Man unavailable. Refreshing Temple stats only; roster and rank reconciliation paused.";
 }

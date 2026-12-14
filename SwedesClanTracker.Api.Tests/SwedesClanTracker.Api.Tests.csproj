@@ -14,6 +14,7 @@
   </ItemGroup>
   <ItemGroup>
     <Using Include="Xunit" />
+    <Compile Include="..\SwedesClanTracker.Core.Tests\Postgres\DisposablePostgres.cs" Link="Postgres\DisposablePostgres.cs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\SwedesClanTracker.Api\SwedesClanTracker.Api.csproj" />

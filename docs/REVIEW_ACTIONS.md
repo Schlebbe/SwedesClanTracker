@@ -10,9 +10,14 @@ actually saw**. Never fetch a fresh version just to retry an old confirmation.
 * Append `?reviewVersion=<value>` to `POST /api/review/players/{id}/` routes
   `status`, `temple-missing/add`, `temple-missing/remove-db`, `merge/confirm`,
   `merge/reassign`, `merge/abort`, `merge/manual` and `requeue-discord-card`.
-  Existing request bodies are unchanged except
-  `merge/reassign`: include both `previousUsername` and the selected player's
-  `previousVersion` from when that option was shown.
+  `status` requires one explicit player status, e.g. `{"status":"ACTIVE"}`.
+  Missing, null, combined or undefined statuses return **400 Bad Request**.
+  Defined numeric values remain accepted.
+* For `merge/reassign`, include both `previousUsername` and the selected player's
+  `previousVersion` from when that option was shown. A suggestion or a
+  picker selection must be missing or confirmed removed, even on a refreshed
+  card. Only the deliberate typed overrides (web manual or Discord manual
+  previous name) can select an active identity.
 * `merge/manual` still takes a deliberate, freshly typed `previousUsername`.
   Even for an active subject with no open merge, first display the name, status
   and `reviewVersion` returned by the player version endpoint above. Neither
@@ -36,8 +41,43 @@ verification without opening a fresh missing case on every routine scan.
 A competing merge (even a suggestion awaiting its companion row), changed
 identity or new missing episode blocks the handoff for investigation. Posting a
 merge card cannot complete a confirmed handoff in place of live verification.
-A requeue applies only to the same case and
-the exact post IDs and payloads present at the time of the request.
+
+## Recovering review cards
+
+An admin can run `/requeue-review-card player:<name>` in the configured guild.
+The check and its response are private. It covers Temple/WOM missing, rename,
+WOM-only (use the WOM **subject**, not its tracker storage row) and WOM rank
+mismatch cards. A live card in the configured channel is refreshed in place
+on the next eligible scan. Automatic replacement requires `UnknownMessage`
+or a successful deletion of that exact channel/message. Discord.Net can also
+return null for a missing message, but this alone cannot distinguish other
+404s. A timeout or conflicting identity is not proof of deletion. Retry the
+check or use the web review where available. If the current channel is
+inaccessible, restore read/history, send and embed access or configure a
+working channel.
+
+For an old channel that is still live, forbidden or gone, or an unconfirmed
+null lookup, the check offers a private `replace` code. Rerun the same command
+with that code to explicitly retire **one** original receipt. The code binds
+the case, receipt and destination and is omitted from the saved command options.
+The old message may stay visible; its controls no longer work after replacement.
+A closed missing/rank episode blocking a later case must belong to the same
+verified player. WOM-only posts follow the subject and requirement ID even
+when roster sync moves their storage row. Aborting a replacement inline
+rename posts a fresh pending promotion instead of restoring the retired message.
+A new message starts without controls. It must be readable in the configured
+channel before registration. The next eligible scan checks that destination
+and the current case again before adding controls. If the channel changes
+again before activation, run the command again for the new destination.
+A lost Discord response or failed database commit can leave an inert placeholder.
+Check again before retrying. Refresh open missing/rename reviews (including
+web forms): replacement rotates the affected case version, not its evidence.
+
+Earlier queued requests and web requeues apply only to the same case and exact
+post IDs and payloads at request time. The worker retries only unresolved cards,
+checking the original again before deletion. A completed sibling is not retried.
+After three unsuccessful passes the request fails; use the Discord check above.
+Changed or resolved cases are not retried.
 Old cleanup jobs without an exact matching requirement and version do not edit
 a card or close any review. No startup migration or historical data rewrite is
 required.
@@ -51,5 +91,94 @@ A merge rechecks both identities after loading history and closes only the
 reviewed decision IDs. Lifecycle events have no player foreign key, so row
 locks cannot prevent a separate writer from inserting a row after the last check.
 External writes are not part of the database transaction: a later
-failure cannot undo an already accepted Temple or WOM request. Existing
-provider verification and retry behavior still applies.
+failure cannot undo an already accepted Temple or WOM request.
+
+A merge checks the previous name against a fresh WOM roster. Only a current
+`Member` role triggers automatic removal. An absent name needs no removal;
+other roles are left to the operator. If the roster is unavailable or removal
+cannot be confirmed, the rename is not saved. Check the roster before retrying.
+A retry checks again, so a deletion that succeeded before a local rollback is
+not repeated if the name is already absent.
+
+A successful merge (including manual reassignment) retires the earlier Discord
+promotion cards for both identities immediately, even before Discord cleanup.
+The next scan posts fresh controls for remaining pending candidates. New posts
+bind the tracker ID and displayed name; older receipts cannot cross a completed
+merge. Aborting a review does not transfer either identity or invalidate an
+otherwise current promotion. This changes neither eligibility nor sync policy.
+
+## Delayed Discord rank controls
+
+A promotion's Discord role confirmation is separate from the approval. It binds
+the latest approval, active tracker identity, original public post, role mapping
+and selected member. Only a unique exact match to the current tracker name
+(ignoring case, outer whitespace and underscores versus spaces) can be offered
+directly. Previous names and near or ambiguous matches are hints only.
+**Choose any Discord user** lets an officer verify a different current human
+guild member. Each accepted choice, even picking the same person twice,
+invalidates earlier confirmations and pickers. A background edit overtaken
+by another choice or confirmation is retried using the latest receipt.
+
+The card checks the role map and previous-role policy both before offering
+**Set** and at confirmation. An incompatible account does not consume the
+action: choose another account. An already-correct rank needs no rank write.
+Old controls or unbound receipts require a fresh `/discord-rank-review-post`
+or an explicit `/discord-rank-set`.
+
+Audit **Accept** and **Manual rank** recheck the active tracker identity, exact
+member, rank, ignore state and the complete rank-to-role map. The menu can
+deliberately choose a different rank on a current card. The standalone `/discord-rank-set`
+remains a direct officer override, independent of tracker standing. An add is
+attempted before any removal. Discord and the database are not transactional:
+if a write or acknowledgement fails, verify the member's roles before retrying.
+A fresh check reads the selected member directly; ambiguity checks use the
+gateway roster and fail closed if the guild cache reports incomplete membership.
+
+## Missing-member outcomes
+
+For `temple-missing/add` and `temple-missing/remove-db`, use the **tracker
+result** and **provider evidence** separately. The existing `player` and `action`
+success fields are unchanged. `added_to_temple_and_wom` and
+`removed_from_wom_and_tombstoned` are legacy operation identifiers, **not**
+claims that both providers were contacted or that a roster changed.
+
+- `trackerResult`: `ACTIVE` or `REMOVED_CONFIRMED` on success; `NOT_APPLIED` when
+  this decision wasn't saved. `message` summarizes the evidence for display.
+- `providers.temple` and `providers.wom` each report `request`: `NotRequested`,
+  `SkippedUnconfigured`, `Accepted` (HTTP 2xx), `Failed` (other HTTP response)
+  or `Unknown` (no reliable response). `httpStatus` is null without a response.
+- `membership`: `NotChecked`, `Present`, `Absent` or `Unknown` (roster check
+  inconclusive). A roster confirms state, not whether this request caused it.
+  For example, a failed WOM deletion can still be followed by confirmed absence.
+
+After a provider attempt, HTTP 400 (provider condition not met), 409 (review
+changed) and 502 (write outcome unknown) return this evidence as JSON. Earlier
+validation and stale-version errors retain their prior responses. Check the
+rosters before retrying: a rejected local decision can follow a successful
+external write. No automatic replay is performed.
+
+A missing-card removal first checks the provider that reported the absence.
+A Temple-missing review (web or Discord) needs a fresh, complete Temple roster
+without the player before deleting from WOM or saving a tombstone. A WOM-missing
+Discord review needs a fresh WOM absence before removing from Temple. An
+unavailable or malformed roster is not an empty one. If the member has returned
+or absence is unconfirmed, no removal is attempted and the review stays open
+(web: **409**, `NOT_APPLIED`). Refresh the review after the next scan. The
+origin check is recorded as membership evidence, not as a write request.
+An ambiguous WOM identity (including dash, underscore or whitespace aliases),
+a busy decision lock, or a new Temple sighting during a Temple absence check
+also blocks removal. The roster check and external write are separate requests:
+database locks cannot prevent an upstream change between them.
+
+The worker also rechecks the exact episode under lock before automatically
+reactivating a returned member or repairing a missing card. Neither a newer
+episode nor an intervening operator decision can be resolved by that old check.
+
+The existing rules differ by origin. Web add accepts a Temple 2xx without
+checking its roster, stops on Temple failure, and skips unconfigured WOM writes.
+Discord may attempt WOM even after Temple failure and requires a fresh Temple
+membership check for a successful add. A Discord WOM reinstatement still needs
+acceptance or observed membership. Removing a Temple-missing member can record
+a tracker tombstone with WOM writes skipped; removing a WOM-missing member via
+Discord checks Temple absence. The existing applied events include `Providers`;
+Discord responses distinguish request outcomes from observations.

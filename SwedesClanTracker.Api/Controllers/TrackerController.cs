@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -66,6 +67,8 @@ public class TrackerController(TrackerDbContext db, ITrackerSyncService syncServ
     [HttpPost("players/{id:int}/manual-pets")]
     public async Task<IActionResult> SetManualPets(int id, [FromBody] SetManualPetRequest req, CancellationToken ct)
     {
+        if (req.Count is < 0) return BadRequest("Pet count must be nonnegative or null.");
+
         var p = await db.Players.FirstOrDefaultAsync(x => x.Id == id, ct);
         if (p is null) return NotFound();
         p.ManualPetOverride = req.Count;
@@ -73,12 +76,14 @@ public class TrackerController(TrackerDbContext db, ITrackerSyncService syncServ
         return Ok();
     }
 
+    // Legacy response name: this process reconciles the roster and counts the plan.
+    // TrackerWorker enqueues its own roster plan on a separate pass.
     [HttpPost("sync/run-once")]
     public async Task<IActionResult> RunSync(CancellationToken ct)
     {
-        var queued = await syncService.SyncRosterAndQueueAsync(ct);
-        return Ok(new { queued = queued.Count });
+        var plannedPlayerIds = await syncService.SyncRosterAndQueueAsync(ct);
+        return Ok(new { queued = plannedPlayerIds.Count });
     }
 }
 
-public record SetManualPetRequest(int? Count);
+public record SetManualPetRequest([property: JsonRequired] int? Count);

@@ -245,6 +245,7 @@ function New-TestFixture {
 
     Copy-Item -LiteralPath (Join-Path $script:RepoRoot "scripts\windows\pi\deploy-pi-stack.ps1") -Destination (Join-Path $pi "deploy-pi-stack.ps1")
     Copy-Item -LiteralPath (Join-Path $script:RepoRoot "scripts\windows\pi\discord\set-pi-discord-config.ps1") -Destination (Join-Path $discord "set-pi-discord-config.ps1")
+    Copy-Item -LiteralPath (Join-Path $script:RepoRoot "scripts\windows\pi\discord\discord-profile-common.ps1") -Destination (Join-Path $discord "discord-profile-common.ps1")
     Copy-Item -LiteralPath (Join-Path $script:RepoRoot "scripts\windows\pi\discord\set-pi-discord-profile.ps1") -Destination (Join-Path $discord "set-pi-discord-profile.ps1")
     Copy-Item -LiteralPath (Join-Path $script:RepoRoot "scripts\windows\pi\discord\switch-pi-discord-real.ps1") -Destination (Join-Path $discord "switch-pi-discord-real.ps1")
     Copy-Item -LiteralPath (Join-Path $script:RepoRoot "scripts\windows\pi\discord\switch-pi-discord-temporary.ps1") -Destination (Join-Path $discord "switch-pi-discord-temporary.ps1")
@@ -263,7 +264,17 @@ function New-TestFixture {
     Write-Utf8NoBom -Path (Join-Path $root "SwedesClanTracker.Api\SwedesClanTracker.Api.csproj") -Content "mock"
     Write-Utf8NoBom -Path (Join-Path $root "SwedesClanTracker.Worker\SwedesClanTracker.Worker.csproj") -Content "mock"
     Write-Utf8NoBom -Path (Join-Path $root "swedesclantracker-frontend\package-lock.json") -Content "{}"
-    Write-Utf8NoBom -Path (Join-Path $root "swedesclantracker-frontend\dist\index.html") -Content "mock frontend"
+    Copy-Item -LiteralPath (Join-Path $script:RepoRoot "scripts\windows\pi\deploy-pi-frontend.ps1") -Destination $pi
+    Copy-Item -LiteralPath (Join-Path $script:RepoRoot "scripts\windows\pi\publish-common.ps1") -Destination $pi
+    $verifier = "swedesclantracker-frontend\scripts\assert-production-bundle.mjs"
+    New-Item -ItemType Directory -Force -Path (Join-Path $root "swedesclantracker-frontend\scripts") | Out-Null
+    Copy-Item -LiteralPath (Join-Path $script:RepoRoot $verifier) -Destination (Join-Path $root $verifier)
+    foreach ($bundle in "swedesclantracker-frontend\dist", "deploy\pi\frontend") {
+        $base = Join-Path $root $bundle
+        New-Item -ItemType Directory -Force -Path (Join-Path $base "assets") | Out-Null
+        Write-Utf8NoBom -Path (Join-Path $base "index.html") -Content "mock frontend"
+        Write-Utf8NoBom -Path (Join-Path $base "assets\index-AbCd1234.js") -Content 'fetch("/api/status")'
+    }
 
     $existingEnv = @(
         "# preserved comment",
@@ -275,7 +286,7 @@ function New-TestFixture {
         "DiscordBot__GuildId=222",
         "DiscordBot__ChannelId=333",
         "DiscordBot__PetHiscoresChannelId=444",
-        "DiscordBot__RankRoleIds__Officer=901"
+        "DiscordBot__RankRoleIds__Captain=901"
     ) -join "`n"
 
     $profiles = @{
@@ -450,6 +461,40 @@ Invoke-Case "default deployment publishes all and verifies health" {
     finally { Remove-TestFixture $fixture }
 }
 
+foreach ($entry in "stack", "frontend") {
+    foreach ($useExisting in $false, $true) {
+        Invoke-Case "Reject development artifacts before publishing $entry (prebuilt=$useExisting)" {
+            $fixture = New-TestFixture
+            try {
+                $options = @(
+                    "-HostOrIp", "mock-pi", "-User", "mock-user", "-KeyPath", $fixture.Key, "-KnownHostsPath", $fixture.KnownHosts,
+                    "-RepoRoot", $fixture.Root, "-NoPause", "-SkipVerify", "-Confirm:$false"
+                )
+                $staged = Join-Path $fixture.DeployOutput "frontend"
+                if ($useExisting) {
+                    $options += if ($entry -eq "stack") { "-SkipPublish" } else { "-SkipBuild" }
+                    Write-Utf8NoBom -Path (Join-Path $staged "index.html") -Content "operator-console-gate3-fixture"
+                }
+                else {
+                    $chunks = Join-Path $fixture.Root "swedesclantracker-frontend\dist\assets\chunks"
+                    New-Item -ItemType Directory -Path $chunks | Out-Null
+                    Write-Utf8NoBom -Path (Join-Path $chunks "page-AbCd1234.js") -Content "https://sct-dev-proxy.invalid:5166"
+                }
+                $result = Invoke-IsolatedScript -Fixture $fixture -RelativeScript "scripts\windows\pi\deploy-pi-$entry.ps1" -Arguments $options
+                Assert-Equal -Actual $result.ExitCode -Expected 1 -Message "Bad bundle accepted"
+                Assert-Contains -Value ($result.StdOut + $result.StdErr) -Needle "Production bundle" -Message "Verifier not reached"
+                Assert-Equal -Actual @(Read-TestCalls $fixture | Where-Object Kind -ne "result").Count -Expected 0 -Message "Remote call made for an invalid artifact"
+                if (-not $useExisting) {
+                    Assert-Equal -Actual (Get-Content -Raw (Join-Path $staged "index.html")) -Expected "mock frontend" -Message "Previous output replaced"
+                    Assert-True -Condition (-not (Test-Path (Join-Path $staged "assets\chunks"))) -Message "Rejected files copied"
+                    Assert-Equal -Actual @(Read-ExternalLog $fixture | Where-Object { $_ -match "dotnet" }).Count -Expected 0 -Message "Backend published before verification"
+                }
+            }
+            finally { Remove-TestFixture $fixture }
+        }
+    }
+}
+
 Invoke-Case "BackendOnly skips frontend while retaining restart" {
     $fixture = New-TestFixture
     try {
@@ -581,7 +626,7 @@ Invoke-Case "Discord config default and NoRestart branches preserve UTF8 and fai
         $default = Invoke-IsolatedScript -Fixture $fixture -RelativeScript "scripts\windows\pi\discord\set-pi-discord-config.ps1" -Arguments $commonArguments
         Assert-Equal -Actual $default.ExitCode -Expected 0 -Message "Default Discord config update should succeed: $($default.StdOut) $($default.StdErr)"
         $defaultCalls = Read-TestCalls $fixture
-        $defaultApply = @($defaultCalls | Where-Object Kind -eq "ssh" | Select-Object -Last 1).Data.RemoteCommand
+        $defaultApply = @($defaultCalls | Where-Object { $_.Kind -eq "ssh" -and $_.Data.RemoteCommand -match "install -m 0600" } | Select-Object -Last 1).Data.RemoteCommand
         Assert-Contains -Value $defaultApply -Needle "set -e" -Message "Default Discord config update must fail fast"
         Assert-Contains -Value $defaultApply -Needle "systemctl stop swedesclantracker-worker" -Message "Default Discord config must stop Worker"
         Assert-Contains -Value $defaultApply -Needle "systemctl start swedesclantracker-worker" -Message "Default Discord config must restart Worker"
@@ -590,11 +635,11 @@ Invoke-Case "Discord config default and NoRestart branches preserve UTF8 and fai
         $uploadedBytes = [Convert]::FromBase64String($uploaded)
         Assert-True -Condition (-not ($uploadedBytes.Length -ge 3 -and $uploadedBytes[0] -eq 0xEF -and $uploadedBytes[1] -eq 0xBB -and $uploadedBytes[2] -eq 0xBF)) -Message "worker.env upload must not contain a UTF8 BOM"
         Assert-Contains -Value ([Text.Encoding]::UTF8.GetString($uploadedBytes)) -Needle "Ångström" -Message "worker.env upload must preserve Swedish UTF8"
-        Assert-Contains -Value ([Text.Encoding]::UTF8.GetString($uploadedBytes)) -Needle "DiscordBot__RankRoleIds__Officer=901" -Message "Omitted rank-role input must preserve existing rank keys"
+        Assert-Contains -Value ([Text.Encoding]::UTF8.GetString($uploadedBytes)) -Needle "DiscordBot__RankRoleIds__Captain=901" -Message "Omitted rank-role input must preserve existing rank keys"
 
         $noRestart = Invoke-IsolatedScript -Fixture $fixture -RelativeScript "scripts\windows\pi\discord\set-pi-discord-config.ps1" -Arguments ($commonArguments + "-NoRestart")
         Assert-Equal -Actual $noRestart.ExitCode -Expected 0 -Message "NoRestart Discord config update should succeed"
-        $noRestartApply = @((Read-TestCalls $fixture) | Where-Object Kind -eq "ssh" | Select-Object -Last 1).Data.RemoteCommand
+        $noRestartApply = @((Read-TestCalls $fixture) | Where-Object { $_.Kind -eq "ssh" -and $_.Data.RemoteCommand -match "install -m 0600" } | Select-Object -Last 1).Data.RemoteCommand
         Assert-Contains -Value $noRestartApply -Needle "set -e" -Message "NoRestart Discord config update must fail fast"
         Assert-NotContains -Value $noRestartApply -Needle "systemctl stop" -Message "NoRestart Discord config must not stop Worker"
         Assert-NotContains -Value $noRestartApply -Needle "systemctl start" -Message "NoRestart Discord config must not start Worker"
@@ -631,7 +676,7 @@ Invoke-Case "Discord config WhatIf and apply failure have no false success" {
         Assert-Equal -Actual $whatIf.ExitCode -Expected 0 -Message "Discord config WhatIf should succeed"
         Assert-Equal -Actual @((Read-TestCalls $fixture)).Count -Expected 0 -Message "Discord config WhatIf must not read or upload config"
 
-        $failed = Invoke-IsolatedScript -Fixture $fixture -RelativeScript "scripts\windows\pi\discord\set-pi-discord-config.ps1" -Arguments $arguments -Environment @{ SCT_FAIL_SSH = "1" }
+        $failed = Invoke-IsolatedScript -Fixture $fixture -RelativeScript "scripts\windows\pi\discord\set-pi-discord-config.ps1" -Arguments $arguments -Environment @{ SCT_FAIL_STOP = "1" }
         Assert-Equal -Actual $failed.ExitCode -Expected 1 -Message "Discord config apply failure must propagate"
         $failureResult = (Read-TestCalls $fixture | Where-Object { $_.Kind -eq "result" -and -not $_.Data.Success } | Select-Object -Last 1)
         Assert-True -Condition ($null -ne $failureResult) -Message "Discord config apply failure must be reported"

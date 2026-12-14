@@ -8,39 +8,141 @@ namespace SwedesClanTracker.Core.Tests;
 [Collection("WiseOldManClient")]
 public sealed class WiseOldManClientTests
 {
+    private static int nextWriteGroup = 9000;
+
+    [Theory]
+    [InlineData("Test Player, mEmbeR ")]
+    [InlineData("Test Player,Member\ntest-player,Member")]
+    [InlineData("Test Player,Imp")]
+    [InlineData("Test Player,Kitten")]
+    [InlineData("Test Player,Deputy_Owner")]
+    [InlineData("Test Player,unrecognized")]
+    [InlineData("Test Player,Brassican\nTest_Player,IMP")]
+    [InlineData("Test Player,Commander\ntest_player,Commander")]
+    [InlineData("Test Player,Commander\ntest-player,Member")]
+    [InlineData("Test Player,Commander\ntest\u00a0player,Imp")]
+    [InlineData("Test Player,")]
+    [InlineData("Other,Brassican")]
+    [InlineData(null)]
+    public async Task Direct_batch_role_put_requires_a_unique_current_clan_rank_even_when_cache_is_warm(string? row)
+    {
+        var handler = new RoleWriteHandler(row);
+        using var http = new HttpClient(handler);
+        var wom = new WiseOldManClient(http, CreateConfiguration(Interlocked.Increment(ref nextWriteGroup).ToString(), true));
+        await wom.InvalidateCacheAsync(default);
+        Assert.Equal("Brassican", await wom.GetMemberRoleFreshAsync("Test Player", default));
+
+        var result = await wom.UpdateMemberRoleAsync(" Test_Player ", "Captain", default, invalidateCache: false);
+
+        Assert.False(result.Success);
+        Assert.Null(result.UpdatedRole);
+        Assert.Equal(0, handler.Puts);
+        Assert.Equal(2, handler.Reads);
+    }
+
+    [Theory]
+    [InlineData(" mEmbeR ", "Brassican", true)]
+    [InlineData("Member", "Captain", true)]
+    [InlineData("Member", "Imp", false)]
+    [InlineData("Member", "Member", false)]
+    [InlineData("General", "Member", false)]
+    [InlineData("General", "imp", true)]
+    public async Task Checked_role_write_allows_Member_only_as_a_source_for_a_clan_rank(
+        string current, string target, bool permitted)
+    {
+        var handler = new RoleWriteHandler($"Test Player,{current}");
+        using var http = new HttpClient(handler);
+        var wom = new WiseOldManClient(http, CreateConfiguration(Interlocked.Increment(ref nextWriteGroup).ToString(), true));
+        Assert.Equal("Brassican", await wom.GetMemberRoleFreshAsync("Test Player", default));
+
+        var check = await wom.CheckRoleForUpdateAsync(" Test_Player ", default);
+        Assert.True(check.CanWrite);
+        Assert.Equal(permitted, check.CanWriteTo(target));
+        var result = await check.UpdateAsync(target, default);
+
+        Assert.Equal(permitted, result.Success);
+        Assert.Equal(permitted ? 1 : 0, handler.Puts);
+        Assert.Equal(2, handler.Reads);
+    }
+
+    [Theory]
+    [InlineData(200, """{"role":"iMP","playerId":27}""", false)]
+    [InlineData(200, """{"role":"captain","Role":"member"}""", false)]
+    [InlineData(200, """{"role":null}""", false)]
+    [InlineData(200, """{"role":"caPTain","player":{"displayName":"Alias"}}""", true)]
+    [InlineData(204, "", true)]
+    [InlineData(403, "private-response", false)]
+    public async Task Role_reply_must_not_contradict_the_target_or_leak_provider_errors(int status, string body, bool accepted)
+    {
+        var handler = new RoleWriteHandler(null) { Status = (HttpStatusCode)status, Body = body };
+        using var http = new HttpClient(handler);
+        var wom = new WiseOldManClient(http, CreateConfiguration(Interlocked.Increment(ref nextWriteGroup).ToString(), true));
+        var result = await wom.UpdateMemberRoleAsync(" Test_Player ", "Captain", default);
+
+        Assert.Equal(accepted, result.Success);
+        Assert.Equal(status, result.HttpStatus);
+        Assert.Equal(accepted, result.UpdatedRole is not null);
+        Assert.DoesNotContain("private-response", result.Details);
+        Assert.Equal(1, handler.Reads);
+        Assert.Equal(1, handler.Puts);
+    }
+
+    [Fact]
+    public async Task Superseded_roster_cannot_authorize_a_delayed_or_replayed_write()
+    {
+        var handler = new RoleWriteHandler("Test Player,Member");
+        using var http = new HttpClient(handler);
+        var wom = new WiseOldManClient(http, CreateConfiguration(Interlocked.Increment(ref nextWriteGroup).ToString(), true));
+        var check = await wom.CheckRoleForUpdateAsync(" Test_Player ", default);
+        Assert.True(check.CanWrite);
+        Assert.Equal("Member", await wom.GetMemberRoleFreshAsync("Test Player", default));
+        Assert.False((await check.UpdateAsync("Captain", default)).Success);
+        Assert.False((await check.UpdateAsync("Captain", default)).Success);
+        Assert.Equal(0, handler.Puts);
+    }
+
+    private sealed class RoleWriteHandler(string? row) : HttpMessageHandler
+    {
+        public HttpStatusCode Status { get; init; } = HttpStatusCode.OK;
+        public string Body { get; init; } = "{}";
+        public int Reads { get; private set; }
+        public int Puts { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            if (request.Method == HttpMethod.Get)
+            {
+                var current = ++Reads == 1 ? "Test Player,Brassican" : row;
+                return Task.FromResult(current is null ? CreateRateLimitedResponse() : CreateCsvResponse("Player,Role\n" + current));
+            }
+            Assert.Equal(HttpMethod.Put, request.Method);
+            Puts++;
+            return Task.FromResult(new HttpResponseMessage(Status) { Content = new StringContent(Body) });
+        }
+    }
+
     [Fact]
     public async Task Successful_role_put_cannot_be_overwritten_by_an_inflight_stale_csv_fetch()
     {
-        var handler = new CacheContendingHandler();
+        var handler = new CacheContendingHandler { PauseWrite = true };
         using var httpClient = new HttpClient(handler);
-        var configuration = new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?>
-            {
-                ["WiseOldMan:GroupId"] = "123",
-                ["WiseOldMan:VerificationCode"] = "test-code"
-            })
-            .Build();
-        var client = new WiseOldManClient(httpClient, configuration);
-
-        await client.InvalidateCacheAsync(CancellationToken.None);
-        using var csvCts = new CancellationTokenSource();
-        var csvFetch = client.GetMemberRolesAsync(csvCts.Token);
-        await handler.CsvFetchStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
-
-        using var putCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
-        var result = await client.UpdateMemberRoleAsync("Gynofobi", "Officer", putCts.Token);
+        var client = new WiseOldManClient(httpClient, CreateConfiguration("123", true));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var write = client.UpdateMemberRoleAsync("Gynofobi", "Commander", timeout.Token);
+        await handler.PutStarted.Task.WaitAsync(timeout.Token);
+        var csvFetch = client.GetMemberRoleFreshAsync("Gynofobi", timeout.Token);
+        await handler.CsvFetchStarted.Task.WaitAsync(timeout.Token);
+        handler.ReleasePut.TrySetResult(true);
+        var result = await write;
 
         Assert.True(result.Success);
         Assert.Equal(200, result.HttpStatus);
         Assert.Equal(1, handler.PutCalls);
 
         handler.ReleaseCsv.TrySetResult(true);
-        await csvFetch;
-
-        var roleAfterMutation = await client.GetMemberRoleAsync("Gynofobi", CancellationToken.None);
-
-        Assert.Equal("commander", roleAfterMutation);
-        Assert.Equal(2, handler.CsvCalls);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => csvFetch);
+        Assert.Equal("commander", await client.GetMemberRoleAsync("Gynofobi", default));
+        Assert.Equal(3, handler.CsvCalls);
     }
 
     [Fact]
@@ -184,6 +286,26 @@ public sealed class WiseOldManClientTests
             () => client.GetMemberRoleFreshAsync("Gynofobi", CancellationToken.None));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Roster_invalidated_while_reading_cannot_confirm_membership(bool forceFresh)
+    {
+        var handler = new CacheContendingHandler();
+        using var http = new HttpClient(handler);
+        var wom = new WiseOldManClient(http, CreateConfiguration(forceFresh ? "821" : "822", false));
+        Task observation = forceFresh
+            ? wom.GetMemberRoleFreshAsync("Example", default)
+            : wom.IsMemberForReconciliationAsync("Example", default);
+
+        await handler.CsvFetchStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await wom.InvalidateCacheAsync(default);
+        handler.ReleaseCsv.TrySetResult(true);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => observation);
+        Assert.True(await wom.IsMemberForReconciliationAsync("Gynofobi", default));
+        Assert.Equal(2, handler.CsvCalls);
+    }
+
     private sealed class CacheContendingHandler : HttpMessageHandler
     {
         public TaskCompletionSource<bool> CsvFetchStarted { get; } =
@@ -192,6 +314,9 @@ public sealed class WiseOldManClientTests
         public TaskCompletionSource<bool> ReleaseCsv { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        public bool PauseWrite { get; init; }
+        public TaskCompletionSource<bool> PutStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<bool> ReleasePut { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int PutCalls { get; private set; }
         public int CsvCalls { get; private set; }
 
@@ -202,7 +327,8 @@ public sealed class WiseOldManClientTests
             if (request.Method == HttpMethod.Get)
             {
                 CsvCalls++;
-                if (CsvCalls == 1)
+                if (PauseWrite && CsvCalls == 1) return CreateCsvResponse("Player,Role\nGynofobi,Brassican");
+                if (CsvCalls == (PauseWrite ? 2 : 1))
                 {
                     CsvFetchStarted.TrySetResult(true);
                     await ReleaseCsv.Task.WaitAsync(cancellationToken);
@@ -221,9 +347,11 @@ public sealed class WiseOldManClientTests
             if (request.Method == HttpMethod.Put)
             {
                 PutCalls++;
+                PutStarted.TrySetResult(true);
+                if (PauseWrite) await ReleasePut.Task.WaitAsync(cancellationToken);
                 return new HttpResponseMessage(HttpStatusCode.OK)
                 {
-                    Content = new StringContent("{\"role\":\"officer\"}")
+                    Content = new StringContent("{\"role\":\"commander\"}")
                 };
             }
 

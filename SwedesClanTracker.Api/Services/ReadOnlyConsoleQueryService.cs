@@ -1,4 +1,3 @@
-using System.Data.Common;
 using System.Globalization;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
@@ -13,6 +12,7 @@ namespace SwedesClanTracker.Api.Services;
 /// </summary>
 public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfiguration configuration)
 {
+    private const int MaxActivityWindow = 300;
     private static readonly string[] ReviewEventTypes =
     [
         "TEMPLE_MISSING_ACTION_REQUIRED",
@@ -34,7 +34,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
     public async Task<ConsoleOverviewResponse> GetOverviewAsync(CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
-        var health = await BuildHealthAsync(now, ct);
+        var health = (await TrackerHealth.ReadAsync(db, configuration, now, ct)).Health;
         var cases = await BuildReviewCasesAsync(now, ct);
         var activeCases = cases.Where(x => x.State is not "superseded" && x.State is not "ignored").ToArray();
 
@@ -45,8 +45,8 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             .ThenBy(x => x.Label, StringComparer.OrdinalIgnoreCase)
             .ToArray();
 
-        var attention = await BuildAttentionAsync(cases, now, ct);
-        var recentChanges = await GetRecentChangesAsync(now, 8, ct);
+        var attention = BuildAttention(cases, health.RosterSync);
+        var recentChanges = await GetRecentChangesAsync(8, ct);
         return new ConsoleOverviewResponse(now, health, openWork, attention, recentChanges);
     }
 
@@ -82,12 +82,15 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             query = query.Where(x => x.CurrentRank == rankValue || x.EligibleRank == rankValue);
         }
 
-        var pendingPromotionIds = await db.PromotionCandidates
+        var pending = await db.PromotionCandidates
             .AsNoTracking()
             .Where(x => x.Status == PromotionStatus.PENDING)
-            .Select(x => x.PlayerId)
+            .Select(x => new { x.PlayerId, x.Player.Username })
             .Distinct()
             .ToListAsync(ct);
+        var reserved = await MergeReviewPolicy.GetPromotionReservationsAsync(
+            db, pending.Select(x => (x.PlayerId, x.Username)), ct);
+        var pendingPromotionIds = pending.Where(x => !reserved.ContainsKey(x.PlayerId)).Select(x => x.PlayerId).ToArray();
 
         var mismatchIds = await db.LifecycleEvents
             .AsNoTracking()
@@ -110,7 +113,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
 
         var staleIds = await db.Players
             .AsNoTracking()
-            .Where(x => !x.LastSynced.HasValue || x.LastSynced < now.AddHours(-24))
+            .Where(x => x.Status != PlayerStatus.REMOVED_CONFIRMED && (!x.LastSynced.HasValue || x.LastSynced < now.AddHours(-24)))
             .Select(x => x.Id)
             .ToListAsync(ct);
 
@@ -206,13 +209,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             .Select(x => new ConsoleOpenCaseResponse(x.CaseId, x.Family, x.State, x.Summary, x.OpenedAt))
             .ToArray();
 
-        var events = await db.LifecycleEvents
-            .AsNoTracking()
-            .Where(x => x.PlayerId == playerId && x.EventType != AppStatusConstants.EventType)
-            .OrderByDescending(x => x.CreatedAt)
-            .ThenByDescending(x => x.Id)
-            .Take(40)
-            .ToListAsync(ct);
+        var events = await ActivitySubject.PlayerHistoryAsync(db, player.Id, player.Username, 40, ct);
 
         var lifecycle = events.Select(x => ToLifecycleEvent(x, player.Username, cases)).ToArray();
         return new ConsoleProfileResponse(
@@ -289,10 +286,9 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         if (item is null) return null;
 
         var suppressedSignals = item.SupersededCases
-            .Select(x => $"{x.Family} work for {x.Subject} is superseded by this case.")
-            .Concat(item.RelatedCases
-                .Where(x => x.Relationship is "suppressed" or "superseded")
-                .Select(x => $"{x.Family} signal for {x.Subject} is {x.Relationship}."))
+            .Select(x => x.Family == "promotion"
+                ? $"Promotion for {x.Subject} is paused by this rename review."
+                : $"{x.Family} work for {x.Subject} is superseded by this case.")
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
 
@@ -316,7 +312,9 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         {
             var metadata = ReadMetadata(x.MetadataJson);
             var family = x.EventType == "WOM_ONLY_IGNORED" ? "wom-only" : "wom-rank-mismatch";
-            var subject = Pick(metadata, "Username", "Player") ?? "Unknown subject";
+            var subject = ActivitySubject.TryReadWomOnly(x.EventType, x.MetadataJson, out var name)
+                ? name ?? "Unknown subject"
+                : Pick(metadata, "Username", "Player") ?? "Unknown subject";
             var action = new ConsoleActionDescriptorResponse(
                 "resume",
                 "Resume tracking",
@@ -347,34 +345,30 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         string? source,
         string? correlationId,
         int take,
-        CancellationToken ct)
+        CancellationToken ct,
+        DateTimeOffset? before = null)
     {
         var now = DateTimeOffset.UtcNow;
-        take = Math.Clamp(take <= 0 ? 100 : take, 1, 300);
+        take = Math.Clamp(take <= 0 ? 100 : take, 1, MaxActivityWindow);
         var query = db.LifecycleEvents.AsNoTracking().Where(x => x.EventType != AppStatusConstants.EventType);
         if (!string.IsNullOrWhiteSpace(eventType)) query = query.Where(x => x.EventType == eventType.Trim());
         if (!string.IsNullOrWhiteSpace(status)) query = query.Where(x => x.Status == status.Trim());
-        if (from.HasValue) query = query.Where(x => x.CreatedAt >= from.Value);
-        if (to.HasValue) query = query.Where(x => x.CreatedAt <= to.Value);
+        // PostgreSQL timestamptz parameters must use offset zero. Preserve existing
+        // inclusive timestamp bounds; the date picker sends its next midnight separately.
+        if (from?.ToUniversalTime() is { } start) query = query.Where(x => x.CreatedAt >= start);
+        if (to?.ToUniversalTime() is { } end) query = query.Where(x => x.CreatedAt <= end);
+        if (before?.ToUniversalTime() is { } exclusiveEnd) query = query.Where(x => x.CreatedAt < exclusiveEnd);
 
         var events = await query
             .OrderByDescending(x => x.CreatedAt)
             .ThenByDescending(x => x.Id)
-            .Take(take)
+            .Take(take + 1)
             .ToListAsync(ct);
 
-        var playerIds = events.Select(x => x.PlayerId).Distinct().ToArray();
-        var players = await db.Players
-            .AsNoTracking()
-            .Where(x => playerIds.Contains(x.Id))
-            .ToDictionaryAsync(x => x.Id, ct);
-        var candidates = await GetPromotionCandidatesAsync(events, ct);
-
-        var projected = events
-            .Select(x => ToActivityEvent(
-                x,
-                players.TryGetValue(x.PlayerId, out var player) ? player.Username : null,
-                candidates.TryGetValue(GetCandidateId(ReadMetadata(x.MetadataJson)) ?? 0, out var candidate) ? candidate : null))
+        var hasEarlierEvents = events.Count > take;
+        if (hasEarlierEvents) events.RemoveAt(take);
+        var activity = await ProjectActivityAsync(events, to.HasValue || before.HasValue, ct);
+        var projected = activity
             .Where(x => string.IsNullOrWhiteSpace(source) || string.Equals(x.Source, source.Trim(), StringComparison.OrdinalIgnoreCase))
             .Where(x => string.IsNullOrWhiteSpace(correlationId) || string.Equals(x.CorrelationId, correlationId.Trim(), StringComparison.OrdinalIgnoreCase))
             .Where(x => string.IsNullOrWhiteSpace(player) ||
@@ -397,180 +391,58 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             .OrderBy(x => x)
             .ToListAsync(ct);
 
-        return new ConsoleActivityResponse(now, projected.Length, eventTypes, statuses, projected);
+        return new ConsoleActivityResponse(now, projected.Length, eventTypes, statuses, projected)
+        {
+            WindowSize = events.Count,
+            HasEarlierEvents = hasEarlierEvents
+        };
     }
 
     public async Task<ConsoleSystemResponse> GetSystemAsync(CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
-        var health = await BuildHealthAsync(now, ct);
-        var checks = new List<ConsoleSystemCheckResponse>
-        {
+        var (health, checks) = await TrackerHealth.ReadAsync(db, configuration, now, ct, diagnosticsOnly: true);
+        return new ConsoleSystemResponse(now, health,
+        [
             new("API", health.Api.State, health.Api.Detail, health.Api.ObservedAt),
             new("Worker", health.Worker.State, health.Worker.Detail, health.Worker.ObservedAt),
+            new("Discord", health.Discord.State, health.Discord.Detail, health.Discord.ObservedAt),
             new("PostgreSQL", health.Database.State, health.Database.Detail, health.Database.ObservedAt),
             new("Latest sync", health.LatestSync.State, health.LatestSync.Detail, health.LatestSync.ObservedAt),
+            new("Roster sync", health.RosterSync.State, health.RosterSync.Detail, null),
             new("Readiness", health.Readiness.State, health.Readiness.Detail, now)
-        };
-
-        var configurationChecks = new[]
-        {
-            ConfigurationCheck("TempleOsrs:ApiKey", "Temple API key", required: true),
-            ConfigurationCheck("TempleOsrs:GroupId", "Temple group id", required: true),
-            ConfigurationCheck("WiseOldMan:VerificationCode", "Wise Old Man verification code", required: true),
-            ConfigurationCheck("WiseOldMan:GroupId", "Wise Old Man group id", required: true)
-        };
-
-        return new ConsoleSystemResponse(now, health, checks, configurationChecks);
+        ], checks);
     }
 
-    private async Task<ConsoleHealthSummaryResponse> BuildHealthAsync(DateTimeOffset now, CancellationToken ct)
+    private static IReadOnlyList<ConsoleAttentionResponse> BuildAttention(
+        IReadOnlyList<ReviewCaseData> cases, ConsoleRosterSyncResponse roster)
     {
-        var latestSync = await db.Players
-            .AsNoTracking()
-            .Where(x => x.LastSynced.HasValue)
-            .OrderByDescending(x => x.LastSynced)
-            .Select(x => new { x.Username, x.LastSynced })
-            .FirstOrDefaultAsync(ct);
+        var stale = roster.StaleCount!.Value;
 
-        var workerStatus = await db.LifecycleEvents
-            .AsNoTracking()
-            .Where(x => x.EventType == AppStatusConstants.EventType && x.Status == "OPEN")
-            .OrderByDescending(x => x.CreatedAt)
-            .Take(50)
-            .ToListAsync(ct);
-        var worker = workerStatus
-            .Select(x => new { Event = x, Metadata = ReadMetadata(x.MetadataJson) })
-            .Where(x => !string.Equals(Pick(x.Metadata, "Component"), "API", StringComparison.OrdinalIgnoreCase))
-            .OrderByDescending(x => TryParseDate(Pick(x.Metadata, "HeartbeatAt")) ?? x.Event.CreatedAt)
-            .FirstOrDefault();
-
-        var workerHeartbeat = worker is null ? null : TryParseDate(Pick(worker.Metadata, "HeartbeatAt"));
-        var workerAge = workerHeartbeat.HasValue ? Math.Max(0, (int)(now - workerHeartbeat.Value).TotalSeconds) : (int?)null;
-        var workerState = worker is null
-            ? "unknown"
-            : workerAge > 600
-                ? "offline"
-                : workerAge > 120
-                    ? "stale"
-                    : Pick(worker.Metadata, "State")?.ToLowerInvariant() switch
-                    {
-                        var value when value?.Contains("error", StringComparison.OrdinalIgnoreCase) == true => "offline",
-                        var value when value?.Contains("work", StringComparison.OrdinalIgnoreCase) == true => "working",
-                        var value when value?.Contains("sync", StringComparison.OrdinalIgnoreCase) == true => "syncing",
-                        _ => "healthy"
-                    };
-
-        var workerDetail = worker is null
-            ? "No worker heartbeat is available."
-            : $"{Pick(worker.Metadata, "State") ?? "Unknown"}; heartbeat {FormatTimestamp(workerHeartbeat ?? worker.Event.CreatedAt)}.";
-        var latestSyncState = latestSync?.LastSynced is null
-            ? "unavailable"
-            : latestSync.LastSynced < now.AddHours(-24) ? "stale" : "healthy";
-        var latestSyncDetail = latestSync?.LastSynced is { } syncAt
-            ? $"{latestSync.Username} at {FormatTimestamp(syncAt)}."
-            : "No player sync timestamp is available.";
-
-        var databaseState = "healthy";
-        var databaseDetail = "Database query completed.";
-        try
-        {
-            if (!await db.Database.CanConnectAsync(ct))
-            {
-                databaseState = "unavailable";
-                databaseDetail = "Database reachability check returned unavailable.";
-            }
-        }
-        catch (Exception ex) when (ex is DbException or InvalidOperationException)
-        {
-            databaseState = "unavailable";
-            databaseDetail = $"Database reachability check failed: {ex.GetType().Name}.";
-        }
-
-        var readiness = BuildReadinessSummary();
-        var overall = new[] { workerState, latestSyncState, databaseState, readiness.State }
-            .Any(x => x is "offline" or "unavailable")
-            ? "warning"
-            : new[] { workerState, latestSyncState, readiness.State }.Any(x => x is "stale" or "unknown" or "missing")
-                ? "warning"
-                : "healthy";
-
-        return new ConsoleHealthSummaryResponse(
-            overall,
-            new ConsoleHealthComponentResponse("healthy", "Authenticated API is responding.", now, null),
-            new ConsoleHealthComponentResponse(workerState, workerDetail, workerHeartbeat ?? worker?.Event.CreatedAt, Pick(worker?.Metadata ?? new Dictionary<string, string>(), "Details.Username", "Username", "Player")),
-            new ConsoleHealthComponentResponse(databaseState, databaseDetail, now, null),
-            new ConsoleHealthComponentResponse(latestSyncState, latestSyncDetail, latestSync?.LastSynced, latestSync?.Username),
-            readiness);
-    }
-
-    private ConsoleReadinessSummaryResponse BuildReadinessSummary()
-    {
-        var checks = new[]
-        {
-            configuration["TempleOsrs:ApiKey"],
-            configuration["TempleOsrs:GroupId"],
-            configuration["WiseOldMan:VerificationCode"],
-            configuration["WiseOldMan:GroupId"]
-        };
-        var configured = checks.Count(x => !string.IsNullOrWhiteSpace(x));
-        var state = configured == checks.Length ? "configured" : configured == 0 ? "unavailable" : "unknown";
-        var detail = configured == checks.Length
-            ? "Required client configuration keys are present; external reachability is observed by the Worker."
-            : $"{configured} of {checks.Length} required configuration values are present. Secret values are not exposed.";
-        return new ConsoleReadinessSummaryResponse(state, detail, configured, checks.Length);
-    }
-
-    private ConsoleConfigurationCheckResponse ConfigurationCheck(string key, string label, bool required)
-    {
-        var configured = !string.IsNullOrWhiteSpace(configuration[key]);
-        return new ConsoleConfigurationCheckResponse(
-            key,
-            configured ? "configured" : required ? "unavailable" : "unknown",
-            configured ? $"{label} is configured; value hidden." : $"{label} is not configured.");
-    }
-
-    private async Task<IReadOnlyList<ConsoleAttentionResponse>> BuildAttentionAsync(
-        IReadOnlyList<ReviewCaseData> cases,
-        DateTimeOffset now,
-        CancellationToken ct)
-    {
-        var stale = await db.Players.AsNoTracking()
-            .Where(x => !x.LastSynced.HasValue || x.LastSynced < now.AddHours(-24))
-            .Select(x => new { x.Id, x.LastSynced })
-            .ToListAsync(ct);
         var reviewCases = cases.Where(x => (x.Family is "processing" or "temple-missing" or "wom-missing" or "rename-merge") && x.State != "superseded").ToArray();
         var promotion = cases.Where(x => x.Family == "promotion" && x.State != "superseded").ToArray();
         var mismatch = cases.Where(x => x.Family == "wom-rank-mismatch" && x.State != "superseded").ToArray();
 
         return
         [
-            new ConsoleAttentionResponse("stale", "Stale sync", stale.Count, stale.Select(x => x.LastSynced).Where(x => x.HasValue).MinOrDefault(), stale.Count == 0 ? "success" : "warning", "/members?attention=stale"),
+            new ConsoleAttentionResponse("stale", "Stale sync", stale, roster.OverdueCount > 0 ? roster.OldestSyncAt : null, stale == 0 ? "success" : "warning", "/members?attention=stale"),
             new ConsoleAttentionResponse("review", "Review attention", reviewCases.Length, reviewCases.Select(x => (DateTimeOffset?)x.OpenedAt).MinOrDefault(), reviewCases.Length == 0 ? "success" : "danger", "/reviews?state=open"),
             new ConsoleAttentionResponse("promotion", "Promotion ready", promotion.Length, promotion.Select(x => (DateTimeOffset?)x.OpenedAt).MinOrDefault(), promotion.Length == 0 ? "success" : "warning", "/reviews?family=promotion"),
             new ConsoleAttentionResponse("rank-mismatch", "Rank observations", mismatch.Length, mismatch.Select(x => (DateTimeOffset?)x.OpenedAt).MinOrDefault(), mismatch.Length == 0 ? "success" : "warning", "/reviews?family=wom-rank-mismatch")
         ];
     }
 
-    private async Task<IReadOnlyList<ConsoleRecentChangeResponse>> GetRecentChangesAsync(DateTimeOffset now, int take, CancellationToken ct)
+    private async Task<IReadOnlyList<ConsoleRecentChangeResponse>> GetRecentChangesAsync(int take, CancellationToken ct)
     {
         var events = await db.LifecycleEvents
             .AsNoTracking()
             .Where(x => x.EventType != AppStatusConstants.EventType)
             .OrderByDescending(x => x.CreatedAt)
             .ThenByDescending(x => x.Id)
-            .Take(100)
-            .ToListAsync(ct);
-        var playerIds = events.Select(x => x.PlayerId).Distinct().ToArray();
-        var players = await db.Players.AsNoTracking().Where(x => playerIds.Contains(x.Id)).ToDictionaryAsync(x => x.Id, ct);
-        var candidates = await GetPromotionCandidatesAsync(events, ct);
-        return events
-            .Select(x => ToActivityEvent(
-                x,
-                players.TryGetValue(x.PlayerId, out var player) ? player.Username : null,
-                candidates.TryGetValue(GetCandidateId(ReadMetadata(x.MetadataJson)) ?? 0, out var candidate) ? candidate : null))
-            .OrderByDescending(x => x.OccurredAt)
             .Take(take)
+            .ToListAsync(ct);
+        var activity = await ProjectActivityAsync(events, false, ct);
+        return activity
             .Select(x => new ConsoleRecentChangeResponse(
                 x.EventId,
                 x.EventType,
@@ -593,7 +465,8 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         var byId = players.ToDictionary(x => x.Id);
         var byUsername = players
             .GroupBy(x => UsernameRules.NormalizeUsername(x.Username), StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase);
+            .Where(group => group.Key.Length > 0 && group.Count() == 1)
+            .ToDictionary(group => group.Key, group => group.Single(), StringComparer.OrdinalIgnoreCase);
         var events = await db.LifecycleEvents
             .AsNoTracking()
             .Where(x => x.Status == "OPEN" && (ReviewEventTypes.Contains(x.EventType) || x.EventType == "NEW_PLAYER"))
@@ -608,20 +481,18 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             .OrderByDescending(x => x.CreatedAt)
             .ToListAsync(ct);
 
+        var reservations = await MergeReviewPolicy.GetPromotionReservationsAsync(
+            db, candidates.Select(x => (x.PlayerId, x.Player.Username)), ct);
         var result = new List<ReviewCaseData>();
         foreach (var candidate in candidates)
         {
-            result.Add(CreatePromotionCase(candidate, now));
+            var paused = reservations.TryGetValue(candidate.PlayerId, out var requirementId);
+            result.Add(CreatePromotionCase(candidate, paused, requirementId));
         }
 
-        foreach (var group in events.GroupBy(x => x.EventType, StringComparer.OrdinalIgnoreCase))
+        foreach (var eventRow in CurrentReviewEvents(events))
         {
-            if (group.Key == "NEW_PLAYER") continue;
-            foreach (var lifecycle in group.GroupBy(x => ResolveSubjectKey(x, byId)))
-            {
-                var eventRow = lifecycle.OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id).First();
-                result.Add(CreateLifecycleCase(eventRow, byId, byUsername, openMergeReferences, now));
-            }
+            result.Add(CreateLifecycleCase(eventRow, byId, byUsername, openMergeReferences, now));
         }
 
         foreach (var player in players.Where(x => x.Status == PlayerStatus.NEW_PENDING_REVIEW))
@@ -643,16 +514,17 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         {
             var related = cases.Where(x =>
                 x != merge &&
-                ((x.PlayerId.HasValue && x.PlayerId == merge.PlayerId) ||
-                 IsCaseControlledByMerge(x, merge))).ToArray();
+                (x.Family == "promotion"
+                    ? x.BlockingMergeCaseId == merge.CaseId
+                    : (x.PlayerId.HasValue && x.PlayerId == merge.PlayerId) || IsCaseControlledByMerge(x, merge))).ToArray();
             foreach (var item in related)
             {
                 item.State = "superseded";
                 item.Precedence = "Rename/merge is the controlling identity signal for this player.";
                 item.Actions = [];
-                item.Warnings.Add("Independent missing-roster or WOM-only actions are suppressed while the rename review is open; the underlying evidence is retained.");
-                merge.SupersededCases.Add(new ConsoleRelatedCaseResponse(item.CaseId, item.Family, "superseded", item.Subject));
-                item.RelatedCases.Add(new ConsoleRelatedCaseResponse(merge.CaseId, merge.Family, "superseded", merge.Subject));
+                if (item.Family != "promotion")
+                    item.Warnings.Add("Independent missing-roster or WOM-only actions are suppressed while the rename review is open; the underlying evidence is retained.");
+                LinkSupersededCase(merge, item);
             }
         }
 
@@ -662,8 +534,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             {
                 item.State = "superseded";
                 item.Precedence = "Temple name-change evidence is the controlling review signal.";
-                templeNameChange.SupersededCases.Add(new ConsoleRelatedCaseResponse(item.CaseId, item.Family, "superseded", item.Subject));
-                item.RelatedCases.Add(new ConsoleRelatedCaseResponse(templeNameChange.CaseId, templeNameChange.Family, "superseded", templeNameChange.Subject));
+                LinkSupersededCase(templeNameChange, item);
             }
         }
 
@@ -680,22 +551,28 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         }
     }
 
+    private static void LinkSupersededCase(ReviewCaseData controlling, ReviewCaseData superseded)
+    {
+        controlling.SupersededCases.Add(new(superseded.CaseId, superseded.Family, "superseded", superseded.Subject));
+        superseded.RelatedCases.Add(new(controlling.CaseId, controlling.Family, "controlling", controlling.Subject));
+    }
+
     private static bool IsCaseControlledByMerge(ReviewCaseData item, ReviewCaseData merge)
     {
-        if (item.Family is not ("temple-missing" or "wom-missing" or "wom-only") ||
-            string.IsNullOrWhiteSpace(merge.SuggestedPreviousUsername) && !merge.SuggestedPreviousPlayerId.HasValue)
+        if (item.Family is not ("temple-missing" or "wom-missing" or "wom-only"))
         {
             return false;
         }
 
-        return merge.SuggestedPreviousPlayerId == item.PlayerId ||
-            string.Equals(
-                MergeReviewPolicy.Normalize(merge.SuggestedPreviousUsername),
-                MergeReviewPolicy.Normalize(item.Subject),
-                StringComparison.OrdinalIgnoreCase);
+        // A name-only suggestion and an untracked WOM subject both lack a player ID.
+        if (merge.SuggestedPreviousPlayerId is int previousId && previousId == item.PlayerId) return true;
+
+        var previousName = MergeReviewPolicy.Normalize(merge.SuggestedPreviousUsername);
+        return !string.IsNullOrWhiteSpace(previousName) &&
+               string.Equals(previousName, MergeReviewPolicy.Normalize(item.Subject), StringComparison.OrdinalIgnoreCase);
     }
 
-    private static ReviewCaseData CreatePromotionCase(PromotionCandidate candidate, DateTimeOffset now)
+    private static ReviewCaseData CreatePromotionCase(PromotionCandidate candidate, bool paused, int? requirementId)
     {
         var evidence = new List<ConsoleEvidenceResponse>
         {
@@ -713,19 +590,23 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         return new ReviewCaseData(
             $"promotion:{candidate.Id.ToString(CultureInfo.InvariantCulture)}",
             "promotion",
-            "open",
+            paused ? "superseded" : "open",
             candidate.Player.Username,
             candidate.PlayerId,
             candidate.CreatedAt,
             candidate.CreatedAt,
-            "Promotion candidate is still pending.",
+            paused ? "Promotion paused while the rename review is open." : "Promotion candidate is still pending.",
             "OPEN",
             "promotion-candidate",
             evidence,
             observations,
             warnings,
-            actions,
-            "No durable case version or execution idempotency key exists in the current schema.");
+            paused ? [] : actions,
+            paused ? "Resolve the rename before reviewing this promotion." :
+                "No durable case version or execution idempotency key exists in the current schema.")
+        {
+            BlockingMergeCaseId = requirementId is int id ? $"rename-merge:{id.ToString(CultureInfo.InvariantCulture)}" : null
+        };
     }
 
     private static ReviewCaseData CreateProcessingCase(Player player, DateTimeOffset openedAt, DateTimeOffset now)
@@ -757,12 +638,16 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
     {
         var metadata = ReadMetadata(lifecycle.MetadataJson);
         var family = FamilyForEvent(lifecycle.EventType);
-        var subjectName = Pick(metadata, "NewUsername", "Username", "Player", "NewPlayer") ??
-            (byId.TryGetValue(lifecycle.PlayerId, out var player) ? player.Username : "Unknown subject");
+        var womOnly = ActivitySubject.TryReadWomOnly(lifecycle.EventType, lifecycle.MetadataJson, out var name);
+        var subjectName = womOnly ? name ?? "Unknown subject"
+            : Pick(metadata, "NewUsername", "Username", "Player", "NewPlayer") ??
+              (byId.TryGetValue(lifecycle.PlayerId, out var player) ? player.Username : "Unknown subject");
         int? subjectPlayerId = null;
-        if (lifecycle.EventType == "WOM_ONLY_ACTION_REQUIRED")
+        if (womOnly)
         {
-            if (byUsername.TryGetValue(UsernameRules.NormalizeUsername(subjectName), out var womPlayer))
+            // Preserve a unique current match for review precedence only. History
+            // cannot be attributed retroactively because a name can be reused.
+            if (name != null && byUsername.TryGetValue(UsernameRules.NormalizeUsername(name), out var womPlayer))
             {
                 subjectPlayerId = womPlayer.Id;
             }
@@ -789,7 +674,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
                 observations.Add($"Temple membership review signal is open for {subjectName}.");
                 actions = Actions(
                     ("add-temple", "Add back to Temple and ensure WOM membership", "safe", false),
-                    ("remove-wom-delete", "Remove from WOM and permanently delete the tracker record", "danger", true));
+                    ("remove-wom-delete", "Remove from WOM and mark removed in tracker (history kept)", "danger", true));
                 break;
             case "wom-missing":
                 AddEvidence(evidence, "Temple membership", Pick(metadata, "InTemple", "TempleMembership"), lifecycle.CreatedAt);
@@ -797,7 +682,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
                 observations.Add($"Wise Old Man membership review signal is open for {subjectName}.");
                 actions = Actions(
                     ("reinstate-wom", "Reinstate in WOM", "safe", false),
-                    ("remove-temple-delete", "Remove from Temple and permanently delete the tracker record", "danger", true));
+                    ("remove-temple-delete", "Remove from Temple and mark removed in tracker (history kept)", "danger", true));
                 break;
             case "wom-only":
                 AddEvidence(evidence, "WOM role", Pick(metadata, "ActualWomRole"), lifecycle.CreatedAt);
@@ -934,16 +819,18 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
 
     private static ConsoleLifecycleEventResponse ToLifecycleEvent(LifecycleEvent lifecycle, string username, IReadOnlyList<ReviewCaseData> cases)
     {
-        var metadata = ReadMetadata(lifecycle.MetadataJson);
+        var metadata = ReadActivityMetadata(lifecycle);
         var family = FamilyForEvent(lifecycle.EventType);
         var caseId = cases.FirstOrDefault(x => x.CaseId == CaseIdForEvent(lifecycle, family))?.CaseId;
         var evidence = new List<ConsoleEvidenceResponse>();
         AddEvidence(evidence, "Source", Pick(metadata, "Source", "Channel"), lifecycle.CreatedAt);
-        AddEvidence(evidence, "Observation", ObservationForEvent(lifecycle.EventType, username, metadata), lifecycle.CreatedAt);
+        var history = LifecycleActionHistory.Read(lifecycle.EventType, lifecycle.MetadataJson);
+        AddEvidence(evidence, "Observation", history?.Describe(username) ?? ObservationForEvent(lifecycle.EventType, username), lifecycle.CreatedAt);
+        AddActionEvidence(evidence, history, lifecycle.CreatedAt);
         return new ConsoleLifecycleEventResponse(
             lifecycle.Id.ToString(CultureInfo.InvariantCulture),
             lifecycle.EventType,
-            HumanizeEventType(lifecycle.EventType),
+            history?.Title ?? HumanizeEventType(lifecycle.EventType),
             lifecycle.Status,
             lifecycle.CreatedAt,
             Pick(metadata, "Source", "Channel"),
@@ -952,53 +839,73 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             evidence);
     }
 
-    private async Task<Dictionary<int, PromotionCandidateActivityInfo>> GetPromotionCandidatesAsync(
-        IReadOnlyCollection<LifecycleEvent> events,
-        CancellationToken ct)
-    {
-        var candidateIds = events
-            .Select(x => GetCandidateId(ReadMetadata(x.MetadataJson)))
-            .Where(x => x.HasValue)
-            .Select(x => x!.Value)
-            .Distinct()
-            .ToArray();
-        if (candidateIds.Length == 0) return new Dictionary<int, PromotionCandidateActivityInfo>();
+    // All callers order by CreatedAt DESC, Id DESC. Review detail only exposes
+    // the latest OPEN row for each (type, subject), not every historical signal.
+    private static IEnumerable<LifecycleEvent> CurrentReviewEvents(IEnumerable<LifecycleEvent> newestFirst) =>
+        newestFirst.Where(x => x.Status == "OPEN" && ReviewEventTypes.Contains(x.EventType))
+            .GroupBy(x => x.EventType)
+            .SelectMany(group => group.DistinctBy(ResolveSubjectKey, StringComparer.OrdinalIgnoreCase));
 
-        return await db.PromotionCandidates
-            .AsNoTracking()
-            .Where(x => candidateIds.Contains(x.Id))
-            .Select(x => new PromotionCandidateActivityInfo(
-                x.Id,
-                x.PlayerId,
-                x.Player.Username,
-                x.OldRank,
-                x.NewRank,
-                x.Reason,
-                x.Status.ToString()))
-            .ToDictionaryAsync(x => x.Id, ct);
+    private async Task<ConsoleActivityEventResponse[]> ProjectActivityAsync(
+        List<LifecycleEvent> events, bool hasUpperBound, CancellationToken ct)
+    {
+        var playerIds = events.Select(x => x.PlayerId).Distinct().ToArray();
+        var players = await db.Players.AsNoTracking().Where(x => playerIds.Contains(x.Id))
+            .Select(x => new { x.Id, x.Username }).ToDictionaryAsync(x => x.Id, x => x.Username, ct);
+        var subjects = await ActivitySubject.ResolveAsync(db, events.Select(x =>
+            new ActivitySource(x.Id, x.PlayerId, x.EventType, x.MetadataJson, players.GetValueOrDefault(x.PlayerId))), ct);
+
+        // Only a date ceiling can exclude newer members of the same (type, subject)
+        // group. Look ahead in that case, still bounded. Omit links we can't prove.
+        var reviews = CurrentReviewEvents(events).ToArray();
+        if (hasUpperBound && reviews.Length > 0)
+        {
+            var oldest = reviews.Min(x => x.CreatedAt);
+            var types = reviews.Select(x => x.EventType).Distinct().ToArray();
+            var latest = await db.LifecycleEvents.AsNoTracking()
+                .Where(x => x.Status == "OPEN" && types.Contains(x.EventType) && x.CreatedAt >= oldest &&
+                    (x.EventType == "WOM_ONLY_ACTION_REQUIRED" || playerIds.Contains(x.PlayerId)))
+                .OrderByDescending(x => x.CreatedAt)
+                .ThenByDescending(x => x.Id)
+                .Take(MaxActivityWindow)
+                .ToListAsync(ct);
+            reviews = CurrentReviewEvents(latest).ToArray();
+        }
+
+        var liveIds = reviews.Select(x => x.Id).ToHashSet();
+        return events.Select(x => ToActivityEvent(x, subjects[x.Id], liveIds.Contains(x.Id))).ToArray();
     }
 
-    private static ConsoleActivityEventResponse ToActivityEvent(LifecycleEvent lifecycle, string? username, PromotionCandidateActivityInfo? candidate)
+    private static ConsoleActivityEventResponse ToActivityEvent(
+        LifecycleEvent lifecycle, ActivitySubject subject, bool hasLiveCase)
     {
-        var metadata = ReadMetadata(lifecycle.MetadataJson);
+        var metadata = ReadActivityMetadata(lifecycle);
         var family = FamilyForEvent(lifecycle.EventType);
-        var caseId = family is "unknown" ? null : CaseIdForEvent(lifecycle, family);
-        var actor = Pick(metadata, "HandledBy", "RequestedBy", "User", "IgnoredBy");
-        var observation = ObservationForEvent(lifecycle.EventType, username, metadata, candidate);
+        var caseId = hasLiveCase ? CaseIdForEvent(lifecycle, family) : null;
+        var history = LifecycleActionHistory.Read(lifecycle.EventType, lifecycle.MetadataJson);
+        var actor = history is null ? Pick(metadata, "HandledBy", "RequestedBy", "User", "IgnoredBy") : history.Actor;
+        var name = subject.Name ?? "Unknown subject";
+        var observation = history?.Describe(name) ?? ObservationForEvent(lifecycle.EventType, name);
+
         var evidence = new List<ConsoleEvidenceResponse>
         {
             new("Observation", observation, "observed", lifecycle.CreatedAt),
             new("Source", Pick(metadata, "Source", "Channel"), Pick(metadata, "Source", "Channel") is null ? "unknown" : "observed", lifecycle.CreatedAt)
         };
-        AddActionEvidence(evidence, lifecycle.EventType, metadata, candidate, actor, lifecycle.CreatedAt);
+        AddActionEvidence(evidence, history, lifecycle.CreatedAt);
+        if (lifecycle.EventType == "DISCORD_MARK_RENAME_SUSPECT")
+        {
+            AddEvidence(evidence, "Handled by", actor, lifecycle.CreatedAt);
+            AddEvidence(evidence, "Action", Pick(metadata, "Action"), lifecycle.CreatedAt);
+        }
         return new ConsoleActivityEventResponse(
             lifecycle.Id.ToString(CultureInfo.InvariantCulture),
             lifecycle.EventType,
-            HumanizeEventType(lifecycle.EventType),
+            history?.Title ?? HumanizeEventType(lifecycle.EventType),
             lifecycle.Status,
             lifecycle.CreatedAt,
-            lifecycle.PlayerId > 0 ? lifecycle.PlayerId : null,
-            username,
+            subject.PlayerId,
+            subject.Name,
             Pick(metadata, "Source", "Channel"),
             Pick(metadata, "CorrelationId", "CorrelationID", "TraceId"),
             caseId,
@@ -1006,16 +913,15 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             actor);
     }
 
-    private static string? ResolveSubjectKey(LifecycleEvent lifecycle, IReadOnlyDictionary<int, Player> byId)
+    private static string ResolveSubjectKey(LifecycleEvent lifecycle)
     {
-        var metadata = ReadMetadata(lifecycle.MetadataJson);
         if (lifecycle.EventType == "WOM_ONLY_ACTION_REQUIRED")
         {
-            return UsernameRules.NormalizeUsername(Pick(metadata, "Username", "Player") ?? $"anchor:{lifecycle.PlayerId}");
+            ActivitySubject.TryReadWomOnly(lifecycle.EventType, lifecycle.MetadataJson, out var name);
+            var key = UsernameRules.NormalizeUsername(name ?? "");
+            return key.Length == 0 ? $"event:{lifecycle.Id}" : $"name:{key}";
         }
-        return byId.TryGetValue(lifecycle.PlayerId, out var player)
-            ? $"player:{player.Id}"
-            : $"anchor:{lifecycle.PlayerId}";
+        return $"player:{lifecycle.PlayerId}";
     }
 
     private static string FamilyForEvent(string eventType) => eventType switch
@@ -1043,110 +949,27 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         _ => $"Lifecycle review signal is open for {subject}."
     };
 
-    private static string ObservationForEvent(
-        string eventType,
-        string? username,
-        IReadOnlyDictionary<string, string> metadata,
-        PromotionCandidateActivityInfo? candidate = null)
+    private static string ObservationForEvent(string eventType, string subject) => eventType switch
     {
-        var subject = username ?? Pick(metadata, "Username", "Player", "NewPlayer") ?? "the subject";
-        var actor = Pick(metadata, "HandledBy", "RequestedBy", "User", "IgnoredBy");
-        var actorText = string.IsNullOrWhiteSpace(actor) ? "An operator" : actor;
-        var action = Pick(metadata, "Action") ?? "updated";
-        var previousName = Pick(metadata, "PreviousPlayer", "SuggestedPrevious", "PreviousUsername");
-        var newName = Pick(metadata, "CanonicalPlayer", "NewPlayer", "NewUsername", "Username") ?? subject;
-        var oldRank = candidate?.OldRank ?? Pick(metadata, "OldRank", "PreviousRank", "DbRankBefore");
-        var newRank = candidate?.NewRank ?? Pick(metadata, "AcceptedRank", "NewRank", "RequestedRank", "UpdatedRole", "DbRankAfter", "WomRankAfter");
-        return eventType switch
-        {
-            "NEW_PLAYER" => $"{subject} was recorded as a new player.",
-            "MISSING_IN_ROSTER" => $"{subject} was observed missing from a roster source.",
-            "TEMPLE_MISSING_ACTION_REQUIRED" => $"Temple membership review signal is open for {subject}.",
-            "WOM_MISSING_ACTION_REQUIRED" => $"Wise Old Man membership review signal is open for {subject}.",
-            "WOM_ONLY_ACTION_REQUIRED" => $"{subject} was observed in Wise Old Man data without a tracker record.",
-            "MERGE_ACTION_REQUIRED" => $"Rename/merge review signal is open for {subject}.",
-            "TEMPLE_NAME_CHANGE_REQUIRED" => $"Temple name-change follow-up is open for {subject}.",
-            "WOM_RANK_MISMATCH_REQUIRED" => $"Rank mismatch observation is open for {subject}.",
-            "MERGE_ACTION_APPLIED" => $"{actorText} resolved the rename: {previousName ?? "previous name unavailable"} -> {newName} ({action}).",
-            "TEMPLE_NAME_CHANGE_ACTION_APPLIED" => $"{actorText} handled the Temple name change for {subject}: {previousName ?? "previous name unavailable"} -> {newName} ({action}).",
-            "PROMOTION_DISCORD_ACTION_APPLIED" => $"{actorText} selected promotion action {action} for {subject}{FormatRankTransition(oldRank, newRank)}.",
-            "PROMOTION_DISCORD_RANK_ACTION_APPLIED" => $"{actorText} applied the Discord rank{FormatRankTransition(oldRank, newRank)} for {subject}.",
-            "WOM_RANK_MISMATCH_ACTION_APPLIED" => $"{actorText} resolved the rank mismatch for {subject}: {FormatRankResolution(action, metadata)}.",
-            "WOM_ROLE_UPDATE_APPLIED" => $"{actorText} handled the Wise Old Man role update for {subject}: {FormatRoleResolution(metadata)}.",
-            "TEMPLE_MISSING_ACTION_APPLIED" => $"{actorText} handled the Temple review for {subject}: {action}.",
-            "WOM_MISSING_ACTION_APPLIED" => $"{actorText} handled the Wise Old Man review for {subject}: {action}.",
-            "WOM_ONLY_ACTION_APPLIED" => $"{actorText} handled the Wise Old Man-only review for {subject}: {action}.",
-            _ => HumanizeEventType(eventType)
-        };
-    }
+        "NEW_PLAYER" => $"{subject} was recorded as a new player.",
+        "MISSING_IN_ROSTER" => $"{subject} was observed missing from a roster source.",
+        "TEMPLE_MISSING_ACTION_REQUIRED" => $"Temple membership review signal was recorded for {subject}.",
+        "WOM_MISSING_ACTION_REQUIRED" => $"Wise Old Man membership review signal was recorded for {subject}.",
+        "WOM_ONLY_ACTION_REQUIRED" => $"{subject} was observed in Wise Old Man data without a tracker record.",
+        "MERGE_ACTION_REQUIRED" => $"Rename/merge review signal was recorded for {subject}.",
+        "TEMPLE_NAME_CHANGE_REQUIRED" => $"Temple name-change follow-up was recorded for {subject}.",
+        "WOM_RANK_MISMATCH_REQUIRED" => $"Rank mismatch observation was recorded for {subject}.",
+        _ => HumanizeEventType(eventType)
+    };
 
     private static void AddActionEvidence(
-        List<ConsoleEvidenceResponse> evidence,
-        string eventType,
-        IReadOnlyDictionary<string, string> metadata,
-        PromotionCandidateActivityInfo? candidate,
-        string? actor,
-        DateTimeOffset observedAt)
+        List<ConsoleEvidenceResponse> evidence, LifecycleActionHistory? history, DateTimeOffset observedAt)
     {
-        var isAction = eventType.EndsWith("_ACTION_APPLIED", StringComparison.OrdinalIgnoreCase) ||
-            eventType is "WOM_ROLE_UPDATE_APPLIED" or "DISCORD_MARK_RENAME_SUSPECT";
-        if (!isAction) return;
-
-        AddEvidence(evidence, "Handled by", actor, observedAt);
-        AddEvidence(evidence, "Action", Pick(metadata, "Action"), observedAt);
-
-        if (eventType is "MERGE_ACTION_APPLIED" or "TEMPLE_NAME_CHANGE_ACTION_APPLIED")
-        {
-            AddEvidence(evidence, "Previous name", Pick(metadata, "PreviousPlayer", "SuggestedPrevious", "PreviousUsername"), observedAt);
-            AddEvidence(evidence, "New name", Pick(metadata, "CanonicalPlayer", "NewPlayer", "NewUsername", "Username"), observedAt);
-        }
-
-        if (eventType is "PROMOTION_DISCORD_ACTION_APPLIED" or "PROMOTION_DISCORD_RANK_ACTION_APPLIED")
-        {
-            AddEvidence(evidence, "Previous rank", candidate?.OldRank ?? Pick(metadata, "OldRank", "PreviousRank"), observedAt);
-            AddEvidence(evidence, "Accepted rank", candidate?.NewRank ?? Pick(metadata, "AcceptedRank", "NewRank", "RequestedRank"), observedAt);
-        }
-
-        if (eventType == "WOM_RANK_MISMATCH_ACTION_APPLIED")
-        {
-            AddEvidence(evidence, "Database rank after", Pick(metadata, "DbRankAfter"), observedAt);
-            AddEvidence(evidence, "Wise Old Man rank after", Pick(metadata, "WomRankAfter", "UpdatedRole"), observedAt);
-        }
-
-        if (eventType == "WOM_ROLE_UPDATE_APPLIED")
-        {
-            AddEvidence(evidence, "Requested role", Pick(metadata, "RequestedRole"), observedAt);
-            AddEvidence(evidence, "Accepted role", Pick(metadata, "UpdatedRole"), observedAt);
-        }
-    }
-
-    private static string FormatRankTransition(string? oldRank, string? newRank)
-    {
-        if (string.IsNullOrWhiteSpace(newRank)) return ": accepted rank unavailable";
-        return string.IsNullOrWhiteSpace(oldRank)
-            ? $": accepted rank {newRank}"
-            : $": accepted rank {oldRank} -> {newRank}";
-    }
-
-    private static string FormatRankResolution(string action, IReadOnlyDictionary<string, string> metadata)
-    {
-        var dbAfter = Pick(metadata, "DbRankAfter", "DbRankBefore");
-        var womAfter = Pick(metadata, "WomRankAfter", "UpdatedRole", "ActualWomRole");
-        return action switch
-        {
-            "sync_wom_to_db" => $"accepted database rank {dbAfter ?? "unavailable"}",
-            "sync_db_to_wom" => $"accepted Wise Old Man rank {womAfter ?? "unavailable"}",
-            "ignore" => $"mismatch allowed (database {dbAfter ?? "unavailable"}, WOM {womAfter ?? "unavailable"})",
-            _ => action
-        };
-    }
-
-    private static string FormatRoleResolution(IReadOnlyDictionary<string, string> metadata)
-    {
-        var requested = Pick(metadata, "RequestedRole") ?? "unavailable";
-        var updated = Pick(metadata, "UpdatedRole") ?? "unavailable";
-        var success = string.Equals(Pick(metadata, "Success"), "true", StringComparison.OrdinalIgnoreCase);
-        return success ? $"accepted role {requested} -> {updated}" : $"failed for requested role {requested}";
+        if (history is null) return;
+        AddEvidence(evidence, "Handled by", history.Actor, observedAt);
+        AddEvidence(evidence, "Action", history.Action, observedAt);
+        foreach (var (label, value) in history.Facts)
+            AddEvidence(evidence, label, value, observedAt);
     }
 
     private static string HumanizeEventType(string eventType)
@@ -1166,7 +989,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
     private static string[] AttentionForPlayer(Player player, DateTimeOffset now, bool review, bool promotion, bool mismatch)
     {
         var items = new List<string>();
-        if (!player.LastSynced.HasValue || player.LastSynced < now.AddHours(-24)) items.Add("stale");
+        if (player.Status != PlayerStatus.REMOVED_CONFIRMED && (!player.LastSynced.HasValue || player.LastSynced < now.AddHours(-24))) items.Add("stale");
         if (review) items.Add("review");
         if (promotion) items.Add("promotion");
         if (mismatch) items.Add("rank-mismatch");
@@ -1196,8 +1019,16 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         return null;
     }
 
-    private static int? GetCandidateId(IReadOnlyDictionary<string, string> metadata) =>
-        TryParseInt(Pick(metadata, "CandidateId"));
+    private static Dictionary<string, string> ReadActivityMetadata(LifecycleEvent row)
+    {
+        if (row.EventType == PromotionWomRecovery.ReconciledEvent) return [];
+        if (row.EventType != LifecycleActionHistory.PromotionWriteAttempt) return ReadMetadata(row.MetadataJson);
+        // Action facts come from the journal projection, not free-form response data.
+        return LifecycleMetadataMatcher.TryGetStringProperty(row.MetadataJson, "Source", out var source) &&
+               source is "web" or "web-approve-all" or "discord"
+            ? new() { ["Source"] = source }
+            : [];
+    }
 
     private static Dictionary<string, string> ReadMetadata(string? json)
     {
@@ -1249,18 +1080,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
     private static int? TryParseInt(string? value) =>
         int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var result) ? result : null;
 
-    private static string FormatTimestamp(DateTimeOffset timestamp) => timestamp.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture);
-
     private static string TrimValue(string value) => value.Length <= 512 ? value : value[..512] + "…";
-
-    private sealed record PromotionCandidateActivityInfo(
-        int Id,
-        int PlayerId,
-        string Player,
-        string OldRank,
-        string NewRank,
-        string Reason,
-        string Status);
 
     private sealed class ReviewCaseData(
         string caseId,
@@ -1298,6 +1118,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         public List<ConsoleRelatedCaseResponse> RelatedCases { get; } = [];
         public List<ConsoleRelatedCaseResponse> SupersededCases { get; } = [];
         public string Precedence { get; set; } = precedence;
+        public string? BlockingMergeCaseId { get; init; }
         public int? SuggestedPreviousPlayerId { get; } = suggestedPreviousPlayerId;
         public string? SuggestedPreviousUsername { get; } = suggestedPreviousUsername;
     }

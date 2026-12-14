@@ -14,7 +14,7 @@ using SwedesClanTracker.Core;
 
 namespace SwedesClanTracker.Worker;
 
-public class DiscordPromotionBotWorker(
+public partial class DiscordPromotionBotWorker(
     IServiceScopeFactory scopeFactory,
     IConfiguration configuration,
     IHttpClientFactory httpClientFactory,
@@ -22,8 +22,11 @@ public class DiscordPromotionBotWorker(
     IPlayerUpdateQueue queue,
     AppStatusReporter statusReporter,
     ILogger<DiscordPromotionBotWorker> logger,
-    DiscordPromotionBotWorkerTestHooks? testHooks = null) : BackgroundService
+    DiscordPromotionBotWorkerTestHooks? testHooks = null,
+    TimeProvider? cleanupClock = null,
+    IHostEnvironment? environment = null) : BackgroundService
 {
+    private readonly TimeProvider _cleanupClock = cleanupClock ?? TimeProvider.System;
     private DiscordSocketClient? _client;
     private DiscordBotOptions _options = new();
     private int _discordDeleteDelayMinutes = 5;
@@ -35,6 +38,7 @@ public class DiscordPromotionBotWorker(
         .ToArray();
     private static readonly IReadOnlyList<string> DiscordRankNames = RankRules.AssignableClanRanks;
     private const string RenameSearchOptionValue = "__rename_search__";
+    private const string DiscordRankAuditCommandName = "discord-rank-audit";
     private enum TrackedMessageState
     {
         Found,
@@ -87,6 +91,8 @@ public class DiscordPromotionBotWorker(
     private static readonly string[] AdminHistoryEventTypes =
     [
         "PROMOTION_CANDIDATE_CREATED",
+        LifecycleActionHistory.PromotionWriteAttempt,
+        PromotionWomRecovery.ReconciledEvent,
         "PROMOTION_DISCORD_ACTION_APPLIED",
         "PROMOTION_DISCORD_RANK_ACTION_APPLIED",
         "NEW_PLAYER",
@@ -108,21 +114,19 @@ public class DiscordPromotionBotWorker(
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        _options = configuration.GetSection("DiscordBot").Get<DiscordBotOptions>() ?? new DiscordBotOptions();
+        if (!DiscordBotOptions.TryLoad(configuration, environment?.IsProduction() == true, out _options, out var error))
+        {
+            if (error is null)
+                logger.LogInformation("Discord bot disabled.");
+            else
+                logger.LogWarning("Discord bot not started: {ConfigurationError}", error);
+
+            await statusReporter.ReportAsync("Discord", error is null ? "Disabled" : "Misconfigured",
+                error ?? "Discord bot is disabled.", stoppingToken);
+            return;
+        }
         _discordDeleteDelayMinutes = Math.Max(1, configuration.GetValue<int?>("Tracker:DiscordDeleteDelayMinutes") ?? 5);
         _discordDeleteHardCapMinutes = Math.Max(1, configuration.GetValue<int?>("Tracker:DiscordDeleteHardCapMinutes") ?? 10);
-        if (!_options.Enabled)
-        {
-            await statusReporter.ReportAsync("Discord", "Disabled", "Discord bot is disabled.", stoppingToken);
-            logger.LogInformation("Discord bot disabled.");
-            return;
-        }
-        if (string.IsNullOrWhiteSpace(_options.Token) || _options.ChannelId <= 0)
-        {
-            await statusReporter.ReportAsync("Discord", "Misconfigured", "Discord bot token or channel id is missing.", stoppingToken);
-            logger.LogWarning("Discord bot enabled but Token/ChannelId missing.");
-            return;
-        }
 
         await statusReporter.ReportAsync("Discord", "Starting", "Discord worker is logging in.", stoppingToken);
         _client = new DiscordSocketClient(new DiscordSocketConfig
@@ -199,11 +203,45 @@ public class DiscordPromotionBotWorker(
     }
 
     private async Task<bool> IsMissingReviewCurrentAsync(
-        TrackerDbContext db, ReviewCase review, SocketMessageComponent component)
+        TrackerDbContext db, ReviewCase review, SocketMessageComponent component, MissingProviderOutcomes providers,
+        bool removing = false, DateTimeOffset? templeSighting = null)
     {
-        if (await review.IsCurrentAsync(db, CancellationToken.None)) return true;
-        await RespondToComponentAsync(component, ReviewCases.ChangedDuringRequest, ephemeral: true);
+        if (removing ? await MissingReviewLifecycle.IsObservationCurrentAsync(db, review, CancellationToken.None, templeSighting)
+                     : await review.IsCurrentAsync(db, CancellationToken.None)) return true;
+        await RespondToComponentAsync(component, $"{ReviewCases.ChangedDuringRequest} {providers.Describe()}", ephemeral: true);
         return false;
+    }
+
+    private Task ReportUnresolvedMissingAsync(SocketMessageComponent component, MissingProviderOutcomes providers) =>
+        RespondToComponentAsync(component,
+            $"No review was resolved. {providers.Describe()} Check membership before retrying.", ephemeral: true);
+
+    private async Task<bool> MissingWomConditionMetAsync(
+        IWiseOldManClient client, string username, MissingProviderOutcomes providers, bool add)
+    {
+        // The existing remove path permits an unconfigured WOM write. Add and
+        // reinstate still need acceptance or fresh proof of membership.
+        if (providers.Wom.Request == MissingWrite.Accepted ||
+            (!add && providers.Wom.Request == MissingWrite.SkippedUnconfigured)) return true;
+
+        var member = await ReadFreshWomMembershipAsync(client, username, CancellationToken.None);
+        providers.Wom = providers.Wom.WithMembership(member);
+        return member == add;
+    }
+
+    private async Task<bool?> ReadFreshWomMembershipAsync(IWiseOldManClient client, string username, CancellationToken ct)
+    {
+        try
+        {
+            var groupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
+            if (groupId <= 0) return null;
+            return MissingReviewLifecycle.WomMembership(await client.GetMemberRolesFreshAsync(ct), username);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or WiseOldManRateLimitException
+            or InvalidOperationException or NotSupportedException)
+        {
+            return null;
+        }
     }
 
     private static async Task CloseReviewedEventsAsync(TrackerDbContext db, ReviewCase review, CancellationToken ct)
@@ -257,8 +295,10 @@ public class DiscordPromotionBotWorker(
     private async Task PostPendingPromotionCandidates(CancellationToken ct)
     {
         if (_client is null) return;
-        var channel = _client.GetChannel(_options.ChannelId) as IMessageChannel;
-        if (channel is null) return;
+        var channel = testHooks?.ResolveMessageChannelAsync is null
+            ? _client.GetChannel(_options.ChannelId) as IMessageChannel
+            : await ResolveMessageChannelAsync(_options.ChannelId);
+        if (channel?.Id != _options.ChannelId) return;
 
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
@@ -301,10 +341,7 @@ public class DiscordPromotionBotWorker(
         var reviewCases = pending.Count == 0 ? null : await ReviewCases.ReadAsync(db, ct);
         foreach (var c in pending)
         {
-            var postedEvents = await db.LifecycleEvents
-                .Where(x => x.EventType == "PROMOTION_DISCORD_POSTED" && x.PlayerId == c.PlayerId)
-                .OrderByDescending(x => x.CreatedAt)
-                .ToListAsync(ct);
+            var postedEvents = await ReadPromotionPostsAsync(db.LifecycleEvents, c.PlayerId, c.PlayerName, ct);
             postedEvents = postedEvents
                 .Where(x => MetadataIntEquals(x.MetadataJson, "CandidateId", c.Id))
                 .ToList();
@@ -360,7 +397,7 @@ public class DiscordPromotionBotWorker(
             }
 
             var isMergePending = c.PlayerStatus == PlayerStatus.MERGE_SUGGESTED ||
-                openMergeEvents.Any(x => IsMergeEventRelatedToPlayer(x, c.PlayerId, c.PlayerName));
+                openMergeEvents.Any(x => MergeReviewPolicy.RelatesToPromotion(x, c.PlayerId, c.PlayerName));
             if (isMergePending)
             {
                 if (postedEvent is not null)
@@ -389,6 +426,8 @@ public class DiscordPromotionBotWorker(
                 maxOptions: 24,
                 ct);
 
+            var statsSummary = BuildStatsSummary(c.Latest?.Ehb, c.Latest?.Ehp, c.Latest?.Collections,
+                RankRules.EffectivePetCount(c.StoredPetCount, c.ManualPetOverride));
             var embed = BuildPromotionEmbed(
                 c.PlayerName,
                 c.OldRank,
@@ -396,7 +435,7 @@ public class DiscordPromotionBotWorker(
                 string.IsNullOrWhiteSpace(womRole) ? "Unknown" : womRole,
                 ToPromotionUpdateTargetLabel(candidateType),
                 discordGuess,
-                BuildStatsSummary(c.Latest?.Ehb, c.Latest?.Ehp, c.Latest?.Collections, c.ManualPetOverride ?? c.StoredPetCount),
+                statsSummary,
                 c.Reason,
                 FormatSwedishTime(c.LastSynced));
             var owner = reviewCases!.Get(c.PlayerId);
@@ -415,7 +454,7 @@ public class DiscordPromotionBotWorker(
                 DiscordRankActionTargetUserId = exactDiscordMatch?.UserId,
                 ReviewVersion = owner.Version,
                 RenameCandidates = renameCandidates.Select(x => new { x.Id, x.Username, x.CurrentRank, x.Status, Version = reviewCases.Get(x.Id)?.Version }).ToArray(),
-                Stats = BuildStatsSummary(c.Latest?.Ehb, c.Latest?.Ehp, c.Latest?.Collections, c.ManualPetOverride ?? c.StoredPetCount),
+                Stats = statsSummary,
                 c.Reason,
                 LastSynced = FormatSwedishTime(c.LastSynced)
             });
@@ -427,7 +466,8 @@ public class DiscordPromotionBotWorker(
                 var lookupKey = $"promotion:{c.Id}";
                 if (IsLookupBackoffActive(lookupKey)) continue;
 
-                var (lookupState, liveDiscordMessage, channelId, messageId) = await TryGetPostedUserMessageAsync(postedEvent, lookupKey);
+                var (lookupState, liveDiscordMessage, channelId, messageId) =
+                    await TryGetPostedUserMessageAsync(postedEvent, lookupKey, requireConfirmedMissing: true);
                 if (lookupState == PostedMessageLookupState.Unknown)
                 {
                     SetLookupBackoff(lookupKey);
@@ -500,6 +540,8 @@ public class DiscordPromotionBotWorker(
                     RecordMessagePatched(liveDiscordMessage.Id, renderFingerprint);
                     postedEvent.MetadataJson = BuildPromotionPostedMetadata(
                         c.Id,
+                        c.PlayerId,
+                        c.PlayerName,
                         liveDiscordMessage.Id,
                         liveDiscordMessage.Channel.Id,
                         renderFingerprint,
@@ -509,36 +551,150 @@ public class DiscordPromotionBotWorker(
                 }
             }
 
+            // A merge can move a still-pending candidate, including while Discord
+            // is accepting the card. Do not relabel an old render as the new owner's.
+            async Task<(int? PlayerId, bool Current)> ReadDeliveryAsync(TrackerDbContext store, CancellationToken token)
+            {
+                var live = await store.PromotionCandidates.AsNoTracking().Where(x => x.Id == c.Id)
+                    .Select(x => new
+                    {
+                        x.PlayerId,
+                        Matches = x.Status == PromotionStatus.PENDING && x.PlayerId == c.PlayerId &&
+                            x.Player.Username == c.PlayerName && x.Player.Status == c.PlayerStatus &&
+                            x.Player.CurrentRank == c.CurrentRank && x.OldRank == c.OldRank && x.NewRank == c.NewRank &&
+                            x.CandidateType == c.CandidateType && x.WomRoleAtEvaluation == c.WomRoleAtEvaluation
+                    }).SingleOrDefaultAsync(token);
+                return (live?.PlayerId, live?.Matches == true &&
+                    !await MergeReviewPolicy.BlocksPromotionAsync(store, c.PlayerId, c.PlayerName, token) &&
+                    await PromotionPostSlotAvailableAsync(store, c.PlayerId, c.PlayerName, c.Id, postedEvent, token));
+            }
+
+            // A retry can outlive the lease. A definite denial is terminal: the
+            // unregistered card stays inert but must not hide a valid replacement.
+            var discards = await db.LifecycleEvents.AsNoTracking()
+                .Where(x => x.EventType == "PROMOTION_DISCORD_DELETE_SCHEDULED" && x.Status != "DONE" &&
+                    x.MetadataJson.Contains(StalePromotionDelivery))
+                .Select(x => new { x.Status, x.MetadataJson }).ToListAsync(ct);
+            if (discards.Any(x => !(x.Status == "FAILED" && MetadataStringEquals(x.MetadataJson, "DeletionOutcome", "REJECTED")) &&
+                LifecycleMetadataMatcher.TryGetStringProperty(x.MetadataJson, "Extra", out var extra) &&
+                MetadataStringEquals(extra, "Reason", StalePromotionDelivery) &&
+                MetadataIntEquals(extra, "CandidateId", c.Id))) continue;
+
             var lease = await TryAcquirePostLeaseAsync(db, c.PlayerId, $"promotion:{c.Id}", ct);
             if (lease is null) continue;
+            var sent = false;
             try
             {
-                var stillPending = await db.PromotionCandidates.AnyAsync(x => x.Id == c.Id && x.Status == PromotionStatus.PENDING, ct);
-                if (!stillPending) continue;
-
+                if (!(await ReadDeliveryAsync(db, ct)).Current) continue;
                 var msg = await channel.SendMessageAsync(embed: embed, components: builder);
-                db.LifecycleEvents.Add(new LifecycleEvent
+                sent = true;
+                if (msg.Id == 0 || msg.Channel.Id != channel.Id)
+                    throw new InvalidOperationException("Discord acknowledged an unexpected promotion message.");
+
+                // Discord acknowledged the send. Keep its coordinates through a
+                // shutdown request, with a separate bounded local finalization.
+                // Match the decision lock order; never hold locks over Discord.
+                using var finish = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                async Task<bool> SaveReceiptAsync(TrackerDbContext store, bool retry)
                 {
-                    PlayerId = c.PlayerId,
-                    EventType = "PROMOTION_DISCORD_POSTED",
-                    MetadataJson = BuildPromotionPostedMetadata(
-                        c.Id,
-                        msg.Id,
-                        _options.ChannelId,
-                        renderFingerprint,
-                        discordGuess),
-                    Status = "DONE",
-                    CreatedAt = DateTimeOffset.UtcNow
-                });
-                RecordMessagePatched(msg.Id, renderFingerprint);
-                await db.SaveChangesAsync(ct);
+                    await using var tx = await ReviewCases.LockAsync(store, finish.Token, c.PlayerId);
+                    if (tx is not null)
+                        await store.Database.ExecuteSqlAsync(
+                            $"""SELECT 1 FROM "PromotionCandidates" WHERE "Id" = {c.Id} FOR UPDATE""", finish.Token);
+                    var receiptLease = lease;
+                    if (retry)
+                    {
+                        receiptLease = await store.LifecycleEvents
+                            .FromSqlInterpolated($"""SELECT * FROM "LifecycleEvents" WHERE "Id" = {lease.Id} FOR UPDATE""")
+                            .SingleAsync(finish.Token);
+                        if (receiptLease.EventType != "DISCORD_POST_LEASE" || receiptLease.Status != "OPEN" ||
+                            receiptLease.MetadataJson != lease.MetadataJson ||
+                            PickLifecycleDateTimeOffset(ReadLifecycleMetadata(receiptLease.MetadataJson), "LeaseUntilUtc")
+                                is not { } until || until <= DateTimeOffset.UtcNow)
+                            throw new InvalidOperationException("Promotion delivery no longer owns its post lease.");
+                    }
+                    var delivery = await ReadDeliveryAsync(store, finish.Token);
+                    if (retry && delivery.PlayerId.HasValue && receiptLease.PlayerId != delivery.PlayerId)
+                        throw new InvalidOperationException("Promotion delivery lease belongs to a different player.");
+                    if (delivery.Current)
+                    {
+                        store.LifecycleEvents.Add(new LifecycleEvent
+                        {
+                            PlayerId = c.PlayerId,
+                            EventType = "PROMOTION_DISCORD_POSTED",
+                            MetadataJson = BuildPromotionPostedMetadata(
+                                c.Id,
+                                c.PlayerId,
+                                c.PlayerName,
+                                msg.Id,
+                                channel.Id,
+                                renderFingerprint,
+                                discordGuess),
+                            Status = "DONE",
+                            CreatedAt = DateTimeOffset.UtcNow
+                        });
+                    }
+                    else
+                    {
+                        // A merge also transfers the lease. It identifies the original
+                        // history even if sync has since removed the candidate entirely.
+                        var ownerId = delivery.PlayerId ?? await store.LifecycleEvents.AsNoTracking()
+                            .Where(x => x.Id == receiptLease.Id).Select(x => x.PlayerId).SingleAsync(finish.Token);
+                        ScheduleChannelMessageDelete(store, ownerId, channel.Id, msg.Id, "PROMOTION_DISCORD_DELETE_SCHEDULED",
+                            new { CandidateId = c.Id, Reason = StalePromotionDelivery }, _cleanupClock.GetUtcNow());
+                    }
+                    receiptLease.Status = "DONE";
+                    await store.SaveChangesAsync(finish.Token);
+                    if (tx is not null) await tx.CommitAsync(finish.Token);
+                    return delivery.Current;
+                }
+
+                bool registered;
+                try
+                {
+                    registered = await SaveReceiptAsync(db, retry: false);
+                }
+                catch (Exception ex) when (!finish.IsCancellationRequested &&
+                    ex.GetBaseException() is Npgsql.PostgresException
+                    {
+                        SqlState: Npgsql.PostgresErrorCodes.SerializationFailure or Npgsql.PostgresErrorCodes.DeadlockDetected
+                    })
+                {
+                    // PostgreSQL explicitly aborted this transaction. Never replay a
+                    // send, an uncertain commit or a failed retry. Start clean and
+                    // take the same locks before reassessing this exact delivery.
+                    db.ChangeTracker.Clear();
+                    logger.LogWarning("Retrying aborted promotion receipt for candidate {CandidateId}, message {MessageId}.",
+                        c.Id, msg.Id);
+                    await using var retryScope = scopeFactory.CreateAsyncScope();
+                    registered = await SaveReceiptAsync(retryScope.ServiceProvider.GetRequiredService<TrackerDbContext>(), retry: true);
+                }
+                if (registered) RecordMessagePatched(msg.Id, renderFingerprint);
+                ct.ThrowIfCancellationRequested();
             }
             finally
             {
-                lease.Status = "DONE";
-                await db.SaveChangesAsync(ct);
+                // Never retry a failed finalization outside its transaction.
+                if (!sent)
+                {
+                    lease.Status = "DONE";
+                    await db.SaveChangesAsync(ct);
+                }
             }
         }
+    }
+
+    private const string StalePromotionDelivery = "stale-promotion-delivery";
+
+    private static async Task<bool> PromotionPostSlotAvailableAsync(
+        TrackerDbContext db, int playerId, string playerName, int candidateId, LifecycleEvent? replacing, CancellationToken ct)
+    {
+        // A slow send can outlive a lease. Another poster may already have won
+        // the race to replace a missing card.
+        var rows = await ReadPromotionPostsAsync(db.LifecycleEvents.AsNoTracking(), playerId, playerName, ct);
+        var latest = rows.FirstOrDefault(x =>
+            MetadataIntEquals(x.MetadataJson, "CandidateId", candidateId) && !IsPromotionPostedSupersededByMerge(x));
+        return latest?.Id == replacing?.Id && latest?.MetadataJson == replacing?.MetadataJson;
     }
 
     private async Task OnReadyAsync()
@@ -572,7 +728,7 @@ public class DiscordPromotionBotWorker(
                 .WithDescription("Check one exact-matched Discord member's rank role against the tracker.")
                 .AddOption("player", ApplicationCommandOptionType.String, "Player username", isRequired: true);
             var discordRankAudit = new SlashCommandBuilder()
-                .WithName("discord-rank-audit")
+                .WithName(DiscordRankAuditCommandName)
                 .WithDescription("Audit exact Discord matches for rank-role mismatches and return a CSV.");
             var womSpecialRankAudit = new SlashCommandBuilder()
                 .WithName("ungnomify")
@@ -642,10 +798,7 @@ public class DiscordPromotionBotWorker(
             var showIgnored = new SlashCommandBuilder()
                 .WithName("show-ignored")
                 .WithDescription("Show all currently ignored players for WOM-only and WOM rank mismatch.");
-            var requeueReviewCard = new SlashCommandBuilder()
-                .WithName("requeue-review-card")
-                .WithDescription("Force requeue of review Discord card(s) for a player.")
-                .AddOption("player", ApplicationCommandOptionType.String, "Player username", isRequired: true);
+            var requeueReviewCard = BuildRequeueCommand();
             var setPets = new SlashCommandBuilder()
                 .WithName("set-pets")
                 .WithDescription("Manually set a player's pet count override.")
@@ -731,7 +884,7 @@ public class DiscordPromotionBotWorker(
             var isMissingRenameManual = parts.Length >= 2 &&
                 string.Equals(parts[0], "missingrename", StringComparison.OrdinalIgnoreCase) &&
                 string.Equals(parts[1], "manual", StringComparison.OrdinalIgnoreCase);
-            var isPromoButton = parts.Length == 3 &&
+            var isPromoButton = parts.Length >= 3 &&
                 string.Equals(parts[0], "promo", StringComparison.OrdinalIgnoreCase);
 
             // Acknowledge every non-manual interaction before any database, Discord, or WOM work.
@@ -822,11 +975,6 @@ public class DiscordPromotionBotWorker(
         }
         if (parts[0] == "womrank")
         {
-            if (parts.Length is not (3 or 4))
-            {
-                await RespondToComponentAsync(component, "Unknown action.", ephemeral: true);
-                return;
-            }
             await HandleWomRankMismatchButtonAsync(component, parts);
             return;
         }
@@ -860,27 +1008,19 @@ public class DiscordPromotionBotWorker(
             await HandleDiscordRankReviewButtonAsync(component, parts);
             return;
         }
-        if (parts[0] != "promo" || parts.Length != 3) return;
+        if (parts[0] != "promo" || !int.TryParse(parts[2], out var candidateId)) return;
         var action = parts[1];
-        if (!int.TryParse(parts[2], out var candidateId)) return;
-
-        if (string.Equals(action, "discord-select", StringComparison.OrdinalIgnoreCase))
+        if (action is "discord-rank" or "discord-select" or "discord-user-select")
         {
-            await HandlePromotionDiscordMemberPickerButtonAsync(component, candidateId);
+            if (action == "discord-select" || parts.Length != 4 || parts[3].Length != 32)
+                await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
+            else if (action == "discord-rank")
+                await HandlePromotionDiscordRankButtonAsync(component, candidateId, parts[3]);
+            else
+                await HandlePromotionDiscordPickerButtonAsync(component, candidateId, parts[3]);
             return;
         }
-
-        if (string.Equals(action, "discord-user-select", StringComparison.OrdinalIgnoreCase))
-        {
-            await HandlePromotionDiscordUserPickerButtonAsync(component, candidateId);
-            return;
-        }
-
-        if (string.Equals(action, "discord-rank", StringComparison.OrdinalIgnoreCase))
-        {
-            await HandlePromotionDiscordRankButtonAsync(component, candidateId);
-            return;
-        }
+        if (parts.Length != 3) return;
 
         if (string.Equals(action, "rename", StringComparison.OrdinalIgnoreCase))
         {
@@ -927,7 +1067,7 @@ public class DiscordPromotionBotWorker(
         }
 
         if ((action is "approve" or "dismiss") &&
-            await FindOpenMergeForPromotionAsync(db, candidate.PlayerId, player.Username, CancellationToken.None) is not null)
+            await MergeReviewPolicy.BlocksPromotionAsync(db, candidate.PlayerId, player.Username, CancellationToken.None))
         {
             var postedEvent = await db.LifecycleEvents
                 .Where(x => x.EventType == "PROMOTION_DISCORD_POSTED")
@@ -957,30 +1097,50 @@ public class DiscordPromotionBotWorker(
             return;
         }
 
-        var promotionPostedEvent = action == "approve"
-            ? await FindPromotionPostedEventAsync(db, candidate.PlayerId, candidate.Id, component.Message.Id)
-            : null;
-        // Legacy cards may need a member lookup. Keep network reads outside the
-        // decision lock, but don't write match metadata on a rejected approval.
-        var legacyGuess = promotionPostedEvent is not null &&
-            !ReadLifecycleMetadata(promotionPostedEvent.MetadataJson).ContainsKey("DiscordMatchCandidates")
-            ? await GuessDiscordMemberForPlayerAsync(db, player.Id, player.Username, CancellationToken.None)
-            : null;
-        IReadOnlyList<DiscordMemberGuessMatch> promotionDiscordMatchOptions = promotionPostedEvent is null
-            ? Array.Empty<DiscordMemberGuessMatch>()
-            : legacyGuess?.Matches ?? ReadPromotionDiscordMatchCandidates(promotionPostedEvent.MetadataJson);
-        var promotionDiscordRankTargetUserId = PromotionDiscordActionRules
-            .FindUniqueExactMatch(new DiscordMemberGuessResult(promotionDiscordMatchOptions))?
-            .UserId;
+        // A send may be in flight or awaiting cleanup after a transfer. Its
+        // candidate ID alone must not approve or dismiss the replacement card.
+        var displayedName = player.Username;
+        var decisionCard = await FindPromotionPostedEventAsync(
+            db.LifecycleEvents, player.Id, displayedName, candidate.Id, component.Message.Id, CancellationToken.None);
+        if ((action is "approve" or "dismiss") &&
+            (decisionCard is null || IsPromotionPostedSupersededByMerge(decisionCard) ||
+             !MatchesPromotionCard(decisionCard, component, displayedName, allowLegacyChannel: true)))
+        {
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
+            return;
+        }
+        // A click can wait behind a rename of the canonical player without
+        // changing either the candidate ID or its owner ID. Recheck the exact
+        // receipt under the decision lock, not the pre-lock tracked instance.
+        async Task<bool> IsCurrentDeliveryAsync(CancellationToken ct)
+        {
+            // Temple can rename one player in place without a merge event.
+            var liveName = await db.Players.AsNoTracking().Where(x => x.Id == player.Id)
+                .Select(x => x.Username).SingleOrDefaultAsync(ct);
+            if (liveName is null || liveName != displayedName) return false;
+            var current = await FindPromotionPostedEventAsync(
+                db.LifecycleEvents.AsNoTracking(), player.Id, liveName, candidate.Id, component.Message.Id, ct);
+            return current is not null && decisionCard is not null && current.Id == decisionCard.Id &&
+                current.MetadataJson == decisionCard.MetadataJson;
+        }
+        var promotionPostedEvent = action == "approve" ? decisionCard : null;
+        if (promotionPostedEvent is not null &&
+            (!MetadataStringEquals(promotionPostedEvent.MetadataJson, "PlayerName", player.Username, StringComparison.Ordinal) ||
+             !MetadataUlongEquals(promotionPostedEvent.MetadataJson, "ChannelId", component.Channel.Id)))
+            promotionPostedEvent = null;
+        // Discovery guesses can include old names. Only enable the separate
+        // role action on an owner-bound current card with a usable role map.
+        var rankAvailable = promotionPostedEvent is not null &&
+            MetadataIntEquals(promotionPostedEvent.MetadataJson, "PostedPlayerId", player.Id) &&
+            PromotionRankConfigurationIssue(candidate) is null;
 
         void RecordAction(SwedesClanTracker.Core.WomRoleUpdateResult? promotionWomUpdate)
         {
             if (promotionPostedEvent is not null)
             {
-                if (legacyGuess is not null) SetPromotionDiscordMatchMetadata(promotionPostedEvent, legacyGuess);
                 SetPromotionDiscordRankActionMetadata(
                     promotionPostedEvent,
-                    available: action == "approve" && promotionDiscordMatchOptions.Count > 0,
+                    available: rankAvailable,
                     completed: false,
                     success: null,
                     details: null);
@@ -1002,7 +1162,6 @@ public class DiscordPromotionBotWorker(
                     WomUpdateSuccess = promotionWomUpdate?.Success,
                     WomUpdateDetails = promotionWomUpdate?.Details,
                     WomUpdatedRole = promotionWomUpdate?.UpdatedRole,
-                    DiscordRankActionTargetUserId = promotionDiscordRankTargetUserId,
                     Source = "discord",
                     ChannelId = component.Channel.Id,
                     DiscordMessageId = component.Message.Id
@@ -1020,7 +1179,7 @@ public class DiscordPromotionBotWorker(
                 component.User.Username,
                 "discord",
                 CancellationToken.None,
-                result => RecordAction(result.WomUpdate));
+                result => RecordAction(result.WomUpdate), IsCurrentDeliveryAsync);
             if (!approval.Approved)
             {
                 await RespondToComponentAsync(component, approval.Details, ephemeral: true);
@@ -1029,9 +1188,10 @@ public class DiscordPromotionBotWorker(
         }
         else if (action == "dismiss")
         {
-            if (!await promotionApprovalService.DismissAsync(candidate, () => RecordAction(null), CancellationToken.None))
+            if (!await promotionApprovalService.DismissAsync(
+                    candidate, () => RecordAction(null), CancellationToken.None, IsCurrentDeliveryAsync))
             {
-                await RespondToComponentAsync(component, "This promotion changed or was already handled.", ephemeral: true);
+                await RespondToComponentAsync(component, "This promotion changed, was already handled, or is paused for rename review.", ephemeral: true);
                 return;
             }
         }
@@ -1043,499 +1203,301 @@ public class DiscordPromotionBotWorker(
 
         ScheduleDelete(candidate.Id, player.Id);
         var handledText = $"Handled by {component.User.Username} ({action}) via discord";
-        if (action == "approve" && promotionDiscordRankTargetUserId.HasValue)
+        MessageComponent? handledComponents = null;
+        if (action == "approve")
         {
-            handledText += ". Exact Discord match selected; use the button below to set the rank role.";
+            var offer = await PromotionRankOfferAsync(db, candidate, promotionPostedEvent);
+            handledText += ". " + offer.Hint;
+            handledComponents = offer.Controls;
         }
-        else if (action == "approve" && promotionDiscordMatchOptions.Count > 0)
-        {
-            handledText += ". Possible Discord matches found; choose a member before setting the rank role.";
-        }
-        else if (action == "approve")
-        {
-            handledText += ". No likely Discord match was found; use /discord-rank-set manually.";
-        }
-
-        var handledComponents = action != "approve"
-            ? null
-            : promotionDiscordRankTargetUserId.HasValue
-                ? BuildPromotionDiscordRankActionComponents(candidate.Id, candidate.NewRank)
-                : promotionDiscordMatchOptions.Count > 0
-                    ? BuildPromotionDiscordMemberPickerButtonComponents(candidate.Id)
-                    : null;
         await TryUpdatePromotionCardHandledAsync(component, handledText, action, handledComponents);
         // Background reconciliation still runs for web/admin-originated updates and retry/delete scheduling.
     }
 
-    private async Task HandlePromotionDiscordMemberPickerButtonAsync(SocketMessageComponent component, int candidateId)
+    private string PromotionRankVersion(PromotionCandidate candidate, string playerName, LifecycleEvent post)
+    {
+        TryGetConfiguredRankRoleId(candidate.NewRank, out var roleId);
+        TryGetConfiguredRankRoleId(candidate.OldRank, out var oldRoleId);
+        // Includes the exact public message, available/completed state and member
+        // selection. Selecting another member invalidates every earlier confirmation.
+        return ReviewCases.Fingerprint(new
+        {
+            Policy = "current-rsn-or-explicit-v3", _options.GuildId,
+            candidate.Id, candidate.PlayerId, candidate.OldRank, candidate.NewRank, playerName,
+            PostId = post.Id, post.MetadataJson, roleId, oldRoleId
+        });
+    }
+
+    private sealed record PromotionRankAction(PromotionCandidate Candidate, Player Player, LifecycleEvent Post);
+
+    private async Task<PromotionRankAction?> ReadPromotionRankActionAsync(
+        TrackerDbContext db, int candidateId, string? version, ulong channelId, ulong publicMessageId,
+        int? initializingApproval = null)
+    {
+        var candidate = await db.PromotionCandidates.AsNoTracking().SingleOrDefaultAsync(x => x.Id == candidateId);
+        if (candidate?.Status != PromotionStatus.APPROVED) return null;
+        var player = await ReadRankPlayerAsync(db, candidate.PlayerId);
+        if (player is null || !RankRules.IsExactKnownClanRankMatch(candidate.NewRank, player.CurrentRank) ||
+            (RankRules.IsKnownClanRank(candidate.OldRank) &&
+             RankRules.RankOrder(candidate.OldRank) >= RankRules.RankOrder(candidate.NewRank))) return null;
+
+        var history = await db.LifecycleEvents.AsNoTracking()
+            .Where(x => x.PlayerId == player.Id && (x.EventType == "PROMOTION_DISCORD_POSTED" ||
+                x.EventType == "MERGE_ACTION_APPLIED" || x.EventType == "PROMOTION_DISCORD_ACTION_APPLIED" ||
+                x.EventType == "PROMOTION_DISCORD_RANK_ACTION_APPLIED"))
+            .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
+            .ToListAsync();
+        var approval = history.FirstOrDefault(x => x.EventType == "PROMOTION_DISCORD_ACTION_APPLIED" &&
+            MetadataStringEquals(x.MetadataJson, "Action", "approve"));
+        if (approval is null || (initializingApproval.HasValue && approval.Id != initializingApproval) ||
+            !MetadataIntEquals(approval.MetadataJson, "CandidateId", candidate.Id) ||
+            history.Any(x => x.EventType == "PROMOTION_DISCORD_RANK_ACTION_APPLIED" &&
+                MetadataIntEquals(x.MetadataJson, "CandidateId", candidate.Id))) return null;
+
+        // Both the public confirmation and the private picker bind the same
+        // owner and receipt. A later post must never revive an older approval.
+        var post = CurrentPromotionPosts(history, player.Id, player.Username)
+            .FirstOrDefault(x => MetadataIntEquals(x.MetadataJson, "CandidateId", candidate.Id));
+        if (post is null || post.Id >= approval.Id || IsPromotionPostedSupersededByMerge(post) ||
+            !MetadataIntEquals(post.MetadataJson, "PostedPlayerId", player.Id) ||
+            !MetadataUlongEquals(post.MetadataJson, "ChannelId", channelId) ||
+            !MetadataUlongEquals(post.MetadataJson, "DiscordMessageId", publicMessageId) ||
+            !MetadataStringEquals(post.MetadataJson, "PlayerName", player.Username, StringComparison.Ordinal) ||
+            !MetadataStringEquals(post.MetadataJson, "DiscordRankActionCompleted", "false") ||
+            (MetadataStringEquals(approval.MetadataJson, "Source", "discord") &&
+             (!MetadataUlongEquals(approval.MetadataJson, "ChannelId", channelId) ||
+              !MetadataUlongEquals(approval.MetadataJson, "DiscordMessageId", publicMessageId))) ||
+            (!initializingApproval.HasValue &&
+             (!MetadataStringEquals(post.MetadataJson, "DiscordRankActionAvailable", "true") ||
+              PromotionRankVersion(candidate, player.Username, post) != version))) return null;
+        return new(candidate, player, post);
+    }
+
+    private async Task HandlePromotionDiscordPickerButtonAsync(
+        SocketMessageComponent component, int candidateId, string version)
     {
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-        var candidate = await db.PromotionCandidates.FirstOrDefaultAsync(x => x.Id == candidateId);
-        if (candidate is null)
+        var action = await ReadPromotionRankActionAsync(db, candidateId, version, component.Channel.Id, component.Message.Id);
+        if (action is null)
         {
-            await RespondToComponentAsync(component, "Promotion candidate not found.", ephemeral: true);
+            await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
             return;
         }
 
-        if (candidate.Status != PromotionStatus.APPROVED)
+        var rank = RankRules.NormalizeRankName(action.Candidate.NewRank);
+        if (PromotionRankConfigurationIssue(action.Candidate) is { } problem)
         {
-            await RespondToComponentAsync(component, "This promotion is not approved, so its Discord rank action is no longer valid.", ephemeral: true);
+            await RespondToComponentAsync(component, problem, ephemeral: true);
             return;
         }
 
-        var player = await db.Players.FirstOrDefaultAsync(x => x.Id == candidate.PlayerId);
-        if (player is null)
-        {
-            await RespondToComponentAsync(component, "Player not found.", ephemeral: true);
-            return;
-        }
-
-        var postedEvent = await FindPromotionPostedEventAsync(db, candidate.PlayerId, candidate.Id, component.Message.Id);
-        if (postedEvent is null)
-        {
-            await RespondToComponentAsync(component, "The promotion card could not be matched to its tracked Discord message.", ephemeral: true);
-            return;
-        }
-
-        var postedMetadata = ReadLifecycleMetadata(postedEvent.MetadataJson);
-        if (string.Equals(PickLifecycleValue(postedMetadata, "DiscordRankActionCompleted"), "true", StringComparison.OrdinalIgnoreCase))
-        {
-            await RespondToComponentAsync(component, "The Discord rank action on this promotion card has already been handled.", ephemeral: true);
-            return;
-        }
-
-        var matchOptions = await ResolvePromotionDiscordMatchOptionsAsync(
-            db,
-            postedEvent,
-            player.Username,
-            CancellationToken.None);
-        if (matchOptions.Count == 0)
-        {
-            await db.SaveChangesAsync();
-            await RespondToComponentAsync(component, "No Discord match candidates are available. Use /discord-rank-set manually.", ephemeral: true);
-            return;
-        }
-
-        await db.SaveChangesAsync();
-        var rank = RankRules.NormalizeRankName(candidate.NewRank);
-        var picker = BuildPromotionDiscordMemberPickerMenu(candidate.Id, rank, matchOptions);
-        var pickerText = $"Choose the Discord member whose rank should be set to {rank} for {player.Username}.";
-        if (component.HasResponded)
-        {
-            await component.FollowupAsync(text: pickerText, components: picker, ephemeral: true);
-        }
+        var picker = BuildPromotionDiscordUserPickerMenu(candidateId, rank, version, component.Message.Id);
+        var text = $"Verify the account yourself. Choose the Discord member for {action.Player.Username}, then confirm the {rank} role on the original card.";
+        if (testHooks?.RenderPromotionControls is { } render)
+            render(picker);
+        else if (component.HasResponded)
+            await component.FollowupAsync(text: text, components: picker, ephemeral: true);
         else
-        {
-            await component.RespondAsync(text: pickerText, components: picker, ephemeral: true);
-        }
+            await component.RespondAsync(text: text, components: picker, ephemeral: true);
     }
 
-    private async Task HandlePromotionDiscordUserPickerButtonAsync(SocketMessageComponent component, int candidateId)
-    {
-        await using var scope = scopeFactory.CreateAsyncScope();
-        var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-        var candidate = await db.PromotionCandidates.FirstOrDefaultAsync(x => x.Id == candidateId);
-        if (candidate is null)
-        {
-            await RespondToComponentAsync(component, "Promotion candidate not found.", ephemeral: true);
-            return;
-        }
-
-        if (candidate.Status != PromotionStatus.APPROVED)
-        {
-            await RespondToComponentAsync(component, "This promotion is not approved, so its Discord rank action is no longer valid.", ephemeral: true);
-            return;
-        }
-
-        var player = await db.Players.FirstOrDefaultAsync(x => x.Id == candidate.PlayerId);
-        if (player is null)
-        {
-            await RespondToComponentAsync(component, "Player not found.", ephemeral: true);
-            return;
-        }
-
-        var postedEvent = await FindPromotionPostedEventAsync(db, candidate.PlayerId, candidate.Id, component.Message.Id);
-        if (postedEvent is null)
-        {
-            await RespondToComponentAsync(component, "The promotion card could not be matched to its tracked Discord message.", ephemeral: true);
-            return;
-        }
-
-        var postedMetadata = ReadLifecycleMetadata(postedEvent.MetadataJson);
-        if (string.Equals(PickLifecycleValue(postedMetadata, "DiscordRankActionCompleted"), "true", StringComparison.OrdinalIgnoreCase))
-        {
-            await RespondToComponentAsync(component, "The Discord rank action on this promotion card has already been handled.", ephemeral: true);
-            return;
-        }
-
-        var rank = RankRules.NormalizeRankName(candidate.NewRank);
-        var picker = BuildPromotionDiscordUserPickerMenu(candidate.Id, rank);
-        var pickerText = $"Choose any guild member whose rank should be set to {rank} for {player.Username}.";
-        if (component.HasResponded)
-        {
-            await component.FollowupAsync(text: pickerText, components: picker, ephemeral: true);
-        }
-        else
-        {
-            await component.RespondAsync(text: pickerText, components: picker, ephemeral: true);
-        }
-    }
-
-    private async Task HandlePromotionDiscordMemberSelectAsync(SocketMessageComponent component, string customId)
+    private async Task HandlePromotionDiscordSelectionAsync(SocketMessageComponent component, string customId)
     {
         var parts = customId.Split(':');
-        if (parts.Length != 3 ||
-            !string.Equals(parts[0], "promo", StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(parts[1], "discord-member", StringComparison.OrdinalIgnoreCase) ||
-            !int.TryParse(parts[2], out var candidateId))
+        if (parts.Length != 5 || parts[0] != "promo" || parts[1] != "discord-user" ||
+            !int.TryParse(parts[2], out var candidateId) || !ulong.TryParse(parts[4], out var messageId) ||
+            component.Data.Values.Count != 1 || !ulong.TryParse(component.Data.Values.Single(), out var selectedUserId))
         {
-            await RespondToComponentAsync(component, "Malformed Discord member selection.", ephemeral: true);
-            return;
-        }
-
-        var selectedValue = component.Data.Values.FirstOrDefault();
-        if (!ulong.TryParse(selectedValue, NumberStyles.None, CultureInfo.InvariantCulture, out var selectedUserId))
-        {
-            await RespondToComponentAsync(component, "No valid Discord member was selected.", ephemeral: true);
+            await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
             return;
         }
 
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-        var candidate = await db.PromotionCandidates.FirstOrDefaultAsync(x => x.Id == candidateId);
-        if (candidate is null)
+        var shown = await ReadPromotionRankActionAsync(db, candidateId, parts[3], component.Channel.Id, messageId);
+        if (shown is null)
         {
-            await RespondToComponentAsync(component, "Promotion candidate not found.", ephemeral: true);
+            await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
+            return;
+        }
+        if (PromotionRankConfigurationIssue(shown.Candidate) is { } problem)
+        {
+            await RespondToComponentAsync(component, problem, ephemeral: true);
+            return;
+        }
+        var guild = testHooks?.RankGuild ?? _client?.GetGuild(_options.GuildId);
+        if (guild is null || await ReadRankMemberAsync(guild, selectedUserId) is not { IsBot: false } member)
+        {
+            await RespondToComponentAsync(component, MissingRankUser, ephemeral: true);
+            return;
+        }
+        await using var tx = await ReviewCases.LockAsync(db, CancellationToken.None, shown.Player.Id);
+        var action = await ReadPromotionRankActionAsync(db, candidateId, parts[3], component.Channel.Id, messageId);
+        if (action is null || action.Player.Id != shown.Player.Id)
+        {
+            await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
             return;
         }
 
-        if (candidate.Status != PromotionStatus.APPROVED)
+        var (decision, _) = EvaluatePromotionRole(member, action.Candidate, BuildDiscordRankRoleConfiguration(guild), guild);
+        if (!decision.CanApply)
         {
-            await RespondToComponentAsync(component, "This promotion is not approved, so its Discord rank action is no longer valid.", ephemeral: true);
+            await RespondToComponentAsync(component, IncompatiblePromotionRole(decision.Details), ephemeral: true);
             return;
         }
 
-        var player = await db.Players.FirstOrDefaultAsync(x => x.Id == candidate.PlayerId);
-        if (player is null)
+        var post = await db.LifecycleEvents.SingleAsync(x => x.Id == action.Post.Id);
+        if (post.MetadataJson != action.Post.MetadataJson)
         {
-            await RespondToComponentAsync(component, "Player not found.", ephemeral: true);
+            await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
             return;
         }
-
-        var postedEvent = await FindPromotionPostedEventAsync(db, candidate.PlayerId, candidate.Id, component.Message.Id);
-        if (postedEvent is null)
-        {
-            await RespondToComponentAsync(component, "The promotion card could not be matched to its tracked Discord message.", ephemeral: true);
-            return;
-        }
-
-        var postedMetadata = ReadLifecycleMetadata(postedEvent.MetadataJson);
-        if (string.Equals(PickLifecycleValue(postedMetadata, "DiscordRankActionCompleted"), "true", StringComparison.OrdinalIgnoreCase))
-        {
-            await RespondToComponentAsync(component, "The Discord rank action on this promotion card has already been handled.", ephemeral: true);
-            return;
-        }
-
-        var matchOptions = await ResolvePromotionDiscordMatchOptionsAsync(
-            db,
-            postedEvent,
-            player.Username,
-            CancellationToken.None);
-        var selectedMatch = matchOptions.FirstOrDefault(x => x.UserId == selectedUserId);
-        if (selectedMatch is null)
-        {
-            await RespondToComponentAsync(component, "That Discord member is not one of the tracked match candidates.", ephemeral: true);
-            return;
-        }
-
-        SetPromotionDiscordRankActionSelectionMetadata(
-            postedEvent,
-            selectedMatch.UserId,
-            selectedMatch.DisplayLabel,
-            isCustomSelection: false);
-        SetPromotionDiscordRankActionMetadata(
-            postedEvent,
-            available: true,
-            completed: false,
-            success: null,
-            details: null);
+        var label = $"{FormatPromotionDiscordUserLabel(member)} (ID {member.Id})";
+        SetPromotionDiscordRankActionSelectionMetadata(post, selectedUserId, label);
         await db.SaveChangesAsync();
+        if (tx is not null) await tx.CommitAsync();
 
-        var rank = RankRules.NormalizeRankName(candidate.NewRank);
-        var handledText = $"Discord member selected: {selectedMatch.DisplayLabel}. Use the button below to set the {rank} role.";
-        var publicMessageId = ExtractUlong(postedEvent.MetadataJson, "DiscordMessageId");
-        if (publicMessageId is ulong resolvedPublicMessageId)
-        {
-            await TryUpdatePromotionCardHandledAsync(
-                component.Channel,
-                resolvedPublicMessageId,
-                handledText,
-                "approve",
-                BuildPromotionDiscordRankActionComponents(candidate.Id, candidate.NewRank, allowAlternateSelection: true));
-        }
-        await RespondToComponentAsync(
-            component,
-            $"Selected {selectedMatch.DisplayLabel}. Confirm the {rank} role update with the button on the promotion card.",
+        var rank = RankRules.NormalizeRankName(action.Candidate.NewRank);
+        var version = PromotionRankVersion(action.Candidate, action.Player.Username, post);
+        var updated = await TryUpdatePromotionCardHandledAsync(component.Channel, messageId,
+            $"Discord member selected: {label}. Use the button below to set the {rank} role.",
+            "approve", BuildPromotionDiscordRankActionComponents(candidateId, rank, version, canConfirm: true));
+        await RespondToComponentAsync(component, updated
+            ? $"Selected {label}. Confirm the {rank} role update with the button on the promotion card."
+            : "Selection saved, but I couldn't refresh the card. No roles changed. Run /discord-rank-review-post.",
             ephemeral: true);
     }
 
-    private async Task HandlePromotionDiscordUserSelectAsync(SocketMessageComponent component, string customId)
-    {
-        var parts = customId.Split(':');
-        if (parts.Length != 3 ||
-            !string.Equals(parts[0], "promo", StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(parts[1], "discord-user", StringComparison.OrdinalIgnoreCase) ||
-            !int.TryParse(parts[2], out var candidateId))
-        {
-            await RespondToComponentAsync(component, "Malformed Discord user selection.", ephemeral: true);
-            return;
-        }
-
-        var selectedValue = component.Data.Values.FirstOrDefault();
-        if (!ulong.TryParse(selectedValue, NumberStyles.None, CultureInfo.InvariantCulture, out var selectedUserId))
-        {
-            await RespondToComponentAsync(component, "No valid Discord user was selected.", ephemeral: true);
-            return;
-        }
-
-        await using var scope = scopeFactory.CreateAsyncScope();
-        var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-        var candidate = await db.PromotionCandidates.FirstOrDefaultAsync(x => x.Id == candidateId);
-        if (candidate is null)
-        {
-            await RespondToComponentAsync(component, "Promotion candidate not found.", ephemeral: true);
-            return;
-        }
-
-        if (candidate.Status != PromotionStatus.APPROVED)
-        {
-            await RespondToComponentAsync(component, "This promotion is not approved, so its Discord rank action is no longer valid.", ephemeral: true);
-            return;
-        }
-
-        var player = await db.Players.FirstOrDefaultAsync(x => x.Id == candidate.PlayerId);
-        if (player is null)
-        {
-            await RespondToComponentAsync(component, "Player not found.", ephemeral: true);
-            return;
-        }
-
-        var postedEvent = await FindPromotionPostedEventAsync(db, candidate.PlayerId, candidate.Id, component.Message.Id);
-        if (postedEvent is null)
-        {
-            await RespondToComponentAsync(component, "The promotion card could not be matched to its tracked Discord message.", ephemeral: true);
-            return;
-        }
-
-        var postedMetadata = ReadLifecycleMetadata(postedEvent.MetadataJson);
-        if (string.Equals(PickLifecycleValue(postedMetadata, "DiscordRankActionCompleted"), "true", StringComparison.OrdinalIgnoreCase))
-        {
-            await RespondToComponentAsync(component, "The Discord rank action on this promotion card has already been handled.", ephemeral: true);
-            return;
-        }
-
-        var guild = _client?.GetGuild(_options.GuildId);
-        if (guild is null)
-        {
-            await RespondToComponentAsync(component, "Discord guild is not available in the bot cache.", ephemeral: true);
-            return;
-        }
-
-        var guildUser = await ResolveGuildUserAsync(guild, selectedUserId, CancellationToken.None);
-        if (guildUser is null)
-        {
-            await RespondToComponentAsync(component, "The selected Discord user is not a member of this guild.", ephemeral: true);
-            return;
-        }
-
-        var selectedLabel = FormatPromotionDiscordUserLabel(guildUser);
-        SetPromotionDiscordRankActionSelectionMetadata(
-            postedEvent,
-            selectedUserId,
-            selectedLabel,
-            isCustomSelection: true);
-        SetPromotionDiscordRankActionMetadata(
-            postedEvent,
-            available: true,
-            completed: false,
-            success: null,
-            details: null);
-        await db.SaveChangesAsync();
-
-        var rank = RankRules.NormalizeRankName(candidate.NewRank);
-        var handledText = $"Discord member selected: {selectedLabel}. Use the button below to set the {rank} role.";
-        var publicMessageId = ExtractUlong(postedEvent.MetadataJson, "DiscordMessageId");
-        if (publicMessageId is ulong resolvedPublicMessageId)
-        {
-            await TryUpdatePromotionCardHandledAsync(
-                component.Channel,
-                resolvedPublicMessageId,
-                handledText,
-                "approve",
-                BuildPromotionDiscordRankActionComponents(candidate.Id, candidate.NewRank, allowAlternateSelection: true));
-        }
-
-        await RespondToComponentAsync(
-            component,
-            $"Selected {selectedLabel}. Confirm the {rank} role update with the button on the promotion card.",
-            ephemeral: true);
-    }
-
-    private async Task HandlePromotionDiscordRankButtonAsync(SocketMessageComponent component, int candidateId)
+    private async Task HandlePromotionDiscordRankButtonAsync(SocketMessageComponent component, int candidateId, string version)
     {
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-        var candidate = await db.PromotionCandidates.FirstOrDefaultAsync(x => x.Id == candidateId);
-        if (candidate is null)
+        var shown = await ReadPromotionRankActionAsync(db, candidateId, version, component.Channel.Id, component.Message.Id);
+        if (shown is null)
         {
-            await RespondToComponentAsync(component, "Promotion candidate not found.", ephemeral: true);
+            await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
             return;
         }
 
-        if (candidate.Status != PromotionStatus.APPROVED)
+        // Serialize the fresh member read with other decisions on this player.
+        // Another click may have completed while waiting for the lock.
+        await using var tx = await ReviewCases.LockAsync(db, CancellationToken.None, shown.Player.Id);
+        var selected = ExtractUlong(shown.Post.MetadataJson, "DiscordRankActionSelectedUserId");
+        var custom = selected.HasValue && MetadataStringEquals(shown.Post.MetadataJson, "DiscordRankActionSelectionIsCustom", "true");
+        var target = custom ? selected : ExactPromotionTarget(shown.Player, shown.Post);
+        if (PromotionRankConfigurationIssue(shown.Candidate) is { } problem)
         {
-            await RespondToComponentAsync(component, "This promotion is not approved, so its Discord rank action is no longer valid.", ephemeral: true);
+            await RespondToComponentAsync(component, problem, ephemeral: true);
+            return;
+        }
+        var guild = testHooks?.RankGuild ?? _client?.GetGuild(_options.GuildId);
+        if (guild is null || target is null || await ReadRankMemberAsync(guild, target.Value) is not { IsBot: false } guildUser)
+        {
+            await RespondToComponentAsync(component, MissingRankUser, ephemeral: true);
             return;
         }
 
-        var player = await db.Players.FirstOrDefaultAsync(x => x.Id == candidate.PlayerId);
-        if (player is null)
+        // Re-read untracked evidence after the external lookup, before any role write.
+        var current = await ReadPromotionRankActionAsync(db, candidateId, version, component.Channel.Id, component.Message.Id);
+        if (current is null)
         {
-            await RespondToComponentAsync(component, "Player not found.", ephemeral: true);
+            await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
+            return;
+        }
+        var (candidate, player, post) = current;
+        if (!custom && await CurrentRankMatchAsync(player, guild, guildUser) is null)
+        {
+            await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
             return;
         }
 
-        var postedEvent = await FindPromotionPostedEventAsync(db, candidate.PlayerId, candidate.Id, component.Message.Id);
-        if (postedEvent is null)
+        var postedEvent = await db.LifecycleEvents.SingleAsync(x => x.Id == post.Id);
+        var rankRoles = BuildDiscordRankRoleConfiguration(guild);
+        var normalizedNewRank = RankRules.NormalizeRankName(candidate.NewRank);
+        if (postedEvent.MetadataJson != post.MetadataJson ||
+            !rankRoles.RolesByRank.TryGetValue(normalizedNewRank, out var selectedRole) || guild.GetRole(selectedRole.RoleId) is null)
         {
-            await RespondToComponentAsync(component, "The promotion card could not be matched to its tracked Discord message.", ephemeral: true);
+            await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
             return;
         }
 
-        var postedMetadata = ReadLifecycleMetadata(postedEvent.MetadataJson);
-        if (string.Equals(PickLifecycleValue(postedMetadata, "DiscordRankActionCompleted"), "true", StringComparison.OrdinalIgnoreCase))
-        {
-            await RespondToComponentAsync(component, "The Discord rank action on this promotion card has already been handled.", ephemeral: true);
-            return;
-        }
-
-        var targetUserId = await ResolvePromotionDiscordRankTargetUserIdAsync(
-            db,
-            postedEvent,
-            player.Username,
-            ct: CancellationToken.None);
-        if (!targetUserId.HasValue)
-        {
-            await TryUpdatePromotionCardHandledAsync(
-                component,
-                "Discord rank was not changed. The exact Discord match is no longer available; use /discord-rank-set manually.",
-                "approve");
-            await RespondToComponentAsync(component, "No unique exact Discord match is available for the automatic action. Use /discord-rank-set manually.", ephemeral: true);
-            return;
-        }
-
+        PromotionDiscordRankRoleUpdateResult update;
         try
         {
-            var guild = _client?.GetGuild(_options.GuildId);
-            if (guild is null)
-            {
-                throw new InvalidOperationException("Discord guild is not available in the bot cache.");
-            }
-
-            var rankRoles = BuildDiscordRankRoleConfiguration(guild);
-            var normalizedNewRank = RankRules.NormalizeRankName(candidate.NewRank);
-            if (rankRoles.MissingRanks.Contains(normalizedNewRank, StringComparer.OrdinalIgnoreCase))
-            {
-                throw new InvalidOperationException($"No configured Discord role ID exists for `{EscapeInlineCode(normalizedNewRank)}`.");
-            }
-
-            var selectedRole = rankRoles.RolesByRank[normalizedNewRank];
-            if (guild.GetRole(selectedRole.RoleId) is null)
-            {
-                throw new InvalidOperationException($"The configured Discord role for `{EscapeInlineCode(normalizedNewRank)}` was not found in this guild.");
-            }
-
-            var guildUser = await ResolveGuildUserAsync(guild, targetUserId.Value, CancellationToken.None);
-            if (guildUser is null)
-            {
-                throw new InvalidOperationException("The selected Discord member could not be resolved in this guild.");
-            }
-
-            var update = await ApplyPromotionDiscordRankRoleAsync(
-                guildUser,
-                candidate.OldRank,
-                candidate.NewRank,
-                selectedRole,
-                rankRoles,
-                guild);
-            var roleName = string.IsNullOrWhiteSpace(selectedRole.RoleName)
-                ? normalizedNewRank
-                : selectedRole.RoleName;
-            var removedText = update.RemovedRoles.Count == 0
-                ? "none"
-                : string.Join(", ", update.RemovedRoles.Select(x => x.RoleName));
-            var details = update.Success
-                ? update.AlreadyCorrect
-                    ? $"{player.Username} already has the {roleName} role. No role changes were needed."
-                    : $"Set {player.Username} to the {roleName} role. Removed: {removedText}."
-                : $"No roles were changed for {player.Username}. {update.Details} Use /discord-rank-set manually.";
-
-            SetPromotionDiscordRankActionMetadata(
-                postedEvent,
-                available: false,
-                completed: true,
-                success: update.Success,
-                details: details);
-            db.LifecycleEvents.Add(new LifecycleEvent
-            {
-                PlayerId = player.Id,
-                EventType = "PROMOTION_DISCORD_RANK_ACTION_APPLIED",
-                MetadataJson = JsonUtil.Serialize(new
-                {
-                    CandidateId = candidate.Id,
-                    DiscordUserId = targetUserId.Value,
-                    Action = "set",
-                    RequestedRank = candidate.NewRank,
-                    AcceptedRank = update.Success ? candidate.NewRank : null,
-                    PreviousRank = candidate.OldRank,
-                    Success = update.Success,
-                    AlreadyCorrect = update.AlreadyCorrect,
-                    Details = update.Details,
-                    RemovedRoles = update.RemovedRoles.Select(x => x.Rank).ToArray(),
-                    HandledBy = component.User.Username,
-                    HandledByDiscordUserId = component.User.Id,
-                    Source = "discord",
-                    ChannelId = component.Channel.Id,
-                    DiscordMessageId = component.Message.Id
-                }),
-                Status = "DONE",
-                CreatedAt = DateTimeOffset.UtcNow
-            });
-            await db.SaveChangesAsync();
-
-            await TryUpdatePromotionCardHandledAsync(component, details, "approve");
-            await RespondToComponentAsync(
-                component,
-                update.Success
-                    ? $"Discord rank action completed: {details}"
-                    : $"Discord rank action stopped safely: {details}",
-                ephemeral: true);
+            update = await ApplyPromotionDiscordRankRoleAsync(
+                guildUser, candidate, selectedRole, rankRoles, guild);
         }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Failed applying automatic Discord rank action for promotion candidate {CandidateId}.", candidateId);
-            var details = $"Discord rank update for {player.Username} to {RankRules.NormalizeRankName(candidate.NewRank)} did not complete. Verify the member's rank roles before retrying, then use /discord-rank-set manually if needed. {ex.Message}";
-            SetPromotionDiscordRankActionMetadata(
-                postedEvent,
-                available: false,
-                completed: true,
-                success: false,
-                details: details);
+            var failure = $"Discord rank update for {player.Username} to {normalizedNewRank} did not complete. Verify the member's rank roles before retrying, then use /discord-rank-set manually if needed.";
+            SetPromotionDiscordRankActionMetadata(postedEvent, available: false, completed: true, success: false, details: failure);
             await db.SaveChangesAsync();
-            await TryUpdatePromotionCardHandledAsync(component, details, "approve");
-            await RespondToComponentAsync(component, details, ephemeral: true);
+            if (tx is not null) await tx.CommitAsync();
+            await TryUpdatePromotionCardHandledAsync(component, failure, "approve");
+            await RespondToComponentAsync(component, failure, ephemeral: true);
+            return;
         }
+
+        // A policy rejection made no Discord writes. Keep the receipt and a
+        // working picker, rather than recording a completed role operation.
+        if (!update.Success)
+        {
+            var reason = IncompatiblePromotionRole(update.Details);
+            if (tx is not null) await tx.CommitAsync();
+            await TryUpdatePromotionCardHandledAsync(component, reason, "approve",
+                BuildPromotionDiscordRankActionComponents(candidate.Id, candidate.NewRank, version, canConfirm: false));
+            await RespondToComponentAsync(component, reason, ephemeral: true);
+            return;
+        }
+
+        var roleName = string.IsNullOrWhiteSpace(selectedRole.RoleName)
+            ? normalizedNewRank
+            : selectedRole.RoleName;
+        var removedText = update.RemovedRoles.Count == 0
+            ? "none"
+            : string.Join(", ", update.RemovedRoles.Select(x => x.RoleName));
+        var details = update.AlreadyCorrect
+            ? $"{player.Username} already has the {roleName} role. No role changes were needed."
+            : $"Set {player.Username} to the {roleName} role. Removed: {removedText}.";
+
+        SetPromotionDiscordRankActionMetadata(
+            postedEvent,
+            available: false,
+            completed: true,
+            success: true,
+            details: details);
+        db.LifecycleEvents.Add(new LifecycleEvent
+        {
+            PlayerId = player.Id,
+            EventType = "PROMOTION_DISCORD_RANK_ACTION_APPLIED",
+            MetadataJson = JsonUtil.Serialize(new
+            {
+                CandidateId = candidate.Id,
+                DiscordUserId = target.Value,
+                Action = "set",
+                RequestedRank = candidate.NewRank,
+                AcceptedRank = candidate.NewRank,
+                PreviousRank = candidate.OldRank,
+                Success = true,
+                AlreadyCorrect = update.AlreadyCorrect,
+                Details = update.Details,
+                RemovedRoles = update.RemovedRoles.Select(x => x.Rank).ToArray(),
+                HandledBy = component.User.Username,
+                HandledByDiscordUserId = component.User.Id,
+                Source = "discord",
+                ChannelId = component.Channel.Id,
+                DiscordMessageId = component.Message.Id
+            }),
+            Status = "DONE",
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync();
+        if (tx is not null) await tx.CommitAsync();
+
+        await TryUpdatePromotionCardHandledAsync(component, details, "approve");
+        await RespondToComponentAsync(component, $"Discord rank action completed: {details}", ephemeral: true);
     }
 
     private sealed record PromotionDiscordRankRoleUpdateResult(
@@ -1544,13 +1506,15 @@ public class DiscordPromotionBotWorker(
         string Details,
         IReadOnlyList<DiscordRankRole> RemovedRoles);
 
-    private static async Task<PromotionDiscordRankRoleUpdateResult> ApplyPromotionDiscordRankRoleAsync(
+    private static string IncompatiblePromotionRole(string details) =>
+        $"No roles were changed. {details} Check the account and use Choose any Discord user to select a different member.";
+
+    private static (DiscordPromotionRankRoleDecision Decision, IReadOnlyList<DiscordRankRole> Existing)
+        EvaluatePromotionRole(
         IGuildUser guildUser,
-        string oldRank,
-        string newRank,
-        DiscordRankRole selectedRole,
+        PromotionCandidate candidate,
         DiscordRankRoleConfiguration rankRoles,
-        SocketGuild guild)
+        IGuild guild)
     {
         var existingRankRoles = GetDiscordRankRolesForUser(guildUser, rankRoles);
         var existingRoleNames = existingRankRoles
@@ -1559,16 +1523,24 @@ public class DiscordPromotionBotWorker(
                 string.Equals(x, PromotionDiscordActionRules.GuestRoleName, StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(x, "Recruit", StringComparison.OrdinalIgnoreCase)))
             .ToList();
-        var guestRoles = GetDiscordGuestRolesForUser(guildUser, guild, rankRoles);
-        var decision = PromotionDiscordActionRules.EvaluateRankRoleState(
-            oldRank,
-            newRank,
-            existingRoleNames);
+        return (PromotionDiscordActionRules.EvaluateRankRoleState(
+            candidate.OldRank, candidate.NewRank, existingRoleNames), existingRankRoles);
+    }
+
+    private static async Task<PromotionDiscordRankRoleUpdateResult> ApplyPromotionDiscordRankRoleAsync(
+        IGuildUser guildUser,
+        PromotionCandidate candidate,
+        DiscordRankRole selectedRole,
+        DiscordRankRoleConfiguration rankRoles,
+        IGuild guild)
+    {
+        var (decision, existingRankRoles) = EvaluatePromotionRole(guildUser, candidate, rankRoles, guild);
         if (!decision.CanApply)
         {
             return new PromotionDiscordRankRoleUpdateResult(false, false, decision.Details, []);
         }
 
+        var guestRoles = GetDiscordGuestRolesForUser(guildUser, guild, rankRoles);
         var userRoleIds = guildUser is SocketGuildUser socketUser
             ? socketUser.Roles.Select(x => x.Id).ToHashSet()
             : guildUser.RoleIds.ToHashSet();
@@ -1669,7 +1641,7 @@ public class DiscordPromotionBotWorker(
             if (choice?.Player.Username != candidate.Username || choice.Player.Status != candidate.Status) continue;
             var label = ShortenHistoryText($"{candidate.Username} ({candidate.CurrentRank})", 100);
             var description = candidate.Status == PlayerStatus.REMOVED_CONFIRMED
-                ? "Removed tracker record"
+                ? "Marked removed; history kept"
                 : "Missing from current roster";
             menu.AddOption(
                 label,
@@ -1712,86 +1684,25 @@ public class DiscordPromotionBotWorker(
             .Build();
     }
 
-    private static MessageComponent BuildPromotionDiscordRankActionComponents(int candidateId, string newRank) =>
-        BuildPromotionDiscordRankActionComponents(candidateId, newRank, allowAlternateSelection: false);
-
     private static MessageComponent BuildPromotionDiscordRankActionComponents(
         int candidateId,
         string newRank,
-        bool allowAlternateSelection)
+        string version,
+        bool canConfirm)
     {
-        var builder = new ComponentBuilder()
-            .WithButton(
-                $"Set Discord rank: {RankRules.NormalizeRankName(newRank)}",
-                $"promo:discord-rank:{candidateId}",
-                ButtonStyle.Primary);
-
-        if (allowAlternateSelection)
-        {
-            builder.WithButton(
-                "Choose suggested match",
-                $"promo:discord-select:{candidateId}",
-                ButtonStyle.Secondary);
-            builder.WithButton(
-                "Choose any Discord user",
-                $"promo:discord-user-select:{candidateId}",
-                ButtonStyle.Secondary);
-        }
-
-        return builder.Build();
+        var builder = new ComponentBuilder();
+        if (canConfirm)
+            builder.WithButton($"Set Discord rank: {RankRules.NormalizeRankName(newRank)}",
+                $"promo:discord-rank:{candidateId}:{version}", ButtonStyle.Primary);
+        return builder.WithButton("Choose any Discord user",
+            $"promo:discord-user-select:{candidateId}:{version}", ButtonStyle.Secondary).Build();
     }
 
-    private static MessageComponent BuildPromotionDiscordMemberPickerButtonComponents(int candidateId) =>
-        new ComponentBuilder()
-            .WithButton(
-                "Choose suggested Discord user",
-                $"promo:discord-select:{candidateId}",
-                ButtonStyle.Secondary)
-            .WithButton(
-                "Choose any Discord user",
-                $"promo:discord-user-select:{candidateId}",
-                ButtonStyle.Secondary)
-            .Build();
-
-    private static MessageComponent BuildPromotionDiscordMemberPickerMenu(
-        int candidateId,
-        string newRank,
-        IReadOnlyList<DiscordMemberGuessMatch> matches)
-    {
-        var menu = new SelectMenuBuilder()
-            .WithCustomId($"promo:discord-member:{candidateId}")
-            .WithPlaceholder($"Choose Discord user for {RankRules.NormalizeRankName(newRank)}")
-            .WithMinValues(1)
-            .WithMaxValues(1);
-
-        foreach (var match in matches.Take(25).DistinctBy(x => x.UserId))
-        {
-            var label = ShortenHistoryText(
-                $"{match.DisplayLabel} ({match.Strength.ToString().ToLowerInvariant()}, {match.Score}%)",
-                100);
-            var description = ShortenHistoryText(
-                $"{match.MatchedField}: {match.MatchedValue}",
-                100);
-            menu.AddOption(
-                label,
-                match.UserId.ToString(CultureInfo.InvariantCulture),
-                description);
-        }
-
-        return new ComponentBuilder()
-            .WithSelectMenu(menu)
-            .WithButton(
-                "Choose a different Discord user",
-                $"promo:discord-user-select:{candidateId}",
-                ButtonStyle.Secondary)
-            .Build();
-    }
-
-    private static MessageComponent BuildPromotionDiscordUserPickerMenu(int candidateId, string newRank) =>
+    private static MessageComponent BuildPromotionDiscordUserPickerMenu(int candidateId, string newRank, string version, ulong messageId) =>
         new ComponentBuilder()
             .WithSelectMenu(
                 new SelectMenuBuilder()
-                    .WithCustomId($"promo:discord-user:{candidateId}")
+                    .WithCustomId($"promo:discord-user:{candidateId}:{version}:{messageId}")
                     .WithType(ComponentType.UserSelect)
                     .WithPlaceholder($"Choose any Discord user for {RankRules.NormalizeRankName(newRank)}")
                     .WithMinValues(1)
@@ -1808,81 +1719,152 @@ public class DiscordPromotionBotWorker(
             : $"{displayName} (@{user.Username})";
     }
 
-    private async Task<LifecycleEvent?> FindPromotionPostedEventAsync(
-        TrackerDbContext db,
-        int playerId,
-        int candidateId,
-        ulong messageId)
+    private static bool MatchesPromotionCard(
+        LifecycleEvent post, SocketMessageComponent component, string username, bool allowLegacyChannel = false)
     {
-        var postedEvents = await db.LifecycleEvents
-            .Where(x => x.EventType == "PROMOTION_DISCORD_POSTED" && x.PlayerId == playerId)
-            .OrderByDescending(x => x.CreatedAt)
-            .ToListAsync();
-
-        return postedEvents.FirstOrDefault(x =>
-                   MetadataIntEquals(x.MetadataJson, "CandidateId", candidateId) &&
-                   ExtractUlong(x.MetadataJson, "DiscordMessageId") == messageId) ??
-               postedEvents.FirstOrDefault(x => MetadataIntEquals(x.MetadataJson, "CandidateId", candidateId));
+        var metadata = ReadLifecycleMetadata(post.MetadataJson);
+        return MetadataUlongEquals(post.MetadataJson, "DiscordMessageId", component.Message.Id) &&
+            (allowLegacyChannel && !metadata.ContainsKey("ChannelId") ||
+                MetadataUlongEquals(post.MetadataJson, "ChannelId", component.Channel.Id)) &&
+            (!metadata.ContainsKey("PlayerName") ||
+                MetadataStringEquals(post.MetadataJson, "PlayerName", username, StringComparison.Ordinal));
     }
 
-    private async Task<ulong?> ResolvePromotionDiscordRankTargetUserIdAsync(
-        TrackerDbContext db,
-        LifecycleEvent postedEvent,
-        string playerName,
-        CancellationToken ct)
+    // Merge transfers the candidate AND its delivery history. The name can stay
+    // identical, and a delayed Discord edit cannot revoke an already sent click.
+    // Read both event kinds in one snapshot, including completed merge actions.
+    // Receipt registration and merge take the same player lock: earlier posts
+    // (also legacy ones without a rendered player ID) cannot cross that boundary.
+    private static async Task<List<LifecycleEvent>> ReadPromotionPostsAsync(
+        IQueryable<LifecycleEvent> events, int playerId, string? playerName, CancellationToken ct)
     {
-        var metadata = ReadLifecycleMetadata(postedEvent.MetadataJson);
+        var history = await events
+            .Where(x => x.PlayerId == playerId &&
+                (x.EventType == "PROMOTION_DISCORD_POSTED" || x.EventType == "MERGE_ACTION_APPLIED"))
+            .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
+            .ToListAsync(ct);
+        return CurrentPromotionPosts(history, playerId, playerName).ToList();
+    }
 
-        var selectedUserIdText = PickLifecycleValue(metadata, "DiscordRankActionSelectedUserId");
-        if (ulong.TryParse(selectedUserIdText, NumberStyles.None, CultureInfo.InvariantCulture, out var selectedUserId))
+    private static IEnumerable<LifecycleEvent> CurrentPromotionPosts(
+        IReadOnlyList<LifecycleEvent> history, int playerId, string? playerName)
+    {
+        var boundary = history.Where(x => x.PlayerId == playerId && x.EventType == "MERGE_ACTION_APPLIED" &&
+                LifecycleMetadataMatcher.TryGetStringProperty(x.MetadataJson, "Action", out var action) &&
+                IsIdentityMerge(action))
+            .Select(x => x.Id).DefaultIfEmpty().Max();
+        foreach (var post in history)
         {
-            var isCustomSelection = bool.TryParse(
-                PickLifecycleValue(metadata, "DiscordRankActionSelectionIsCustom"),
-                out var parsedCustomSelection) && parsedCustomSelection;
-            if (isCustomSelection)
+            if (post.PlayerId != playerId || post.EventType != "PROMOTION_DISCORD_POSTED" || post.Id <= boundary)
+                continue;
+            var metadata = ReadLifecycleMetadata(post.MetadataJson);
+            var bound = metadata.ContainsKey("PostedPlayerId");
+            if (bound && !MetadataIntEquals(post.MetadataJson, "PostedPlayerId", playerId)) continue;
+            if (playerName is not null && (bound || metadata.ContainsKey("PlayerName")) &&
+                !MetadataStringEquals(post.MetadataJson, "PlayerName", playerName, StringComparison.Ordinal)) continue;
+            yield return post;
+        }
+    }
+
+    private static bool IsIdentityMerge(string action) =>
+        action.Trim().ToLowerInvariant() is "confirm" or "reassign" or "manual-reassign" or "merge";
+
+    private static async Task<LifecycleEvent?> FindPromotionPostedEventAsync(
+        IQueryable<LifecycleEvent> events, int playerId, string playerName, int candidateId,
+        ulong messageId, CancellationToken ct)
+    {
+        var postedEvents = await ReadPromotionPostsAsync(events, playerId, playerName, ct);
+
+        var current = postedEvents.FirstOrDefault(x => MetadataIntEquals(x.MetadataJson, "CandidateId", candidateId));
+        return current is not null && !IsPromotionPostedSupersededByMerge(current) &&
+            MetadataUlongEquals(current.MetadataJson, "DiscordMessageId", messageId) ? current : null;
+    }
+
+    private const string MissingRankUser =
+        "This account is unavailable or not a human member of this guild. No roles changed. Choose any Discord user on the current card or run /discord-rank-review-post.";
+
+    private string? PromotionRankConfigurationIssue(PromotionCandidate candidate)
+    {
+        if (_options.GuildId == 0) return "Discord rank updates require a configured guild.";
+        var guild = testHooks?.RankGuild ?? _client?.GetGuild(_options.GuildId);
+        var mapped = new HashSet<ulong>();
+        foreach (var rank in DiscordRankNames)
+            if (TryGetConfiguredRankRoleId(rank, out var mappedId) && !mapped.Add(mappedId))
+                return "Multiple ranks share a Discord role. Correct RankRoleIds, then run /discord-rank-review-post.";
+        foreach (var rank in new[] { candidate.NewRank, candidate.OldRank })
+        {
+            if (rank == candidate.OldRank && rank.Equals("Recruit", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!TryGetConfiguredRankRoleId(rank, out var roleId))
+                return $"Discord rank updates are unavailable. Configure RankRoleIds for {rank}, then run /discord-rank-review-post.";
+            if (guild?.Id != _options.GuildId || guild.GetRole(roleId) is null)
+                return $"The configured Discord role for {rank} is unavailable. Check guild access and RankRoleIds, then run /discord-rank-review-post.";
+        }
+        return null;
+    }
+
+    private static ulong? ExactPromotionTarget(Player player, LifecycleEvent post)
+    {
+        if (ExtractUlong(post.MetadataJson, "DiscordRankActionSelectedUserId").HasValue ||
+            !MetadataStringEquals(post.MetadataJson, "DiscordMatchIsUniqueExact", "true")) return null;
+        var match = PromotionDiscordActionRules.FindUniqueExactMatch(new(ReadPromotionDiscordMatchCandidates(post.MetadataJson)));
+        return match is not null && SameRankUsername(player.Username, match.PlayerAlias) &&
+            SameRankUsername(player.Username, match.MatchedValue) &&
+            MetadataUlongEquals(post.MetadataJson, "DiscordMatchUserId", match.UserId) ? match.UserId : null;
+    }
+
+    // One eligible suggestion at most. A fuzzy/previous/ambiguous name is a
+    // discovery hint, never a choice that will become a dead confirmation.
+    private async Task<(string Hint, MessageComponent? Controls)> PromotionRankOfferAsync(
+        TrackerDbContext db, PromotionCandidate candidate, LifecycleEvent? post, int? initializingApproval = null)
+    {
+        if (PromotionRankConfigurationIssue(candidate) is { } issue)
+            return (issue, null);
+        if (post is null || ExtractUlong(post.MetadataJson, "ChannelId") is not ulong channelId ||
+            ExtractUlong(post.MetadataJson, "DiscordMessageId") is not ulong messageId ||
+            await ReadPromotionRankActionAsync(db, candidate.Id,
+                PromotionRankVersion(candidate, ExtractString(post.MetadataJson, "PlayerName") ?? "", post),
+                channelId, messageId, initializingApproval)
+                is not { } current || current.Post.Id != post.Id || current.Post.MetadataJson != post.MetadataJson)
+            return (StaleDiscordRank, null);
+
+        var selected = ExtractUlong(post.MetadataJson, "DiscordRankActionSelectedUserId");
+        var custom = selected.HasValue && MetadataStringEquals(post.MetadataJson, "DiscordRankActionSelectionIsCustom", "true");
+        var target = custom ? selected : ExactPromotionTarget(current.Player, post);
+        var guild = testHooks?.RankGuild ?? _client?.GetGuild(_options.GuildId);
+        var hint = "No unique current-name match. Verify the account with Choose any Discord user, then confirm here.";
+        var canConfirm = false;
+        if (target.HasValue && guild is not null)
+        {
+            try
             {
-                return selectedUserId;
+                var member = await ReadRankMemberAsync(guild, target.Value);
+                if (member is { IsBot: false } && (custom || await CurrentRankMatchAsync(current.Player, guild, member) is not null))
+                {
+                    var (decision, _) = EvaluatePromotionRole(member, current.Candidate, BuildDiscordRankRoleConfiguration(guild), guild);
+                    canConfirm = decision.CanApply;
+                    hint = canConfirm
+                        ? $"{(custom ? "Chosen Discord member" : "Exact Discord match")}: {FormatPromotionDiscordUserLabel(member)} (ID {member.Id}). Confirm the rank role below."
+                        : IncompatiblePromotionRole(decision.Details);
+                }
+                else if (custom) hint = MissingRankUser;
             }
-
-            var matchOptions = await ResolvePromotionDiscordMatchOptionsAsync(db, postedEvent, playerName, ct);
-            return matchOptions.Any(x => x.UserId == selectedUserId) ? selectedUserId : null;
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Unable to verify Discord member for promotion {CandidateId}.", candidate.Id);
+                hint = "Could not verify the Discord member. Check the account with Choose any Discord user, then confirm here.";
+            }
         }
 
-        if (metadata.ContainsKey("DiscordMatchIsUniqueExact"))
-        {
-            var isUniqueExact = bool.TryParse(
-                PickLifecycleValue(metadata, "DiscordMatchIsUniqueExact"),
-                out var parsed) && parsed;
-            return isUniqueExact ? ExtractUlong(postedEvent.MetadataJson, "DiscordMatchUserId") : null;
-        }
-
-        var guess = await GuessDiscordMemberForPlayerAsync(db, postedEvent.PlayerId, playerName, ct);
-        SetPromotionDiscordMatchMetadata(postedEvent, guess);
-        var exactMatch = PromotionDiscordActionRules.FindUniqueExactMatch(guess);
-        if (exactMatch is null) return null;
-
-        return exactMatch.UserId;
-    }
-
-    private async Task<IReadOnlyList<DiscordMemberGuessMatch>> ResolvePromotionDiscordMatchOptionsAsync(
-        TrackerDbContext db,
-        LifecycleEvent postedEvent,
-        string playerName,
-        CancellationToken ct)
-    {
-        var metadata = ReadLifecycleMetadata(postedEvent.MetadataJson);
-        if (metadata.ContainsKey("DiscordMatchCandidates"))
-        {
-            return ReadPromotionDiscordMatchCandidates(postedEvent.MetadataJson);
-        }
-
-        var guess = await GuessDiscordMemberForPlayerAsync(db, postedEvent.PlayerId, playerName, ct);
-        SetPromotionDiscordMatchMetadata(postedEvent, guess);
-        return guess.Matches;
+        if (initializingApproval.HasValue)
+            SetPromotionDiscordRankActionMetadata(post, available: true, completed: false, success: null, details: null);
+        return (hint, BuildPromotionDiscordRankActionComponents(candidate.Id, candidate.NewRank,
+            PromotionRankVersion(current.Candidate, current.Player.Username, post), canConfirm));
     }
 
     private static string BuildPromotionPostedMetadata(
         int candidateId,
+        int playerId,
+        string playerName,
         ulong messageId,
         ulong channelId,
         string renderFingerprint,
@@ -1892,6 +1874,8 @@ public class DiscordPromotionBotWorker(
         return JsonUtil.Serialize(new
         {
             CandidateId = candidateId,
+            PostedPlayerId = playerId,
+            PlayerName = playerName,
             DiscordMessageId = messageId,
             ChannelId = channelId,
             RenderFingerprint = renderFingerprint,
@@ -1902,22 +1886,6 @@ public class DiscordPromotionBotWorker(
             DiscordRankActionAvailable = false,
             DiscordRankActionCompleted = false
         });
-    }
-
-    private static void SetPromotionDiscordMatchMetadata(
-        LifecycleEvent postedEvent,
-        DiscordMemberGuessResult discordGuess)
-    {
-        var exactDiscordMatch = PromotionDiscordActionRules.FindUniqueExactMatch(discordGuess);
-        var metadata = ParseLifecycleMetadataObject(postedEvent.MetadataJson);
-        metadata["DiscordMatchIsUniqueExact"] = exactDiscordMatch is not null;
-        metadata["DiscordMatchUserId"] = exactDiscordMatch is null
-            ? null
-            : JsonValue.Create(exactDiscordMatch.UserId);
-        metadata["DiscordMatchStrength"] = exactDiscordMatch?.Strength.ToString();
-        metadata["DiscordMatchCandidates"] = JsonSerializer.SerializeToNode(
-            discordGuess.Matches.Select(BuildPromotionDiscordMatchCandidateMetadata).ToArray());
-        postedEvent.MetadataJson = metadata.ToJsonString();
     }
 
     private static object BuildPromotionDiscordMatchCandidateMetadata(DiscordMemberGuessMatch match) =>
@@ -1995,13 +1963,15 @@ public class DiscordPromotionBotWorker(
     private static void SetPromotionDiscordRankActionSelectionMetadata(
         LifecycleEvent postedEvent,
         ulong selectedUserId,
-        string selectedLabel,
-        bool isCustomSelection)
+        string selectedLabel)
     {
         var metadata = ParseLifecycleMetadataObject(postedEvent.MetadataJson);
         metadata["DiscordRankActionSelectedUserId"] = selectedUserId;
         metadata["DiscordRankActionSelectedLabel"] = selectedLabel;
-        metadata["DiscordRankActionSelectionIsCustom"] = isCustomSelection;
+        metadata["DiscordRankActionSelectionIsCustom"] = true;
+        // Even A -> A and A -> B -> A are fresh choices. Reconstruction
+        // preserves this revision; only an accepted private selection mints it.
+        metadata["DiscordRankActionSelectionRevision"] = Guid.NewGuid().ToString("N");
         postedEvent.MetadataJson = metadata.ToJsonString();
     }
 
@@ -2048,7 +2018,8 @@ public class DiscordPromotionBotWorker(
         }
     }
 
-    private async Task UpdateComponentMessageAsync(SocketMessageComponent component, Embed embed)
+    private async Task UpdateComponentMessageAsync(
+        SocketMessageComponent component, Embed embed, MessageComponent? controls = null)
     {
         if (testHooks?.UpdateComponentMessageAsync is not null)
         {
@@ -2060,10 +2031,18 @@ public class DiscordPromotionBotWorker(
         {
             await userMessage.ModifyAsync(props =>
             {
-                props.Components = new ComponentBuilder().Build();
+                props.Components = controls ?? new ComponentBuilder().Build();
                 props.Embed = embed;
             });
         }
+    }
+
+    private static Embed HandledPromotionEmbed(IEmbed? source, string handledText, string action)
+    {
+        var builder = BuildHandledEmbed(source, handledText, action).ToEmbedBuilder();
+        // Don't leave a discovery-only name beside a verified selection.
+        builder.Fields.RemoveAll(field => field.Name is "Discord Match" or "Possible Discord Matches");
+        return builder.Build();
     }
 
     private async Task TryUpdatePromotionCardHandledAsync(
@@ -2072,8 +2051,18 @@ public class DiscordPromotionBotWorker(
         string action,
         MessageComponent? components = null)
     {
-        var embed = BuildHandledEmbed(component.Message.Embeds.FirstOrDefault(), handledText, action);
+        var embed = HandledPromotionEmbed(component.Message.Embeds.FirstOrDefault(), handledText, action);
+        if (components is null && testHooks?.UpdateComponentMessageAsync is { } update)
+        {
+            await update(component, embed);
+            return;
+        }
         var resolvedComponents = components ?? new ComponentBuilder().Build();
+        if (testHooks?.RenderPromotionControls is { } render)
+        {
+            render(resolvedComponents);
+            return;
+        }
         try
         {
             if (!component.HasResponded)
@@ -2101,7 +2090,7 @@ public class DiscordPromotionBotWorker(
         }
     }
 
-    private async Task TryUpdatePromotionCardHandledAsync(
+    private async Task<bool> TryUpdatePromotionCardHandledAsync(
         IMessageChannel channel,
         ulong messageId,
         string handledText,
@@ -2109,21 +2098,90 @@ public class DiscordPromotionBotWorker(
         MessageComponent? components = null)
     {
         var resolvedComponents = components ?? new ComponentBuilder().Build();
+        if (testHooks?.RenderPromotionControls is { } render)
+        {
+            render(resolvedComponents);
+            return true;
+        }
         try
         {
             var message = await channel.GetMessageAsync(messageId);
-            if (message is not IUserMessage userMessage) return;
+            if (message is not IUserMessage userMessage || message.Id != messageId) return false;
 
             await userMessage.ModifyAsync(props =>
             {
                 props.Components = resolvedComponents;
-                props.Embed = BuildHandledEmbed(userMessage.Embeds.FirstOrDefault(), handledText, action);
+                props.Embed = HandledPromotionEmbed(userMessage.Embeds.FirstOrDefault(), handledText, action);
             });
+            return true;
         }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Failed to update promotion card message {MessageId} after Discord member selection.", messageId);
+            return false;
         }
+    }
+
+    private async Task<ReviewCase?> PrepareMissingActionAsync(
+        TrackerDbContext db, SocketMessageComponent component, string[] parts, int playerId,
+        IWiseOldManClient womClient, MissingProviderOutcomes providers, bool womOrigin)
+    {
+        var cases = await ReviewCases.ReadAsync(db, CancellationToken.None);
+        var review = cases.Get(playerId);
+        if (review is null || parts.Length != 4 || !review.Matches(parts[3]) || !review.IsMissing ||
+            (womOrigin ? review.WomRequiredId : review.TempleRequiredId) is null)
+        {
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
+            return null;
+        }
+        if (cases.IsControlled(review.Player))
+        {
+            await RespondToComponentAsync(component,
+                "This identity is controlled by an open rename review. No missing-player action was applied.",
+                ephemeral: true);
+            return null;
+        }
+        if (parts[1] != "remove") return review;
+        if (!MissingReviewLifecycle.HasSingleOwner(cases, review))
+        {
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
+            return null;
+        }
+
+        // Verify the originating roster before locking or touching the other
+        // provider. A stale card or passive cache is never evidence of absence.
+        bool? present;
+        if (womOrigin)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            present = await ReadFreshWomMembershipAsync(womClient, review.Player.Username, timeout.Token);
+            providers.Wom = providers.Wom.WithMembership(present);
+        }
+        else
+        {
+            var groupId = TempleRoster.GetGroupId(configuration);
+            await templeRosterCache.InvalidateAsync(groupId, CancellationToken.None);
+            present = await IsPlayerInTempleGroupAsync(review.Player.Username, groupId, forceRefresh: true);
+            providers.Temple = providers.Temple.WithMembership(present);
+        }
+        if (present is false) return review;
+        await RespondToComponentAsync(component,
+            $"{MissingReviewLifecycle.RemovalBlocked} {providers.Describe()}", ephemeral: true);
+        return null;
+    }
+
+    private async Task<Player?> ReadLockedMissingPlayerAsync(
+        TrackerDbContext db, ReviewCase review, SocketMessageComponent component, MissingProviderOutcomes providers,
+        bool removing, DateTimeOffset? templeSighting = null)
+    {
+        var player = await db.Players.SingleOrDefaultAsync(p => p.Id == review.Player.Id);
+        if (player is not null && player.Status == review.Player.Status && player.Username == review.Player.Username &&
+            (removing ? await MissingReviewLifecycle.IsObservationCurrentAsync(db, review, CancellationToken.None, templeSighting)
+                      : await review.IsCurrentAsync(db, CancellationToken.None))) return player;
+
+        await RespondToComponentAsync(component,
+            removing ? $"{ReviewCases.ChangedDuringRequest} {providers.Describe()}" : ReviewCases.Stale, ephemeral: true);
+        return null;
     }
 
     private async Task HandleMissingTempleButtonAsync(SocketMessageComponent component, string[] parts)
@@ -2133,25 +2191,20 @@ public class DiscordPromotionBotWorker(
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
         var wiseOldManClient = scope.ServiceProvider.GetRequiredService<IWiseOldManClient>();
-        await using var tx = await ReviewCases.LockAsync(db, CancellationToken.None, playerId);
-        var cases = await ReviewCases.ReadAsync(db, CancellationToken.None);
-        var review = cases.Get(playerId);
-        var player = await db.Players.FirstOrDefaultAsync(x => x.Id == playerId);
-        if (player is null || review is null || parts.Length != 4 || !review.Matches(parts[3]) ||
-            !review.IsMissing || !review.TempleRequiredId.HasValue ||
-            player.Username != review.Player.Username || player.Status != review.Player.Status)
+        var providers = new MissingProviderOutcomes();
+        DateTimeOffset? sighting = action == "remove"
+            ? await MissingReviewLifecycle.LastSightingAsync(db, playerId, CancellationToken.None) : null;
+        var review = await PrepareMissingActionAsync(db, component, parts, playerId, wiseOldManClient, providers, womOrigin: false);
+        if (review is null) return;
+        var gate = await ReviewCases.LockMissingAsync(db, playerId, CancellationToken.None, wait: action != "remove");
+        if (!gate.Acquired)
         {
-            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
+            await RespondToComponentAsync(component, MissingReviewLifecycle.Busy, ephemeral: true);
             return;
         }
-        if (cases.IsControlled(review.Player))
-        {
-            await RespondToComponentAsync(
-                component,
-                "This identity is controlled by an open rename review. No missing-player action was applied.",
-                ephemeral: true);
-            return;
-        }
+        await using var tx = gate.Transaction;
+        var player = await ReadLockedMissingPlayerAsync(db, review, component, providers, action == "remove", sighting);
+        if (player is null) return;
         var renameDetection = await TryPrepareRenameReviewBeforeSensitiveActionAsync(
             db,
             expectedPreviousPlayerId: player.Id,
@@ -2166,31 +2219,22 @@ public class DiscordPromotionBotWorker(
         }
         if (action == "add")
         {
-            var templeGroupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
-            var templeOk = await AddPlayerToTempleAsync(player.Username);
-            await templeRosterCache.InvalidateAsync(templeGroupId, CancellationToken.None);
-            if (!await IsMissingReviewCurrentAsync(db, review, component)) return;
-            var womOk = await AddPlayerToWomAsync(player.Username);
-            if (!templeOk)
+            var templeGroupId = TempleRoster.GetGroupId(configuration);
+            if (templeGroupId <= 0)
             {
-                await RespondToComponentAsync(component, "Failed to add player to Temple/WiseOldMan.", ephemeral: true);
+                await RespondToComponentAsync(component, "Temple group ID is invalid. No changes were made.", ephemeral: true);
                 return;
             }
-
-            if (!womOk)
+            providers.Temple = await AddPlayerToTempleAsync(player.Username);
+            await templeRosterCache.InvalidateAsync(templeGroupId, CancellationToken.None);
+            if (!await IsMissingReviewCurrentAsync(db, review, component, providers)) return;
+            // Keep the existing Discord order: WOM is attempted even if Temple did not accept the request.
+            providers.Wom = await AddPlayerToWomAsync(player.Username);
+            if (providers.Temple.Request != MissingWrite.Accepted ||
+                !await MissingWomConditionMetAsync(wiseOldManClient, player.Username, providers, add: true))
             {
-                var womGroupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
-                var alreadyInWom = await IsPlayerInWiseOldManGroupAsync(
-                    wiseOldManClient,
-                    player.Username,
-                    womGroupId,
-                    CancellationToken.None,
-                    requireFresh: true);
-                if (!alreadyInWom)
-                {
-                    await RespondToComponentAsync(component, "Temple add succeeded, but WiseOldMan add failed.", ephemeral: true);
-                    return;
-                }
+                await ReportUnresolvedMissingAsync(component, providers);
+                return;
             }
 
             var templeMembership = await IsPlayerInTempleGroupAsync(
@@ -2198,18 +2242,14 @@ public class DiscordPromotionBotWorker(
                 templeGroupId,
                 CancellationToken.None,
                 forceRefresh: true);
+            providers.Temple = providers.Temple.WithMembership(templeMembership);
             if (templeMembership is not true)
             {
-                await RespondToComponentAsync(
-                    component,
-                    templeMembership is null
-                        ? "Temple add completed ambiguously; membership could not be verified. No review was resolved."
-                        : "Temple add did not appear in the fresh roster yet. No review was resolved.",
-                    ephemeral: true);
+                await ReportUnresolvedMissingAsync(component, providers);
                 return;
             }
 
-            if (!await IsMissingReviewCurrentAsync(db, review, component)) return;
+            if (!await IsMissingReviewCurrentAsync(db, review, component, providers)) return;
             player.Status = PlayerStatus.ACTIVE;
             await CloseReviewedEventsAsync(db, review, CancellationToken.None);
         }
@@ -2218,23 +2258,13 @@ public class DiscordPromotionBotWorker(
             var womOnlyIds = await db.LifecycleEvents.AsNoTracking()
                 .Where(x => x.EventType == "WOM_ONLY_ACTION_REQUIRED" && x.Status == "OPEN")
                 .Select(x => x.Id).ToArrayAsync();
-            var womRemoved = await RemovePlayerFromWomAsync(player.Username);
-            if (!womRemoved)
+            providers.Wom = await RemovePlayerFromWomAsync(player.Username);
+            if (!await MissingWomConditionMetAsync(wiseOldManClient, player.Username, providers, add: false))
             {
-                var womGroupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
-                var stillInWom = await IsPlayerInWiseOldManGroupAsync(
-                    wiseOldManClient,
-                    player.Username,
-                    womGroupId,
-                    CancellationToken.None,
-                    requireFresh: true);
-                if (stillInWom)
-                {
-                    await RespondToComponentAsync(component, "Failed to remove player from WiseOldMan.", ephemeral: true);
-                    return;
-                }
+                await ReportUnresolvedMissingAsync(component, providers);
+                return;
             }
-            if (!await IsMissingReviewCurrentAsync(db, review, component)) return;
+            if (!await IsMissingReviewCurrentAsync(db, review, component, providers, removing: true, templeSighting: sighting)) return;
             player.Status = PlayerStatus.REMOVED_CONFIRMED;
             await CloseReviewedEventsAsync(db, review, CancellationToken.None);
             await CloseOpenWomOnlyRequiredEventsAsync(db, NormalizeUsername(player.Username), womOnlyIds);
@@ -2262,6 +2292,7 @@ public class DiscordPromotionBotWorker(
                 RequiredEventId = review.TempleRequiredId,
                 ReviewVersion = review.Version,
                 Action = action,
+                Providers = providers,
                 HandledBy = component.User.Username,
                 HandledByDiscordUserId = component.User.Id,
                 Source = "discord",
@@ -2274,8 +2305,8 @@ public class DiscordPromotionBotWorker(
         await db.SaveChangesAsync();
         if (tx is not null) await tx.CommitAsync();
 
-        var handled = $"Handled by {component.User.Username} ({action})";
-        await UpdateComponentMessageAsync(component, BuildHandledEmbed(component.Message.Embeds.FirstOrDefault(), handled, action == "add" ? "approve" : "dismiss"));
+        await UpdateComponentMessageAsync(component,
+            MissingReviewOutcomeEmbed.FromDiscord(player.Username, action, component.User.Username, providers));
 
         ScheduleChannelMessageDelete(
             db,
@@ -2294,25 +2325,18 @@ public class DiscordPromotionBotWorker(
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
         var wiseOldManClient = scope.ServiceProvider.GetRequiredService<IWiseOldManClient>();
-        await using var tx = await ReviewCases.LockAsync(db, CancellationToken.None, playerId);
-        var cases = await ReviewCases.ReadAsync(db, CancellationToken.None);
-        var review = cases.Get(playerId);
-        var player = await db.Players.FirstOrDefaultAsync(x => x.Id == playerId);
-        if (player is null || review is null || parts.Length != 4 || !review.Matches(parts[3]) ||
-            !review.IsMissing || !review.WomRequiredId.HasValue ||
-            player.Username != review.Player.Username || player.Status != review.Player.Status)
+        var providers = new MissingProviderOutcomes();
+        var review = await PrepareMissingActionAsync(db, component, parts, playerId, wiseOldManClient, providers, womOrigin: true);
+        if (review is null) return;
+        var gate = await ReviewCases.LockMissingAsync(db, playerId, CancellationToken.None, wait: action != "remove");
+        if (!gate.Acquired)
         {
-            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
+            await RespondToComponentAsync(component, MissingReviewLifecycle.Busy, ephemeral: true);
             return;
         }
-        if (cases.IsControlled(review.Player))
-        {
-            await RespondToComponentAsync(
-                component,
-                "This identity is controlled by an open rename review. No missing-player action was applied.",
-                ephemeral: true);
-            return;
-        }
+        await using var tx = gate.Transaction;
+        var player = await ReadLockedMissingPlayerAsync(db, review, component, providers, action == "remove");
+        if (player is null) return;
 
         var renameDetection = await TryPrepareRenameReviewBeforeSensitiveActionAsync(
             db,
@@ -2329,23 +2353,13 @@ public class DiscordPromotionBotWorker(
 
         if (action == "reinstate")
         {
-            var womOk = await AddPlayerToWomAsync(player.Username);
-            if (!womOk)
+            providers.Wom = await AddPlayerToWomAsync(player.Username);
+            if (!await MissingWomConditionMetAsync(wiseOldManClient, player.Username, providers, add: true))
             {
-                var womGroupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
-                var alreadyInWom = await IsPlayerInWiseOldManGroupAsync(
-                    wiseOldManClient,
-                    player.Username,
-                    womGroupId,
-                    CancellationToken.None,
-                    requireFresh: true);
-                if (!alreadyInWom)
-                {
-                    await RespondToComponentAsync(component, "Failed to reinstate player in WiseOldMan.", ephemeral: true);
-                    return;
-                }
+                await ReportUnresolvedMissingAsync(component, providers);
+                return;
             }
-            if (!await IsMissingReviewCurrentAsync(db, review, component)) return;
+            if (!await IsMissingReviewCurrentAsync(db, review, component, providers)) return;
             player.Status = PlayerStatus.ACTIVE;
             await CloseReviewedEventsAsync(db, review, CancellationToken.None);
         }
@@ -2354,28 +2368,22 @@ public class DiscordPromotionBotWorker(
             var womOnlyIds = await db.LifecycleEvents.AsNoTracking()
                 .Where(x => x.EventType == "WOM_ONLY_ACTION_REQUIRED" && x.Status == "OPEN")
                 .Select(x => x.Id).ToArrayAsync();
-            var templeGroupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
-            var templeOk = await RemovePlayerFromTempleAsync(player.Username);
+            var templeGroupId = TempleRoster.GetGroupId(configuration);
+            providers.Temple = await RemovePlayerFromTempleAsync(player.Username);
             await templeRosterCache.InvalidateAsync(templeGroupId, CancellationToken.None);
             var stillInTemple = await IsPlayerInTempleGroupAsync(
                 player.Username,
                 templeGroupId,
                 CancellationToken.None,
                 forceRefresh: true);
+            providers.Temple = providers.Temple.WithMembership(stillInTemple);
             if (stillInTemple is not false)
             {
-                await RespondToComponentAsync(
-                    component,
-                    stillInTemple is null
-                        ? "TempleOSRS membership could not be verified; no removal was recorded."
-                        : templeOk
-                            ? "TempleOSRS accepted the removal, but the fresh roster still shows the player. No removal was recorded."
-                            : "Failed to remove player from TempleOSRS.",
-                    ephemeral: true);
+                await ReportUnresolvedMissingAsync(component, providers);
                 return;
             }
 
-            if (!await IsMissingReviewCurrentAsync(db, review, component)) return;
+            if (!await IsMissingReviewCurrentAsync(db, review, component, providers, removing: true)) return;
             player.Status = PlayerStatus.REMOVED_CONFIRMED;
             await CloseReviewedEventsAsync(db, review, CancellationToken.None);
             await CloseOpenWomOnlyRequiredEventsAsync(db, NormalizeUsername(player.Username), womOnlyIds);
@@ -2403,6 +2411,7 @@ public class DiscordPromotionBotWorker(
                 RequiredEventId = review.WomRequiredId,
                 ReviewVersion = review.Version,
                 Action = action,
+                Providers = providers,
                 HandledBy = component.User.Username,
                 HandledByDiscordUserId = component.User.Id,
                 Source = "discord",
@@ -2415,8 +2424,8 @@ public class DiscordPromotionBotWorker(
         await db.SaveChangesAsync();
         if (tx is not null) await tx.CommitAsync();
 
-        var handled = $"Handled by {component.User.Username} ({action})";
-        await UpdateComponentMessageAsync(component, BuildHandledEmbed(component.Message.Embeds.FirstOrDefault(), handled, action == "reinstate" ? "approve" : "dismiss"));
+        await UpdateComponentMessageAsync(component,
+            MissingReviewOutcomeEmbed.FromDiscord(player.Username, action, component.User.Username, providers));
 
         ScheduleChannelMessageDelete(
             db,
@@ -2745,18 +2754,6 @@ public class DiscordPromotionBotWorker(
             }
 
             if (!component.HasResponded) await component.DeferAsync(ephemeral: true);
-            if (customId.StartsWith("promo:discord-user:", StringComparison.OrdinalIgnoreCase))
-            {
-                if (!HasDiscordAdminRole(component.User))
-                {
-                    await RespondToComponentAsync(component, "You need the admin role for this action.", ephemeral: true);
-                    return;
-                }
-
-                await HandlePromotionDiscordUserSelectAsync(component, customId);
-                return;
-            }
-
             if (customId.StartsWith("promo:", StringComparison.OrdinalIgnoreCase))
             {
                 if (!HasDiscordAdminRole(component.User))
@@ -2765,7 +2762,7 @@ public class DiscordPromotionBotWorker(
                     return;
                 }
 
-                await HandlePromotionDiscordMemberSelectAsync(component, customId);
+                await HandlePromotionDiscordSelectionAsync(component, customId);
                 return;
             }
 
@@ -2804,7 +2801,7 @@ public class DiscordPromotionBotWorker(
             await using var selectionScope = scopeFactory.CreateAsyncScope();
             var snapshot = await ReviewCases.ReadAsync(selectionScope.ServiceProvider.GetRequiredService<TrackerDbContext>(), CancellationToken.None);
             var choice = snapshot.Get(previousId);
-            if (choice is null || !choice.Matches(previousVersion))
+            if (choice is null || !choice.IsSelectablePrevious || !choice.Matches(previousVersion))
             {
                 await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
                 return;
@@ -2951,14 +2948,15 @@ public class DiscordPromotionBotWorker(
             return;
         }
 
-        var postedEvents = await db.LifecycleEvents
-            .Where(x => x.EventType == "PROMOTION_DISCORD_POSTED")
-            .OrderByDescending(x => x.CreatedAt)
-            .ToListAsync();
-        var postedEvent = postedEvents.FirstOrDefault(x =>
-            MetadataIntEquals(x.MetadataJson, "CandidateId", candidateId) &&
-            ExtractUlong(x.MetadataJson, "DiscordMessageId") == messageId);
-        var channelId = postedEvent is null ? null : ExtractUlong(postedEvent.MetadataJson, "ChannelId");
+        var postedEvents = await ReadPromotionPostsAsync(
+            db.LifecycleEvents, candidate.PlayerId, owner.Player.Username, CancellationToken.None);
+        var postedEvent = postedEvents.FirstOrDefault(x => MetadataIntEquals(x.MetadataJson, "CandidateId", candidateId));
+        if (postedEvent is null || !MetadataUlongEquals(postedEvent.MetadataJson, "DiscordMessageId", messageId))
+        {
+            await RespondModalAsync(modal, ReviewCases.Stale, true);
+            return;
+        }
+        var channelId = ExtractUlong(postedEvent.MetadataJson, "ChannelId");
         if (!channelId.HasValue)
         {
             await RespondModalAsync(modal, "The promotion card could not be located.", true);
@@ -3042,6 +3040,39 @@ public class DiscordPromotionBotWorker(
             return;
         }
 
+        // A case version identifies the decision, not its delivery. A discarded
+        // send can have the same menu and version as a later replacement.
+        var postedEvents = await ReadPromotionPostsAsync(
+            db.LifecycleEvents, candidate.PlayerId, newPlayer.Username, CancellationToken.None);
+        var promotionPosted = postedEvents.FirstOrDefault(x => MetadataIntEquals(x.MetadataJson, "CandidateId", candidate.Id));
+        if (promotionPosted is null || !MatchesPromotionCard(promotionPosted, component, newPlayer.Username) ||
+            IsPromotionPostedSupersededByMerge(promotionPosted) != owner.MergeRequiredId.HasValue)
+        {
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
+            return;
+        }
+
+        // Re-selecting a previous identity is valid only on the current inline
+        // merge card, not on another superseded promotion or an old requeue.
+        LifecycleEvent? mergePosted = null;
+        if (owner.MergeRequiredId is { } mergeId)
+        {
+            var mergePosts = await db.LifecycleEvents
+                .Where(x => x.PlayerId == candidate.PlayerId && x.EventType == "MERGE_DISCORD_POSTED")
+                .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
+                .ToListAsync();
+            mergePosted = mergePosts.FirstOrDefault(x => MetadataIntEquals(x.MetadataJson, "RequiredEventId", mergeId));
+            if (!MetadataStringEquals(promotionPosted.MetadataJson, "InlineMergeCard", "true") ||
+                !MetadataIntEquals(promotionPosted.MetadataJson, "MergeActionRequiredEventId", mergeId) ||
+                mergePosted is null || WasRequeued(mergePosted) || !IsInlineMergePost(mergePosted) ||
+                !MatchesPromotionCard(mergePosted, component, newPlayer.Username) ||
+                !MetadataStringEquals(mergePosted.MetadataJson, "ReviewVersion", owner.Version, StringComparison.Ordinal))
+            {
+                await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
+                return;
+            }
+        }
+
         var now = DateTimeOffset.UtcNow;
         var metadata = JsonUtil.Serialize(new
         {
@@ -3098,32 +3129,16 @@ public class DiscordPromotionBotWorker(
             return;
         }
 
-        var postedEvents = await db.LifecycleEvents
-            .Where(x => x.EventType == "PROMOTION_DISCORD_POSTED")
-            .OrderByDescending(x => x.CreatedAt)
-            .ToListAsync();
-        var promotionPosted = postedEvents.FirstOrDefault(x =>
-            MetadataIntEquals(x.MetadataJson, "CandidateId", candidate.Id) &&
-            ExtractUlong(x.MetadataJson, "DiscordMessageId") == component.Message.Id);
-        if (promotionPosted is not null)
-        {
-            var promotionMetadata = ReadLifecycleMetadata(promotionPosted.MetadataJson);
-            promotionMetadata["SupersededByMerge"] = "true";
-            promotionMetadata["InlineMergeCard"] = "true";
-            promotionMetadata["SuggestedPrevious"] = previousPlayer.Username;
-            promotionMetadata["PreviousPlayerId"] = previousPlayer.Id.ToString(CultureInfo.InvariantCulture);
-            promotionMetadata["MergeActionRequiredEventId"] = requiredEvent.Id.ToString(CultureInfo.InvariantCulture);
-            promotionMetadata["SupersededAt"] = now.ToString("O", CultureInfo.InvariantCulture);
-            promotionPosted.MetadataJson = JsonUtil.Serialize(promotionMetadata);
-        }
+        var promotionMetadata = ReadLifecycleMetadata(promotionPosted.MetadataJson);
+        promotionMetadata["SupersededByMerge"] = "true";
+        promotionMetadata["InlineMergeCard"] = "true";
+        promotionMetadata["SuggestedPrevious"] = previousPlayer.Username;
+        promotionMetadata["PreviousPlayerId"] = previousPlayer.Id.ToString(CultureInfo.InvariantCulture);
+        promotionMetadata["MergeActionRequiredEventId"] = requiredEvent.Id.ToString(CultureInfo.InvariantCulture);
+        promotionMetadata["SupersededAt"] = now.ToString("O", CultureInfo.InvariantCulture);
+        promotionPosted.MetadataJson = JsonUtil.Serialize(promotionMetadata);
 
-        var mergePosts = await db.LifecycleEvents
-            .Where(x => x.PlayerId == newPlayer.Id && x.EventType == "MERGE_DISCORD_POSTED")
-            .OrderByDescending(x => x.CreatedAt)
-            .ToListAsync();
-        var mergePosted = mergePosts.FirstOrDefault(x =>
-            MetadataIntEquals(x.MetadataJson, "RequiredEventId", requiredEvent.Id) &&
-            MetadataUlongEquals(x.MetadataJson, "DiscordMessageId", component.Message.Id));
+
         string PostedMetadata(string? version) => JsonUtil.Serialize(new
         {
             RequiredEventId = requiredEvent.Id,
@@ -3162,16 +3177,10 @@ public class DiscordPromotionBotWorker(
             maxOptions: 24,
             CancellationToken.None);
 
-        await component.Message.ModifyAsync(props =>
-        {
-            props.Embed = BuildPromotionRenameReviewEmbed(
-                newPlayer.Username,
-                previousPlayer.Username,
-                newPlayer.CurrentRank,
-                newPlayer.EligibleRank,
-                component.User.Username);
-            props.Components = BuildInlineMergeReviewComponents(newPlayer.Id, candidate.Id, inlineRenameCandidates, refreshed, review.Version);
-        });
+        await UpdateComponentMessageAsync(component,
+            BuildPromotionRenameReviewEmbed(newPlayer.Username, previousPlayer.Username,
+                newPlayer.CurrentRank, newPlayer.EligibleRank, component.User.Username),
+            BuildInlineMergeReviewComponents(newPlayer.Id, candidate.Id, inlineRenameCandidates, refreshed, review.Version));
         // A failed Discord edit must remain eligible for the regular refresh.
         mergePosted.MetadataJson = PostedMetadata(review.Version);
         await db.SaveChangesAsync();
@@ -3207,14 +3216,21 @@ public class DiscordPromotionBotWorker(
             return;
         }
 
+        var latest = await LatestReviewPostAsync(db, requiredEvent, "WOM_ONLY_DISCORD_POSTED", default);
+        if (latest is null || WasRequeued(latest) || IsPendingActivation(latest) || !SameWomOnlyCard(requiredEvent, latest) ||
+            !MetadataUlongEquals(latest.MetadataJson, "ChannelId", component.Channel.Id) ||
+            !MetadataUlongEquals(latest.MetadataJson, "DiscordMessageId", component.Message.Id))
+        {
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
+            return;
+        }
+
         var metadata = ReadLifecycleMetadata(requiredEvent.MetadataJson);
         var username = PickLifecycleValue(metadata, "Username", "Player");
         var actualWomRole = PickLifecycleValue(metadata, "ActualWomRole") ?? "Unknown";
         if (string.IsNullOrWhiteSpace(username))
         {
-            requiredEvent.Status = "DONE";
-            await db.SaveChangesAsync();
-            await RespondToComponentAsync(component, "This alert is malformed and was closed.", ephemeral: true);
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
             return;
         }
 
@@ -3237,10 +3253,18 @@ public class DiscordPromotionBotWorker(
             return;
         }
 
+        var (current, transaction) = await LockReviewSlotAsync(db, requiredEvent, latest.EventType, latest, default);
+        await using var tx = transaction;
+        if (!current)
+        {
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
+            return;
+        }
+
         if (action == "add")
         {
-            var templeGroupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
-            var templeRequestAccepted = await AddPlayerToTempleAsync(normalizedUsername);
+            var templeGroupId = TempleRoster.GetGroupId(configuration);
+            var templeRequestAccepted = (await AddPlayerToTempleAsync(normalizedUsername)).Request == MissingWrite.Accepted;
             await templeRosterCache.InvalidateAsync(templeGroupId, CancellationToken.None);
             var templeAdded = await IsPlayerInTempleGroupAsync(
                 normalizedUsername,
@@ -3314,6 +3338,7 @@ public class DiscordPromotionBotWorker(
             });
 
         await db.SaveChangesAsync();
+        if (tx is not null) await tx.CommitAsync();
     }
 
     private sealed record PendingTempleRename(LifecycleEvent Required, TempleNameChangeDetection Detection,
@@ -3657,9 +3682,19 @@ public class DiscordPromotionBotWorker(
             await RespondToComponentAsync(component, "Unknown action.", ephemeral: true);
             return;
         }
+        // Unversioned cards cannot prove which role the operator saw. The next
+        // posting pass patches them in place. Other actions retain their format.
+        var importing = action == "sync_wom_to_db";
+        var exporting = action == "sync_db_to_wom";
+        var syncing = importing || exporting;
+        if (syncing ? parts.Length != 5 : parts.Length is not (3 or 4))
+        {
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
+            return;
+        }
         if (!int.TryParse(parts[2], out var playerId)) return;
         int? requiredEventId = null;
-        if (parts.Length == 4)
+        if (parts.Length >= 4)
         {
             if (!int.TryParse(parts[3], out var parsedRequiredEventId))
             {
@@ -3673,36 +3708,67 @@ public class DiscordPromotionBotWorker(
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
         var wiseOldMan = scope.ServiceProvider.GetRequiredService<IWiseOldManClient>();
 
+        // A roster scan may replace the role on the same open row. Read both
+        // sides under the same locks used for other review decisions.
+        await using var tx = db.Database.IsNpgsql()
+            ? await db.Database.BeginTransactionAsync() : null;
+        async Task RejectAsync(string message)
+        {
+            if (tx is not null) await tx.RollbackAsync();
+            await RespondToComponentAsync(component, message, ephemeral: true);
+        }
+
+        if (tx is not null)
+        {
+            // Roster sync can already hold the event when it updates LastSeen.
+            // Never wait on its event while we hold the player lock.
+            try
+            {
+                await db.Database.ExecuteSqlInterpolatedAsync($"""
+                    SELECT 1 FROM "Players" WHERE "Id" = {playerId} FOR UPDATE;
+                    SELECT 1 FROM "LifecycleEvents" WHERE "PlayerId" = {playerId} AND
+                        ("Id" = {requiredEventId} OR "EventType" = 'WOM_RANK_MISMATCH_DISCORD_POSTED'
+                            OR ("EventType" = 'WOM_RANK_MISMATCH_IGNORED' AND "Status" = 'OPEN'))
+                        FOR UPDATE NOWAIT;
+                    """);
+            }
+            catch (Npgsql.PostgresException ex) when (ex.SqlState == Npgsql.PostgresErrorCodes.LockNotAvailable)
+            {
+                await RejectAsync("This rank mismatch is being updated. Try again after the next scan.");
+                return;
+            }
+        }
+
         var player = await db.Players.FirstOrDefaultAsync(x => x.Id == playerId);
         var openMismatches = await db.LifecycleEvents
             .Where(x => x.PlayerId == playerId && x.EventType == "WOM_RANK_MISMATCH_REQUIRED" && x.Status == "OPEN")
             .OrderBy(x => x.CreatedAt)
             .ToListAsync();
-        var postedEvents = await db.LifecycleEvents
+        // Keep the clicked receipt detached so a later tracked edit cannot
+        // change the evidence compared after the fresh WOM read.
+        var postedEvents = await db.LifecycleEvents.AsNoTracking()
             .Where(x => x.PlayerId == playerId && x.EventType == "WOM_RANK_MISMATCH_DISCORD_POSTED")
-            .OrderByDescending(x => x.CreatedAt)
+            .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
             .ToListAsync();
         var clickedPostedEvent = FindLifecycleEventByDiscordMessageId(postedEvents, component.Message.Id);
         var latestPostedEvent = postedEvents.FirstOrDefault();
-        var isLegacyStaleClick = requiredEventId is null &&
-            latestPostedEvent is not null &&
-            clickedPostedEvent?.Id != latestPostedEvent.Id;
-
-        var matchingOpenMismatches = requiredEventId.HasValue
-            ? openMismatches.Where(x => x.Id == requiredEventId.Value).ToList()
-            : isLegacyStaleClick ? [] : openMismatches;
+        if (requiredEventId is null || clickedPostedEvent is null || clickedPostedEvent != latestPostedEvent ||
+            WasRequeued(clickedPostedEvent) || IsPendingActivation(clickedPostedEvent) ||
+            ExtractInt(clickedPostedEvent.MetadataJson, "RequiredEventId") != requiredEventId ||
+            ExtractUlong(clickedPostedEvent.MetadataJson, "ChannelId") != component.Channel.Id)
+        {
+            await RejectAsync(ReviewCases.Stale);
+            return;
+        }
+        var matchingOpenMismatches = openMismatches.Where(x => x.Id == requiredEventId.Value).ToList();
 
         if (!DiscordPromotionInteractionRules.ShouldApplyWomRankMismatchAction(matchingOpenMismatches.Count > 0))
         {
-            await RespondToComponentAsync(component, "This rank mismatch is no longer active; no changes were made.", ephemeral: true);
+            await RejectAsync("This rank mismatch is no longer active; no changes were made.");
             return;
         }
 
-        var metadataSource = matchingOpenMismatches.LastOrDefault() ??
-            openMismatches.LastOrDefault() ??
-            clickedPostedEvent ??
-            latestPostedEvent;
-        var metadata = ReadLifecycleMetadata(metadataSource?.MetadataJson ?? "{}");
+        var metadata = ReadLifecycleMetadata(matchingOpenMismatches[^1].MetadataJson);
         var playerName = player?.Username ?? PickLifecycleValue(metadata, "Player", "Username") ?? "Unknown player";
         var expectedRank = PickLifecycleValue(metadata, "ExpectedRank") ?? player?.CurrentRank ?? "Unknown";
         var actualWomRole = PickLifecycleValue(metadata, "ActualWomRole") ?? "Unknown";
@@ -3717,57 +3783,60 @@ public class DiscordPromotionBotWorker(
         var womRankBefore = actualWomRole;
         var womRankAfter = actualWomRole;
         var closedRequiredEventIds = matchingOpenMismatches.Select(x => x.Id).ToArray();
-        var shouldCloseMismatch = action is not "sync_db_to_wom";
-        foreach (var ev in matchingOpenMismatches)
+        if (syncing)
         {
-            if (shouldCloseMismatch)
+            if (requiredEventId is not int id || player is null)
             {
-                ev.Status = "DONE";
-            }
-        }
-        var closedActiveMismatch = shouldCloseMismatch && closedRequiredEventIds.Length > 0;
-
-        if (action == "sync_wom_to_db")
-        {
-            if (player is null)
-            {
-                await RespondToComponentAsync(component, "Player not found.", ephemeral: true);
+                await RejectAsync(ReviewCases.Stale);
                 return;
             }
 
-            player.CurrentRank = actualWomRole;
-            dbRankAfter = player.CurrentRank;
-
-            // Re-enable mismatch tracking after an explicit sync decision.
-            await CloseOpenLifecycleEventsAsync(db, player.Id, "WOM_RANK_MISMATCH_IGNORED");
-        }
-        else if (action == "sync_db_to_wom")
-        {
-            var womUpdate = await ExecuteWomRoleUpdateForPlayerAsync(playerName, requestedRole);
-            womHttpStatus = womUpdate.HttpStatus;
-            womDetails = womUpdate.Details;
-            updatedRole = womUpdate.UpdatedRole;
-            womPlayerId = womUpdate.WomPlayerId;
-            womDisplayName = womUpdate.DisplayName;
-            womRankAfter = womUpdate.UpdatedRole ?? womRankBefore;
-            if (!womUpdate.Success)
+            var current = GetWomRankActions(player, id, metadata);
+            var posted = GetWomRankActions(player, id, ReadLifecycleMetadata(clickedPostedEvent.MetadataJson));
+            if (importing)
             {
-                await RespondToComponentAsync(component, $"Failed to update WiseOldMan role: {womUpdate.Details}", ephemeral: true);
-                closedActiveMismatch = false;
+                if (current.Import is not { } import || import.Version != parts[4] || posted.Import != import)
+                {
+                    await RejectAsync(ReviewCases.Stale);
+                    return;
+                }
+                player.CurrentRank = import.Rank;
+                dbRankAfter = player.CurrentRank;
             }
             else
             {
-                foreach (var ev in matchingOpenMismatches)
+                if (current.Export is not { } export || export.Version != parts[4] || posted.Export != export ||
+                    openMismatches.Count != 1)
                 {
-                    ev.Status = "DONE";
+                    await RejectAsync(ReviewCases.Stale);
+                    return;
                 }
-                closedActiveMismatch = closedRequiredEventIds.Length > 0;
-                if (player is not null)
+
+                requestedRole = export.Target;
+                var owner = new ReviewIdentity(player.Id, player.Username, player.Status);
+                var womUpdate = await UpdateCheckedWomRoleAsync(db, wiseOldMan, playerName, requestedRole, owner,
+                    export.WomRole, ct => IsCurrentWomExportAsync(db, player, id, clickedPostedEvent, export, ct));
+                if (!womUpdate.Success)
                 {
-                    await CloseOpenLifecycleEventsAsync(db, player.Id, "WOM_RANK_MISMATCH_IGNORED");
+                    // A rejected check must not consume the card, mark a sync
+                    // successful or schedule the review for deletion.
+                    await RejectAsync(womUpdate.Details);
+                    return;
                 }
+
+                womHttpStatus = womUpdate.HttpStatus;
+                womDetails = womUpdate.Details;
+                updatedRole = womUpdate.UpdatedRole;
+                womPlayerId = womUpdate.WomPlayerId;
+                womDisplayName = womUpdate.DisplayName;
+                womRankAfter = updatedRole ?? requestedRole;
             }
+            await PromotionWomRecovery.RetireObservationsAsync(
+                db, player.Id, player.Username, importing ? player.CurrentRank : null, CancellationToken.None);
+            await CloseOpenLifecycleEventsAsync(db, player.Id, "WOM_RANK_MISMATCH_IGNORED");
         }
+        foreach (var ev in matchingOpenMismatches) ev.Status = "DONE";
+        var closedActiveMismatch = closedRequiredEventIds.Length > 0;
 
         if (action == "ignore")
         {
@@ -3835,8 +3904,10 @@ public class DiscordPromotionBotWorker(
             });
         }
 
-        await wiseOldMan.InvalidateCacheAsync(CancellationToken.None);
+        if (!syncing) await wiseOldMan.InvalidateCacheAsync(CancellationToken.None);
         await db.SaveChangesAsync();
+        if (tx is not null) await tx.CommitAsync();
+        if (importing) await wiseOldMan.InvalidateCacheAsync(CancellationToken.None);
 
         var handled = (action, closedActiveMismatch) switch
         {
@@ -3910,7 +3981,7 @@ public class DiscordPromotionBotWorker(
             if (hasAnyDeleteForCandidate) return;
         }
 
-        var now = DateTimeOffset.UtcNow;
+        var now = _cleanupClock.GetUtcNow();
         var deleteAfter = now.AddMinutes(_discordDeleteDelayMinutes);
         var hardDeleteAfter = now.AddMinutes(_discordDeleteHardCapMinutes);
         ScheduleChannelMessageDelete(
@@ -3930,7 +4001,7 @@ public class DiscordPromotionBotWorker(
         db.SaveChanges();
     }
 
-    private void ScheduleChannelMessageDelete(
+    private LifecycleEvent ScheduleChannelMessageDelete(
         TrackerDbContext db,
         int playerId,
         ulong? channelId,
@@ -3942,10 +4013,10 @@ public class DiscordPromotionBotWorker(
         bool dedupeCompletedSchedules = true,
         bool extendExistingSchedule = false)
     {
-        var now = DateTimeOffset.UtcNow;
+        var now = _cleanupClock.GetUtcNow();
         var deleteAfter = deleteAfterUtc ?? now.AddMinutes(Math.Min(_discordDeleteDelayMinutes, _discordDeleteHardCapMinutes));
         var hardDeleteAfter = hardDeleteAfterUtc ?? now.AddMinutes(_discordDeleteHardCapMinutes);
-        if (hardDeleteAfter < deleteAfter) hardDeleteAfter = deleteAfter;
+        if (hardDeleteAfter < deleteAfter) deleteAfter = hardDeleteAfter;
 
         if (messageId.HasValue)
         {
@@ -3967,11 +4038,11 @@ public class DiscordPromotionBotWorker(
                     ExtendMessageDeleteSchedule(existingSchedule, deleteAfter, hardDeleteAfter, extraMetadata);
                 }
 
-                return;
+                return existingSchedule;
             }
         }
 
-        db.LifecycleEvents.Add(new LifecycleEvent
+        var schedule = new LifecycleEvent
         {
             PlayerId = playerId,
             EventType = eventType,
@@ -3985,7 +4056,9 @@ public class DiscordPromotionBotWorker(
             }),
             Status = "OPEN",
             CreatedAt = now
-        });
+        };
+        db.LifecycleEvents.Add(schedule);
+        return schedule;
     }
 
     private static void ExtendMessageDeleteSchedule(
@@ -4003,7 +4076,7 @@ public class DiscordPromotionBotWorker(
         var hardDeleteAfterUtc = existingHardDeleteAfterUtc.HasValue && existingHardDeleteAfterUtc.Value > requestedHardDeleteAfterUtc
             ? existingHardDeleteAfterUtc.Value
             : requestedHardDeleteAfterUtc;
-        if (hardDeleteAfterUtc < deleteAfterUtc) hardDeleteAfterUtc = deleteAfterUtc;
+        if (hardDeleteAfterUtc < deleteAfterUtc) deleteAfterUtc = hardDeleteAfterUtc;
 
         var metadata = ParseLifecycleMetadataObject(scheduledDelete.MetadataJson);
         metadata["DeleteAfterUtc"] = deleteAfterUtc;
@@ -4012,7 +4085,7 @@ public class DiscordPromotionBotWorker(
         scheduledDelete.MetadataJson = metadata.ToJsonString();
     }
 
-    private void ScheduleWomRankMismatchMessageDelete(
+    private LifecycleEvent ScheduleWomRankMismatchMessageDelete(
         TrackerDbContext db,
         int playerId,
         ulong? channelId,
@@ -4023,7 +4096,7 @@ public class DiscordPromotionBotWorker(
         DateTimeOffset? deleteAfterUtc = null,
         DateTimeOffset? hardDeleteAfterUtc = null)
     {
-        ScheduleChannelMessageDelete(
+        return ScheduleChannelMessageDelete(
             db,
             playerId,
             channelId,
@@ -4039,9 +4112,12 @@ public class DiscordPromotionBotWorker(
             hardDeleteAfterUtc);
     }
 
+    // Active review posters run before requeue processing. Neither step can
+    // treat a permission failure or an inaccessible old channel as a lost card.
     private async Task<(PostedMessageLookupState State, IUserMessage? Message, ulong? ChannelId, ulong? MessageId)> TryGetPostedUserMessageAsync(
         LifecycleEvent postedEvent,
-        string context)
+        string context,
+        bool requireConfirmedMissing = false)
     {
         ulong? channelId = null;
         ulong? messageId = null;
@@ -4049,7 +4125,8 @@ public class DiscordPromotionBotWorker(
         {
             using var postedDoc = JsonDocument.Parse(postedEvent.MetadataJson);
             if (!TryReadUlong(postedDoc.RootElement, "ChannelId", out var parsedChannelId) ||
-                !TryReadUlong(postedDoc.RootElement, "DiscordMessageId", out var parsedMessageId))
+                !TryReadUlong(postedDoc.RootElement, "DiscordMessageId", out var parsedMessageId) ||
+                (requireConfirmedMissing && (parsedChannelId == 0 || parsedMessageId == 0)))
             {
                 return (PostedMessageLookupState.Malformed, null, channelId, messageId);
             }
@@ -4062,14 +4139,28 @@ public class DiscordPromotionBotWorker(
                 return (PostedMessageLookupState.Unknown, null, channelId, messageId);
             }
 
+            if (requireConfirmedMissing && (postedChannel.Id != parsedChannelId ||
+                (postedChannel is IGuildChannel guild && _options.GuildId != 0 && guild.GuildId != _options.GuildId)))
+                return (PostedMessageLookupState.Malformed, null, channelId, messageId);
             var existingMessage = await postedChannel.GetMessageAsync(parsedMessageId);
+            if (requireConfirmedMissing && (postedChannel.Id != parsedChannelId ||
+                (existingMessage is not null && (existingMessage.Id != parsedMessageId || existingMessage is not IUserMessage))))
+            {
+                return (PostedMessageLookupState.Malformed, null, channelId, messageId);
+            }
             if (existingMessage is IUserMessage userMessage)
             {
                 return (PostedMessageLookupState.Found, userMessage, channelId, messageId);
             }
+            // The SDK collapses multiple 404 responses to null. A review
+            // requires positive deletion evidence or explicit admin recovery.
+            if (requireConfirmedMissing && postedEvent.EventType != "PROMOTION_DISCORD_POSTED")
+                return (await HasSuccessfulReviewDeleteAsync(postedEvent, parsedChannelId, parsedMessageId)
+                    ? PostedMessageLookupState.Missing : PostedMessageLookupState.Unknown, null, channelId, messageId);
             return (PostedMessageLookupState.Missing, null, channelId, messageId);
         }
-        catch (Discord.Net.HttpException ex) when (IsDiscordMessageMissingOrInaccessible(ex))
+        catch (Discord.Net.HttpException ex) when (requireConfirmedMissing
+            ? IsConfirmedMissingMessage(ex) : IsDiscordMessageMissingOrInaccessible(ex))
         {
             return (PostedMessageLookupState.Missing, null, channelId, messageId);
         }
@@ -4078,6 +4169,23 @@ public class DiscordPromotionBotWorker(
             logger.LogWarning("Unable to resolve posted Discord message for context {Context}. LifecycleEventId={LifecycleEventId}.", context, postedEvent.Id);
             return (PostedMessageLookupState.Unknown, null, channelId, messageId);
         }
+    }
+
+    private async Task<bool> HasSuccessfulReviewDeleteAsync(LifecycleEvent posted, ulong channelId, ulong messageId)
+    {
+        // A declined rename can leave ordinary reviews waiting on their own
+        // suppression cleanup. Only a successful delete of this very message
+        // counts; NOT_FOUND can mean a channel error, not a missing card.
+        await using var scope = scopeFactory.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
+        var id = messageId.ToString(CultureInfo.InvariantCulture);
+        var receipts = await db.LifecycleEvents.AsNoTracking().Where(x => x.Id > posted.Id &&
+            x.Status == "DONE" && (x.EventType == "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED" ||
+                x.EventType == "TEMPLE_MISSING_DISCORD_DELETE_SCHEDULED" ||
+                x.EventType == "WOM_MISSING_DISCORD_DELETE_SCHEDULED") && x.MetadataJson.Contains(id)).ToListAsync();
+        return receipts.Any(x => MetadataStringEquals(x.MetadataJson, "DeletionOutcome", "DELETED") &&
+            MetadataUlongEquals(x.MetadataJson, "ChannelId", channelId) &&
+            MetadataUlongEquals(x.MetadataJson, "DiscordMessageId", messageId));
     }
 
     private bool IsLookupBackoffActive(string key)
@@ -4352,9 +4460,18 @@ public class DiscordPromotionBotWorker(
              x.EventType == "TEMPLE_MISSING_DISCORD_DELETE_SCHEDULED" ||
              x.EventType == "WOM_MISSING_DISCORD_DELETE_SCHEDULED" ||
              x.EventType == "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED") &&
-            (x.Status == "OPEN" || x.Status == "DONE") &&
+            (x.Status == "OPEN" || x.Status == "DONE" || x.Status == "FAILED") &&
             x.MetadataJson.Contains(messageIdText))
             .ToListAsync(ct);
+        // Reconciliation must not bypass a terminal failure or restart a retry
+        // loop on every maintenance pass. A failure is not proof of deletion.
+        if (deleteRows.Any(x => x.Status == "FAILED" &&
+            MetadataUlongEquals(x.MetadataJson, "DiscordMessageId", messageId) &&
+            (MetadataStringEquals(x.MetadataJson, "DeletionOutcome", "REJECTED") ||
+             MetadataStringEquals(x.MetadataJson, "DeletionOutcome", "EXPIRED") ||
+             MetadataStringEquals(x.MetadataJson, "DeletionOutcome", "WOM_ACTION_MISSING"))))
+            return;
+
         var matchingDeleteRows = deleteRows.Where(x =>
             DiscordDeleteScheduleMatcher.MatchesOpenOrCompletedSchedule(x, messageId));
         var hasScheduledDelete = matchingDeleteRows.Any();
@@ -4381,39 +4498,31 @@ public class DiscordPromotionBotWorker(
             return;
         }
 
-        var now = DateTimeOffset.UtcNow;
+        var now = _cleanupClock.GetUtcNow();
         var preferredDeleteAt = messageCreatedAt.AddMinutes(_discordDeleteDelayMinutes);
         var hardDeleteAt = messageCreatedAt.AddMinutes(_discordDeleteHardCapMinutes);
         var dueAt = preferredDeleteAt <= hardDeleteAt ? preferredDeleteAt : hardDeleteAt;
 
         if (dueAt <= now)
         {
+            // An existing job owns the channel retry window and may have
+            // been extended by a more recent operator action.
+            if (hasScheduledDelete) return;
+
             var channel = await ResolveMessageChannelAsync(channelId);
             if (channel is not null)
             {
                 try
                 {
                     await channel.DeleteMessageAsync(messageId);
-                    await RecordCompletedMessageDeleteAsync(
-                        db,
-                        preferredPlayerId,
-                        channelId,
-                        messageId,
-                        eventType,
-                        extraMetadata,
-                        ct);
+                    await RecordMessageDeleteResultAsync(
+                        db, preferredPlayerId, channelId, messageId, eventType, extraMetadata, "DELETED", ct);
                     return;
                 }
                 catch (Discord.Net.HttpException ex) when (IsDiscordMessageMissingOrInaccessible(ex))
                 {
-                    await RecordCompletedMessageDeleteAsync(
-                        db,
-                        preferredPlayerId,
-                        channelId,
-                        messageId,
-                        eventType,
-                        extraMetadata,
-                        ct);
+                    await RecordMessageDeleteResultAsync(
+                        db, preferredPlayerId, channelId, messageId, eventType, extraMetadata, ChannelDeleteFailure(ex), ct);
                     return;
                 }
                 catch (Exception ex)
@@ -4454,26 +4563,27 @@ public class DiscordPromotionBotWorker(
             extendExistingSchedule: extendExistingSchedule);
     }
 
-    private async Task RecordCompletedMessageDeleteAsync(
+    private async Task RecordMessageDeleteResultAsync(
         TrackerDbContext db,
         int preferredPlayerId,
         ulong channelId,
         ulong messageId,
         string eventType,
         object extraMetadata,
+        string outcome,
         CancellationToken ct)
     {
         var ownerId = await ResolveLifecycleOwnerPlayerIdAsync(db, preferredPlayerId, ct);
         if (!ownerId.HasValue)
         {
             logger.LogWarning(
-                "Unable to record completed Discord delete for message {MessageId}; no valid player row exists for lifecycle ownership.",
+                "Unable to record Discord delete result for message {MessageId}; no valid player row exists for lifecycle ownership.",
                 messageId);
             return;
         }
 
-        var now = DateTimeOffset.UtcNow;
-        db.LifecycleEvents.Add(new LifecycleEvent
+        var now = _cleanupClock.GetUtcNow();
+        var row = new LifecycleEvent
         {
             PlayerId = ownerId.Value,
             EventType = eventType,
@@ -4485,9 +4595,10 @@ public class DiscordPromotionBotWorker(
                 HardDeleteAfterUtc = now,
                 Extra = extraMetadata
             }),
-            Status = "DONE",
             CreatedAt = now
-        });
+        };
+        FinishDelete(row, outcome);
+        db.LifecycleEvents.Add(row);
         await db.SaveChangesAsync(ct);
     }
 
@@ -4557,7 +4668,7 @@ public class DiscordPromotionBotWorker(
             string.Equals(optionName, "username", StringComparison.OrdinalIgnoreCase);
     }
 
-    private async Task ScheduleInteractionResponseDeleteAsync(SocketSlashCommand command, string? messageDescription = null)
+    private async Task ScheduleInteractionResponseDeleteAsync(SocketSlashCommand command)
     {
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
@@ -4567,25 +4678,20 @@ public class DiscordPromotionBotWorker(
             logger.LogWarning("Unable to schedule interaction-response delete for command {CommandName}; no valid player row exists for lifecycle ownership.", command.CommandName);
             return;
         }
-        var now = DateTimeOffset.UtcNow;
+        var now = _cleanupClock.GetUtcNow();
         var deleteAfter = now.AddMinutes(Math.Min(_discordDeleteDelayMinutes, _discordDeleteHardCapMinutes));
         var hardDeleteAfter = now.AddMinutes(_discordDeleteHardCapMinutes);
         db.LifecycleEvents.Add(new LifecycleEvent
         {
             PlayerId = ownerId.Value,
-            EventType = "DISCORD_INTERACTION_RESPONSE_DELETE_SCHEDULED",
+            EventType = DiscordScheduledDelete.Original,
             MetadataJson = JsonUtil.Serialize(new
             {
                 InteractionId = command.Id,
                 ApplicationId = command.ApplicationId,
                 InteractionToken = command.Token,
                 DeleteAfterUtc = deleteAfter,
-                HardDeleteAfterUtc = hardDeleteAfter,
-                Extra = new
-                {
-                    Reason = $"slash-{command.CommandName}-interaction-response",
-                    MessageDescription = BuildInteractionCleanupDescription(command, messageDescription)
-                }
+                HardDeleteAfterUtc = hardDeleteAfter
             }),
             Status = "OPEN",
             CreatedAt = now
@@ -4593,21 +4699,21 @@ public class DiscordPromotionBotWorker(
         await db.SaveChangesAsync();
     }
 
-    private async Task ScheduleInteractionFollowupDeleteAsync(SocketMessageComponent component, ulong messageId, string? messageDescription = null)
+    private async Task ScheduleInteractionFollowupDeleteAsync(SocketMessageComponent component, ulong messageId)
     {
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
         var ownerId = await ResolveLifecycleOwnerPlayerIdAsync(db, 0, CancellationToken.None);
         if (!ownerId.HasValue) return;
 
-        var now = DateTimeOffset.UtcNow;
+        var now = _cleanupClock.GetUtcNow();
         var deleteAfter = now.AddMinutes(Math.Min(_discordDeleteDelayMinutes, _discordDeleteHardCapMinutes));
         var hardDeleteAfter = now.AddMinutes(_discordDeleteHardCapMinutes);
 
         db.LifecycleEvents.Add(new LifecycleEvent
         {
             PlayerId = ownerId.Value,
-            EventType = "DISCORD_INTERACTION_FOLLOWUP_DELETE_SCHEDULED",
+            EventType = DiscordScheduledDelete.Followup,
             MetadataJson = JsonUtil.Serialize(new
             {
                 InteractionId = component.Id,
@@ -4615,12 +4721,7 @@ public class DiscordPromotionBotWorker(
                 InteractionToken = component.Token,
                 FollowupMessageId = messageId,
                 DeleteAfterUtc = deleteAfter,
-                HardDeleteAfterUtc = hardDeleteAfter,
-                Extra = new
-                {
-                    Reason = "component-ephemeral-followup",
-                    MessageDescription = NormalizeCleanupDescription(messageDescription, "component ephemeral followup")
-                }
+                HardDeleteAfterUtc = hardDeleteAfter
             }),
             Status = "OPEN",
             CreatedAt = now
@@ -4628,7 +4729,7 @@ public class DiscordPromotionBotWorker(
         await db.SaveChangesAsync();
     }
 
-    private async Task ScheduleChannelResponseDeleteAsync(ulong channelId, ulong messageId, string reason, string? messageDescription = null)
+    private async Task ScheduleChannelResponseDeleteAsync(ulong channelId, ulong messageId, string reason)
     {
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
@@ -4665,11 +4766,7 @@ public class DiscordPromotionBotWorker(
             channelId,
             messageId,
             "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED",
-            new
-            {
-                Reason = reason,
-                MessageDescription = NormalizeCleanupDescription(messageDescription, reason)
-            });
+            new { Reason = reason });
         await db.SaveChangesAsync();
     }
 
@@ -4678,180 +4775,209 @@ public class DiscordPromotionBotWorker(
         if (_client is null) return;
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-        var now = DateTimeOffset.UtcNow;
-
         var scheduled = await db.LifecycleEvents
             .Where(x =>
                 (x.EventType == "PROMOTION_DISCORD_DELETE_SCHEDULED" ||
                  x.EventType == "TEMPLE_MISSING_DISCORD_DELETE_SCHEDULED" ||
                  x.EventType == "WOM_MISSING_DISCORD_DELETE_SCHEDULED" ||
                  x.EventType == "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED" ||
-                 x.EventType == "DISCORD_INTERACTION_RESPONSE_DELETE_SCHEDULED" ||
-                 x.EventType == "DISCORD_INTERACTION_FOLLOWUP_DELETE_SCHEDULED") &&
+                 x.EventType == DiscordScheduledDelete.Original ||
+                 x.EventType == DiscordScheduledDelete.Followup) &&
                 x.Status == "OPEN")
             .ToListAsync(ct);
-        if (scheduled.Count == 0) return;
-
-        foreach (var s in scheduled)
+        foreach (var row in scheduled)
         {
-            using var sd = JsonDocument.Parse(s.MetadataJson);
-            if (!TryReadDateTimeOffset(sd.RootElement, "DeleteAfterUtc", out var due))
+            ct.ThrowIfCancellationRequested();
+            var job = DiscordScheduledDelete.Read(row);
+            var now = _cleanupClock.GetUtcNow();
+            if (job is null)
             {
-                due = DateTimeOffset.MinValue;
+                FinishDelete(row, "INVALID");
             }
-            if (TryReadDateTimeOffset(sd.RootElement, "HardDeleteAfterUtc", out var hardCap) && hardCap < due)
+            else if (job is DiscordScheduledDelete.Interaction timed && now >= timed.ExpiresAt)
             {
-                due = hardCap;
+                FinishDelete(row, "EXPIRED");
             }
-            if (due > now) continue;
-
-            if (s.EventType == "DISCORD_INTERACTION_RESPONSE_DELETE_SCHEDULED")
+            else if (job.DueAt > now)
             {
-                if (!TryReadUlong(sd.RootElement, "ApplicationId", out var appId) ||
-                    !sd.RootElement.TryGetProperty("InteractionToken", out var tokenProp))
-                {
-                    s.Status = "DONE";
-                    continue;
-                }
-
-                var token = tokenProp.GetString();
-                if (string.IsNullOrWhiteSpace(token))
-                {
-                    s.Status = "DONE";
-                    continue;
-                }
-
-                try
-                {
-                    var client = httpClientFactory.CreateClient();
-                    var url = $"https://discord.com/api/v10/webhooks/{appId}/{token}/messages/@original";
-                    using var req = new HttpRequestMessage(HttpMethod.Delete, url);
-                    using var resp = await client.SendAsync(req, ct);
-                    if (resp.IsSuccessStatusCode ||
-                        resp.StatusCode == System.Net.HttpStatusCode.NotFound ||
-                        resp.StatusCode == System.Net.HttpStatusCode.Unauthorized ||
-                        resp.StatusCode == System.Net.HttpStatusCode.Forbidden)
-                    {
-                        s.Status = "DONE";
-                    }
-                }
-                catch
-                {
-                    logger.LogWarning(
-                        "Scheduled Discord interaction delete {LifecycleEventId} is due but failed; it will be retried.",
-                        s.Id);
-                    // keep OPEN for retry on transient network failures
-                }
                 continue;
             }
-
-            if (!TryReadUlong(sd.RootElement, "ChannelId", out var channelId) ||
-                !TryReadUlong(sd.RootElement, "DiscordMessageId", out var messageId))
+            else if (job is DiscordScheduledDelete.Interaction interaction)
             {
-                s.Status = "DONE";
-                continue;
+                await DeleteInteractionAsync(row, interaction, ct);
             }
-            if (s.EventType == "DISCORD_INTERACTION_FOLLOWUP_DELETE_SCHEDULED")
+            else if (job is DiscordScheduledDelete.Channel channel)
             {
-                if (!TryReadUlong(sd.RootElement, "ApplicationId", out var appId) ||
-                    !sd.RootElement.TryGetProperty("InteractionToken", out var tokenProp) ||
-                    !TryReadUlong(sd.RootElement, "FollowupMessageId", out var followupMessageId))
+                await DeleteChannelMessageAsync(db, row, channel, ct);
+            }
+
+            // Don't lose a successful result if the next job is interrupted.
+            if (db.Entry(row).State == EntityState.Modified) await db.SaveChangesAsync(ct);
+        }
+    }
+
+    private async Task DeleteInteractionAsync(
+        LifecycleEvent row, DiscordScheduledDelete.Interaction job, CancellationToken ct)
+    {
+        try
+        {
+            using var client = httpClientFactory.CreateClient(DiscordInteractionCleanupClient.Name);
+            using var request = job.CreateRequest();
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            var code = (int)response.StatusCode;
+            if (response.IsSuccessStatusCode)
+            {
+                FinishDelete(row, "DELETED");
+            }
+            else if (code == 404)
+            {
+                FinishDelete(row, "NOT_FOUND");
+            }
+            else if (code is 408 or 429 or >= 500)
+            {
+                var retry = response.Headers.RetryAfter;
+                var now = _cleanupClock.GetUtcNow();
+                var retryAt = retry?.Delta is { } delay && delay < job.ExpiresAt - now
+                    ? now + delay
+                    : retry?.Date ?? job.ExpiresAt;
+                if (retry is not null && retryAt > now)
                 {
-                    s.Status = "DONE";
-                    continue;
+                    var data = ParseLifecycleMetadataObject(row.MetadataJson);
+                    data["RetryAfterUtc"] = retryAt;
+                    row.MetadataJson = data.ToJsonString();
                 }
-
-                var token = tokenProp.GetString();
-                if (string.IsNullOrWhiteSpace(token))
-                {
-                    s.Status = "DONE";
-                    continue;
-                }
-
-                try
-                {
-                    var client = httpClientFactory.CreateClient();
-                    var url = $"https://discord.com/api/v10/webhooks/{appId}/{token}/messages/{followupMessageId}";
-                    using var req = new HttpRequestMessage(HttpMethod.Delete, url);
-                    using var resp = await client.SendAsync(req, ct);
-                    if (resp.IsSuccessStatusCode ||
-                        resp.StatusCode == System.Net.HttpStatusCode.NotFound ||
-                        resp.StatusCode == System.Net.HttpStatusCode.Unauthorized ||
-                        resp.StatusCode == System.Net.HttpStatusCode.Forbidden)
-                    {
-                        s.Status = "DONE";
-                    }
-                }
-                catch
-                {
-                    logger.LogWarning("Scheduled Discord followup delete {LifecycleEventId} is due but failed; retrying.", s.Id);
-                }
-                continue;
+                RetryOrExpire(row, job, code);
             }
-
-            if (DiscordMergeCardRules.IsMissingCardDeleteSchedule(s.EventType) &&
-                await ShouldCancelMissingCardDeleteAsync(db, s, ct))
+            else
             {
-                // An abort or reassignment can release the original missing
-                // identity after the card was marked handled. Keep the same
-                // Discord message and let the normal posting pass restore its
-                // current buttons instead of deleting it.
-                DiscordDeleteScheduleMatcher.MarkCancelled(
-                    s,
-                    "missing-card-restored",
-                    DateTimeOffset.UtcNow);
-                s.Status = "DONE";
-                var scheduledMessageId = ExtractUlong(s.MetadataJson, "DiscordMessageId");
-                if (scheduledMessageId.HasValue) InvalidateMessagePatchFingerprint(scheduledMessageId.Value);
-                continue;
-            }
-
-            if (s.EventType == "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED" &&
-                RequiresWomOnlyActionForCleanup(sd.RootElement) &&
-                !await HasWomOnlyActionForScheduledDeleteAsync(db, s, ct))
-            {
-                logger.LogWarning(
-                    "Skipping WOM-only delete schedule {LifecycleEventId} for message {MessageId} because no WOM_ONLY_ACTION_APPLIED event was found.",
-                    s.Id,
-                    messageId);
-                s.Status = "DONE";
-                continue;
-            }
-
-            var channel = await ResolveMessageChannelAsync(channelId);
-            if (channel is null)
-            {
-                logger.LogWarning(
-                    "Scheduled Discord delete {LifecycleEventId} for message {MessageId} in channel {ChannelId} is due but the channel could not be resolved.",
-                    s.Id,
-                    messageId,
-                    channelId);
-                // keep OPEN so a later cycle can retry if cache/rest resolution failed transiently
-                continue;
-            }
-
-            try
-            {
-                await channel.DeleteMessageAsync(messageId);
-                s.Status = "DONE";
-            }
-            catch (Discord.Net.HttpException ex) when (IsDiscordMessageMissingOrInaccessible(ex))
-            {
-                // Already gone or inaccessible: treat as complete.
-                s.Status = "DONE";
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(
-                    ex,
-                    "Scheduled Discord delete {LifecycleEventId} for message {MessageId} in channel {ChannelId} failed; it will be retried.",
-                    s.Id,
-                    messageId,
-                    channelId);
-                // keep OPEN for retry on transient failures
+                FinishDelete(row, "REJECTED", code);
             }
         }
-        await db.SaveChangesAsync(ct);
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            // HTTP exceptions can embed the entire credential-bearing URI.
+            RetryOrExpire(row, job);
+        }
+    }
+
+    private async Task DeleteChannelMessageAsync(
+        TrackerDbContext db, LifecycleEvent row, DiscordScheduledDelete.Channel job, CancellationToken ct)
+    {
+        // Earlier network jobs can leave this queued snapshot stale. A
+        // restored card or extended delay must win over the old due time.
+        var metadata = row.MetadataJson;
+        var entry = db.Entry(row);
+        await entry.ReloadAsync(ct);
+        if (entry.State == EntityState.Detached || row.Status != "OPEN" || row.MetadataJson != metadata) return;
+
+        if (DiscordDeleteScheduleMatcher.IsCancelled(row))
+        {
+            row.Status = "DONE";
+            return;
+        }
+
+        if (DiscordMergeCardRules.IsMissingCardDeleteSchedule(row.EventType) &&
+            await ShouldCancelMissingCardDeleteAsync(db, row, ct))
+        {
+            // An abort or reassignment can release the original missing identity.
+            // Keep the message so the posting pass can restore its buttons.
+            DiscordDeleteScheduleMatcher.MarkCancelled(row, "missing-card-restored", _cleanupClock.GetUtcNow());
+            row.Status = "DONE";
+            InvalidateMessagePatchFingerprint(job.MessageId);
+            return;
+        }
+
+        if (job.RequiresWomAction && !await HasWomOnlyActionForScheduledDeleteAsync(db, row, ct))
+        {
+            FinishDelete(row, "WOM_ACTION_MISSING");
+            return;
+        }
+
+        try
+        {
+            var channel = await ResolveMessageChannelAsync(job.ChannelId);
+            if (channel is null)
+            {
+                RetryChannelDelete(row);
+                return;
+            }
+
+            await channel.DeleteMessageAsync(job.MessageId, new RequestOptions { CancelToken = ct });
+            FinishDelete(row, "DELETED");
+        }
+        catch (Discord.Net.HttpException ex) when (IsDiscordMessageMissingOrInaccessible(ex))
+        {
+            FinishDelete(row, ChannelDeleteFailure(ex), (int)ex.HttpCode);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            RetryChannelDelete(row);
+        }
+    }
+
+    private void RetryChannelDelete(LifecycleEvent row)
+    {
+        // A channel message has no expiring interaction credential. Respect
+        // the initial scheduling cap, but let outages recover after that cap
+        // without retrying on every post/reconciliation pass.
+        var metadata = ParseLifecycleMetadataObject(row.MetadataJson);
+        var retryAt = _cleanupClock.GetUtcNow().AddMinutes(1);
+        metadata["RetryAfterUtc"] = retryAt;
+        row.MetadataJson = metadata.ToJsonString();
+        logger.LogWarning("Discord channel cleanup {LifecycleEventId} failed; retry at {RetryAt}.", row.Id, retryAt);
+    }
+
+    private static string ChannelDeleteFailure(Discord.Net.HttpException ex) =>
+        ex.HttpCode == System.Net.HttpStatusCode.NotFound ||
+        ex.DiscordCode is DiscordErrorCode.UnknownMessage or DiscordErrorCode.UnknownChannel
+            ? "NOT_FOUND" : "REJECTED";
+
+    private void RetryOrExpire(LifecycleEvent row, DiscordScheduledDelete.Interaction job, int? httpStatus = null)
+    {
+        if (_cleanupClock.GetUtcNow() >= job.ExpiresAt)
+        {
+            FinishDelete(row, "EXPIRED", httpStatus);
+            return;
+        }
+        logger.LogWarning(
+            "Discord cleanup {LifecycleEventId} failed (HTTP {HttpStatus}); retrying until {Deadline}.",
+            row.Id, httpStatus, job.ExpiresAt);
+    }
+
+    private void FinishDelete(LifecycleEvent row, string outcome, int? httpStatus = null)
+    {
+        row.Status = outcome is "DELETED" or "NOT_FOUND" ? "DONE" : "FAILED";
+        // Never retain webhook credentials, response text or unparseable input
+        // as terminal evidence. Channel coordinates still drive reconciliation.
+        var metadata = row.EventType is DiscordScheduledDelete.Original or DiscordScheduledDelete.Followup ||
+                       outcome == "INVALID"
+            ? new JsonObject()
+            : ParseLifecycleMetadataObject(row.MetadataJson);
+        if (row.EventType == "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED" && metadata["Extra"] is JsonObject extra &&
+            extra["Reason"] is JsonValue reason && reason.TryGetValue<string>(out var label) &&
+            label.StartsWith("slash-", StringComparison.Ordinal))
+        {
+            // Older slash jobs also stored a copy of the outgoing reply.
+            extra.Remove("MessageDescription");
+        }
+        metadata.Remove("RetryAfterUtc");
+        metadata["DeletionOutcome"] = outcome;
+        if (httpStatus.HasValue) metadata["HttpStatus"] = httpStatus.Value;
+        row.MetadataJson = metadata.ToJsonString();
+        if (row.Status == "FAILED")
+        {
+            logger.LogWarning(
+                "Discord cleanup {LifecycleEventId} ended with {Outcome} (HTTP {HttpStatus}).",
+                row.Id, outcome, httpStatus);
+        }
     }
 
     private async Task<bool> ShouldCancelMissingCardDeleteAsync(
@@ -4898,9 +5024,12 @@ public class DiscordPromotionBotWorker(
         var messageId = ExtractUlong(postedEvent.MetadataJson, "DiscordMessageId");
         if (!messageId.HasValue) return false;
 
-        var deleteType = postedEvent.EventType == "TEMPLE_MISSING_DISCORD_POSTED"
-            ? "TEMPLE_MISSING_DISCORD_DELETE_SCHEDULED"
-            : "WOM_MISSING_DISCORD_DELETE_SCHEDULED";
+        var deleteType = postedEvent.EventType switch
+        {
+            "TEMPLE_MISSING_DISCORD_POSTED" => "TEMPLE_MISSING_DISCORD_DELETE_SCHEDULED",
+            "WOM_MISSING_DISCORD_POSTED" => "WOM_MISSING_DISCORD_DELETE_SCHEDULED",
+            _ => null // WOM-only cards have no dedicated missing-card delete schedule.
+        };
         var schedules = await db.LifecycleEvents
             .Where(x => (x.EventType == deleteType || x.EventType == "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED") &&
                         x.Status == "OPEN")
@@ -5104,7 +5233,7 @@ public class DiscordPromotionBotWorker(
             .ToListAsync(ct);
         var latestWomRankMismatchPostIds = womRankMismatchPosted
             .GroupBy(x => x.PlayerId)
-            .Select(x => x.OrderByDescending(ev => ev.CreatedAt).First().Id)
+            .Select(x => x.OrderByDescending(ev => ev.CreatedAt).ThenByDescending(ev => ev.Id).First().Id)
             .ToHashSet();
         foreach (var ev in womRankMismatchPosted)
         {
@@ -5259,7 +5388,7 @@ public class DiscordPromotionBotWorker(
             .Select(x => new
             {
                 x.Username,
-                Pets = Math.Max(x.StoredPetCount, x.ManualPetOverride ?? 0)
+                Pets = RankRules.EffectivePetCount(x.StoredPetCount, x.ManualPetOverride)
             })
             .Where(x => x.Pets >= 10)
             .OrderByDescending(x => x.Pets)
@@ -5867,27 +5996,6 @@ public class DiscordPromotionBotWorker(
             StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool IsMergeEventRelatedToPlayer(LifecycleEvent mergeEvent, int playerId, string username)
-    {
-        if (mergeEvent.PlayerId == playerId ||
-            ExtractInt(mergeEvent.MetadataJson, "PreviousPlayerId") == playerId ||
-            ExtractInt(mergeEvent.MetadataJson, "NewPlayerId") == playerId)
-        {
-            return true;
-        }
-
-        var metadata = ReadLifecycleMetadata(mergeEvent.MetadataJson);
-        var normalizedUsername = NormalizeUsername(username);
-        return string.Equals(
-                   NormalizeUsername(PickLifecycleValue(metadata, "SuggestedPrevious") ?? ""),
-                   normalizedUsername,
-                   StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(
-                   NormalizeUsername(PickLifecycleValue(metadata, "NewPlayer", "Username", "Player") ?? ""),
-                   normalizedUsername,
-                   StringComparison.OrdinalIgnoreCase);
-    }
-
     private static bool IsTempleNameChangeConfirmed(Dictionary<string, string> metadata)
     {
         return !string.IsNullOrWhiteSpace(PickLifecycleValue(metadata, "ConfirmedAt"));
@@ -6002,12 +6110,6 @@ public class DiscordPromotionBotWorker(
         };
     }
 
-    private static string TrimMessage(string content)
-    {
-        if (content.Length <= 1900) return content;
-        return content[..1900];
-    }
-
     private static bool TryReadDateTimeOffset(JsonElement root, string property, out DateTimeOffset value)
     {
         value = default;
@@ -6088,12 +6190,7 @@ public class DiscordPromotionBotWorker(
             return false;
         }
 
-        var womGroupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 7173;
-        var isInWom = await IsPlayerInWiseOldManGroupAsync(
-            wiseOldManClient,
-            normalizedUsername,
-            womGroupId,
-            ct);
+        var isInWom = await wiseOldManClient.IsMemberForReconciliationAsync(normalizedUsername, ct);
         if (!isInWom)
         {
             await CloseStaleWomOnlyRequirementAsync(
@@ -6108,7 +6205,7 @@ public class DiscordPromotionBotWorker(
             return false;
         }
 
-        var templeGroupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
+        var templeGroupId = TempleRoster.GetGroupId(configuration);
         var isInTemple = await IsPlayerInTempleGroupAsync(normalizedUsername, templeGroupId, ct);
         if (isInTemple is true)
         {
@@ -6230,8 +6327,8 @@ public class DiscordPromotionBotWorker(
         if (updates.Count == 0) return;
 
         var posted = await db.LifecycleEvents
-            .Where(x => x.EventType == "PROMOTION_DISCORD_POSTED")
-            .OrderByDescending(x => x.CreatedAt)
+            .Where(x => x.EventType == "PROMOTION_DISCORD_POSTED" || x.EventType == "MERGE_ACTION_APPLIED")
+            .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
             .ToListAsync(ct);
 
         foreach (var u in updates)
@@ -6245,70 +6342,37 @@ public class DiscordPromotionBotWorker(
                 var handledBy = ud.RootElement.TryGetProperty("HandledBy", out var h) ? h.GetString() ?? "web-admin" : "web-admin";
                 var source = ud.RootElement.TryGetProperty("Source", out var s) ? s.GetString() ?? "web" : "web";
 
-                var candidate = await db.PromotionCandidates
-                    .Where(x => x.Id == candidateId)
-                    .Select(x => new
-                    {
-                        x.PlayerId,
-                        x.Status,
-                        x.NewRank,
-                        x.Player.Username
-                    })
-                    .FirstOrDefaultAsync(ct);
-                var candidatePostedEvents = posted
+                var candidate = await db.PromotionCandidates.AsNoTracking().Include(x => x.Player)
+                    .SingleOrDefaultAsync(x => x.Id == candidateId, ct);
+                var candidatePostedEvents = CurrentPromotionPosts(posted, u.PlayerId, candidate?.Player.Username)
                     .Where(x => MetadataIntEquals(x.MetadataJson, "CandidateId", candidateId))
                     .ToList();
-                if (candidate is not null)
-                {
-                    var ownerSpecific = candidatePostedEvents
-                        .Where(x => x.PlayerId == candidate.PlayerId)
-                        .ToList();
-                    if (ownerSpecific.Count > 0)
-                    {
-                        candidatePostedEvents = ownerSpecific;
-                    }
-                }
 
                 var postEvent = candidatePostedEvents.FirstOrDefault(x => !IsPromotionPostedSupersededByMerge(x));
                 postEvent ??= candidatePostedEvents.FirstOrDefault();
                 if (postEvent is null) { u.Status = "DONE"; continue; }
 
-                var hasDiscordRankAction = false;
-                var discordRankTargetUserId = (ulong?)null;
-                IReadOnlyList<DiscordMemberGuessMatch> discordMatchOptions = Array.Empty<DiscordMemberGuessMatch>();
-                var completedDiscordRankAction = false;
-                string? completedDiscordRankActionDetails = null;
-                if (string.Equals(action, "approve", StringComparison.OrdinalIgnoreCase) &&
-                    candidate is not null &&
-                    candidate.Status == PromotionStatus.APPROVED)
+                MessageComponent? controls = null;
+                string? hint = null;
+                if (string.Equals(action, "approve", StringComparison.OrdinalIgnoreCase) && candidate is not null)
                 {
-                    completedDiscordRankAction = string.Equals(
-                        PickLifecycleValue(ReadLifecycleMetadata(postEvent.MetadataJson), "DiscordRankActionCompleted"),
-                        "true",
-                        StringComparison.OrdinalIgnoreCase);
-                    completedDiscordRankActionDetails = PickLifecycleValue(
-                        ReadLifecycleMetadata(postEvent.MetadataJson),
-                        "DiscordRankActionDetails");
-                    if (!completedDiscordRankAction)
+                    // Resolve against fresh evidence. Serialize initialization with
+                    // selection/confirmation; never write a pre-lookup snapshot over them.
+                    await using var tx = await ReviewCases.LockAsync(db, ct, u.PlayerId);
+                    await db.Entry(postEvent).ReloadAsync(ct);
+                    if (postEvent.PlayerId != u.PlayerId || db.Entry(postEvent).State == EntityState.Detached)
                     {
-                        discordMatchOptions = await ResolvePromotionDiscordMatchOptionsAsync(
-                            db,
-                            postEvent,
-                            candidate.Username,
-                            ct);
-                        discordRankTargetUserId = await ResolvePromotionDiscordRankTargetUserIdAsync(
-                            db,
-                            postEvent,
-                            candidate.Username,
-                            ct);
-                        hasDiscordRankAction = discordMatchOptions.Count > 0;
-                        SetPromotionDiscordRankActionMetadata(
-                            postEvent,
-                            available: hasDiscordRankAction,
-                            completed: false,
-                            success: null,
-                            details: null);
+                        u.Status = "DONE";
+                        continue;
                     }
+                    if (MetadataStringEquals(postEvent.MetadataJson, "DiscordRankActionCompleted", "true"))
+                        hint = ExtractString(postEvent.MetadataJson, "DiscordRankActionDetails") ?? "Discord role action already handled.";
+                    else
+                    {
+                        (hint, controls) = await PromotionRankOfferAsync(db, candidate, postEvent, u.Id);
+                        await db.SaveChangesAsync(ct);
+                    }
+                    if (tx is not null) await tx.CommitAsync(ct);
                 }
 
                 using var postDoc = JsonDocument.Parse(postEvent.MetadataJson);
@@ -6319,20 +6383,41 @@ public class DiscordPromotionBotWorker(
                     continue;
                 }
 
-                var channel = _client.GetChannel(channelIdProp.GetUInt64()) as IMessageChannel;
+                var channelId = channelIdProp.GetUInt64();
+                var messageId = messageIdProp.GetUInt64();
+                var receipt = postEvent.MetadataJson;
+                var approval = u.MetadataJson;
+                var version = candidate is null ? null : PromotionRankVersion(candidate, candidate.Player.Username, postEvent);
+
+                // Do not hold player locks across message reads or edits. A private
+                // choice (or confirmation) can win either race. Leave this update
+                // OPEN to render the winner instead of completing a stale patch.
+                async Task<bool> StillCurrentAsync()
+                {
+                    if (!string.Equals(action, "approve", StringComparison.OrdinalIgnoreCase)) return true;
+                    if (!await db.LifecycleEvents.AsNoTracking().AnyAsync(x => x.Id == u.Id && x.Status == "OPEN" &&
+                            x.PlayerId == u.PlayerId && x.MetadataJson == approval, ct)) return false;
+                    if (controls is null)
+                        return await db.LifecycleEvents.AsNoTracking().AnyAsync(x => x.Id == postEvent.Id &&
+                            x.PlayerId == u.PlayerId && x.MetadataJson == receipt, ct);
+                    var current = await ReadPromotionRankActionAsync(db, candidateId, version, channelId, messageId);
+                    return current?.Post.Id == postEvent.Id && current.Post.MetadataJson == receipt;
+                }
+
+                var channel = await ResolveMessageChannelAsync(channelId);
                 if (channel is null) { u.Status = "DONE"; continue; }
-                var msg = await channel.GetMessageAsync(messageIdProp.GetUInt64());
+                var msg = await channel.GetMessageAsync(messageId);
                 var deleteNow = DateTimeOffset.UtcNow;
                 ScheduleChannelMessageDelete(
                     db,
                     u.PlayerId,
-                    channelIdProp.GetUInt64(),
-                    messageIdProp.GetUInt64(),
+                    channelId,
+                    messageId,
                     "PROMOTION_DISCORD_DELETE_SCHEDULED",
                     new
                     {
                         CandidateId = candidateId,
-                        Reason = hasDiscordRankAction
+                        Reason = controls is not null
                             ? "promotion-action-handled-discord-rank-pending"
                             : "promotion-action-handled-web"
                     },
@@ -6342,34 +6427,16 @@ public class DiscordPromotionBotWorker(
                 if (msg is IUserMessage userMessage)
                 {
                     var handled = $"Handled by {handledBy} ({action}) via {source}";
-                    if (completedDiscordRankAction && !string.IsNullOrWhiteSpace(completedDiscordRankActionDetails))
-                    {
-                        handled += $". {completedDiscordRankActionDetails}";
-                    }
-                    else if (hasDiscordRankAction && discordRankTargetUserId.HasValue)
-                    {
-                        handled += ". Exact Discord match selected; use the button below to set the rank role.";
-                    }
-                    else if (hasDiscordRankAction)
-                    {
-                        handled += ". Possible Discord matches found; choose a member before setting the rank role.";
-                    }
-                    else if (string.Equals(action, "approve", StringComparison.OrdinalIgnoreCase))
-                    {
-                        handled += ". No likely Discord match was found; use /discord-rank-set manually.";
-                    }
-
-                    var components = discordRankTargetUserId.HasValue
-                        ? BuildPromotionDiscordRankActionComponents(candidateId, candidate?.NewRank ?? "Unknown")
-                        : hasDiscordRankAction
-                            ? BuildPromotionDiscordMemberPickerButtonComponents(candidateId)
-                        : new ComponentBuilder().Build();
+                    if (hint is not null) handled += ". " + hint;
+                    else if (action == "approve") handled += ". " + StaleDiscordRank;
+                    var components = controls ?? new ComponentBuilder().Build();
+                    if (!await StillCurrentAsync()) continue;
                     try
                     {
                         await userMessage.ModifyAsync(props =>
                         {
                             props.Components = components;
-                            props.Embed = BuildHandledEmbed(userMessage.Embeds.FirstOrDefault(), handled, action);
+                            props.Embed = HandledPromotionEmbed(userMessage.Embeds.FirstOrDefault(), handled, action);
                         });
                     }
                     catch (Exception ex)
@@ -6378,7 +6445,7 @@ public class DiscordPromotionBotWorker(
                     }
                 }
 
-                u.Status = "DONE";
+                if (await StillCurrentAsync()) u.Status = "DONE";
             }
             catch (Exception ex)
             {
@@ -6405,9 +6472,11 @@ public class DiscordPromotionBotWorker(
         // Self-heal: ensure every missing player has an actionable lifecycle event.
         var missingPlayers = await db.Players
             .Where(x => x.Status == PlayerStatus.MISSING_PENDING_REVIEW)
-            .Select(x => new { x.Id, x.Username })
+            .Select(x => new { x.Id, x.Username, x.LastSeen })
             .ToListAsync(ct);
-        var templeGroupIdForSelfHeal = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
+        var templeGroupIdForSelfHeal = TempleRoster.GetGroupId(configuration);
+        var observed = missingPlayers.Count == 0 ? null : await ReviewCases.ReadAsync(db, ct);
+        TempleRosterLookupResult? freshTemple = null;
         foreach (var mp in missingPlayers)
         {
             if (ReviewCases.AwaitingTempleHandoff(openTempleNameChanges, mp.Id, mp.Username)) continue;
@@ -6418,26 +6487,14 @@ public class DiscordPromotionBotWorker(
                 // requirements on the next tracker sync.
                 continue;
             }
-            var templeMembership = await IsPlayerInTempleGroupAsync(mp.Username, templeGroupIdForSelfHeal, ct);
-            if (templeMembership is not false) continue;
+            if (observed?.Get(mp.Id) is not { TempleRequiredId: null } review || review.Player.Username != mp.Username ||
+                !MissingReviewLifecycle.HasSingleOwner(observed, review)) continue;
+            if (await IsPlayerInTempleGroupAsync(mp.Username, templeGroupIdForSelfHeal, ct) is not false) continue;
 
-            var hasPendingAction = await db.LifecycleEvents.AnyAsync(x =>
-                x.PlayerId == mp.Id &&
-                x.EventType == "TEMPLE_MISSING_ACTION_REQUIRED" &&
-                x.Status == "OPEN", ct);
-            if (!hasPendingAction)
-            {
-                db.LifecycleEvents.Add(new LifecycleEvent
-                {
-                    PlayerId = mp.Id,
-                    EventType = "TEMPLE_MISSING_ACTION_REQUIRED",
-                    MetadataJson = JsonUtil.Serialize(new { mp.Username, MissingAt = DateTimeOffset.UtcNow, Source = "discord-self-heal" }),
-                    Status = "OPEN",
-                    CreatedAt = DateTimeOffset.UtcNow
-                });
-            }
+            freshTemple ??= await FetchTempleGroupUsernamesAsync(templeGroupIdForSelfHeal, ct);
+            if (freshTemple.Succeeded && !freshTemple.Usernames.Contains(NormalizeUsername(mp.Username)))
+                await RepairMissingRequirementAsync(db, review, "TEMPLE_MISSING_ACTION_REQUIRED", ct, mp.LastSeen);
         }
-        if (missingPlayers.Count > 0) await db.SaveChangesAsync(ct);
 
         var pending = await db.LifecycleEvents
             .Where(x => x.EventType == "TEMPLE_MISSING_ACTION_REQUIRED" && x.Status == "OPEN")
@@ -6478,7 +6535,7 @@ public class DiscordPromotionBotWorker(
                 continue;
             }
 
-            var womGroupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 7173;
+            var womGroupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
             var womAdded = await IsPlayerInWiseOldManGroupAsync(
                 wiseOldManClient,
                 player.Username,
@@ -6486,6 +6543,7 @@ public class DiscordPromotionBotWorker(
                 ct);
             var discordGuess = await GuessDiscordMemberForPlayerAsync(db, player.Id, player.Username, ct);
 
+            var pets = RankRules.EffectivePetCount(player.StoredPetCount, player.ManualPetOverride);
             var embedBuilder = new EmbedBuilder()
                 .WithTitle("Temple Membership Missing")
                 .WithColor(new Color(245, 158, 11))
@@ -6493,8 +6551,8 @@ public class DiscordPromotionBotWorker(
                 .AddField("Current Rank", player.CurrentRank, true)
                 .AddField("Status", player.Status.ToString(), true)
                 .AddField("Temple", "Missing", true)
-                .AddField("WiseOldMan", womAdded ? "Added" : "Missing", true)
-                .AddField("Pets", (player.ManualPetOverride ?? player.StoredPetCount) > 0 ? (player.ManualPetOverride ?? player.StoredPetCount).ToString() : "N/A", true);
+                .AddField("WiseOldMan", FormatWomMembership(womAdded), true)
+                .AddField("Pets", pets > 0 ? pets.ToString() : "N/A", true);
             AddDiscordGuessField(embedBuilder, "Player", discordGuess);
             var embed = embedBuilder
                 .AddField("Last Synced (Swedish Time)", FormatSwedishTime(player.LastSynced), false)
@@ -6509,27 +6567,27 @@ public class DiscordPromotionBotWorker(
                 player.CurrentRank,
                 PlayerStatus = player.Status.ToString(),
                 Temple = "Missing",
-                Wom = womAdded ? "Added" : "Missing",
+                Wom = FormatWomMembership(womAdded),
                 DiscordGuess = FormatDiscordGuessForFingerprint(discordGuess),
-                Pets = player.ManualPetOverride ?? player.StoredPetCount,
+                Pets = pets,
                 LastSynced = FormatSwedishTime(player.LastSynced)
             });
 
             var buttons = new ComponentBuilder()
                 .WithButton("Add back to Temple", $"missing:add:{player.Id}:{review.Version}", ButtonStyle.Success)
                 .WithButton("Review rename", $"missingrename:choose:{player.Id}:{review.Version}", ButtonStyle.Primary)
-                .WithButton("Remove from DB", $"missing:remove:{player.Id}:{review.Version}", ButtonStyle.Danger);
+                .WithButton("Remove from WOM (keep history)", $"missing:remove:{player.Id}:{review.Version}", ButtonStyle.Danger);
 
             var postedEvent = await db.LifecycleEvents
                 .Where(x => x.EventType == "TEMPLE_MISSING_DISCORD_POSTED" && x.PlayerId == ev.PlayerId)
-                .OrderByDescending(x => x.CreatedAt)
+                .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
                 .FirstOrDefaultAsync(ct);
-            if (postedEvent is not null)
+            if (postedEvent is not null && !WasRequeued(postedEvent))
             {
                 await CancelOpenMissingCardDeleteScheduleAsync(db, postedEvent, ct);
                 var lookupKey = $"temple-missing:{ev.Id}";
                 if (IsLookupBackoffActive(lookupKey)) continue;
-                var (lookupState, liveDiscordMessage, channelId, messageId) = await TryGetPostedUserMessageAsync(postedEvent, lookupKey);
+                var (lookupState, liveDiscordMessage, channelId, messageId) = await TryGetPostedUserMessageAsync(postedEvent, lookupKey, requireConfirmedMissing: true);
                 if (lookupState == PostedMessageLookupState.Unknown)
                 {
                     SetLookupBackoff(lookupKey);
@@ -6555,7 +6613,11 @@ public class DiscordPromotionBotWorker(
                 }
                 if (lookupState == PostedMessageLookupState.Found && liveDiscordMessage is not null)
                 {
-                    if (ShouldSkipMessagePatch(liveDiscordMessage.Id, renderFingerprint))
+                    var (valid, activation) = await LockActivationAsync(db, ev, postedEvent, ct);
+                    await using var patch = activation;
+                    if (!valid || !await CanActivateAsync(db, ev, postedEvent, liveDiscordMessage, player.Username, ct, review)) continue;
+                    if (!MetadataStringEquals(postedEvent.MetadataJson, "RefreshRequested", "true") &&
+                        ShouldSkipMessagePatch(liveDiscordMessage.Id, renderFingerprint))
                     {
                         continue;
                     }
@@ -6574,35 +6636,56 @@ public class DiscordPromotionBotWorker(
                         DiscordMessageId = liveDiscordMessage.Id,
                         RenderFingerprint = renderFingerprint
                     });
+                    if (patch is not null)
+                    {
+                        await db.SaveChangesAsync(ct);
+                        await patch.CommitAsync(ct);
+                    }
                     continue;
                 }
             }
 
+            if (postedEvent is not null && !IsRecoveryChannel(channel, _options.ChannelId)) continue;
             var lease = await TryAcquirePostLeaseAsync(db, ev.PlayerId, $"temple-missing:{ev.Id}", ct);
             if (lease is null) continue;
+            var finalizing = false;
             try
             {
-                await db.Entry(ev).ReloadAsync(ct);
-                if (ev.Status != "OPEN") continue;
+                var (current, transaction) = await LockReviewSlotAsync(db, ev, "TEMPLE_MISSING_DISCORD_POSTED", postedEvent, ct);
+                await using var tx = transaction;
+                if (!current || !await review.IsCurrentAsync(db, ct)) continue;
 
-                var msg = await channel.SendMessageAsync(embed: embed, components: buttons.Build());
-            logger.LogInformation(
-                "Posted Temple missing action message for player {Player} (playerId: {PlayerId}, discordMessageId: {MessageId}).",
-                player.Username, player.Id, msg.Id);
-            db.LifecycleEvents.Add(new LifecycleEvent
-            {
-                PlayerId = player.Id,
-                EventType = "TEMPLE_MISSING_DISCORD_POSTED",
-                MetadataJson = JsonUtil.Serialize(new { Player = player.Username, RequiredEventId = ev.Id, ReviewVersion = review.Version, ChannelId = _options.ChannelId, DiscordMessageId = msg.Id, RenderFingerprint = renderFingerprint }),
-                Status = "DONE",
-                CreatedAt = DateTimeOffset.UtcNow
-            });
-            RecordMessagePatched(msg.Id, renderFingerprint);
+                // Preserve the usual initial card. During replacement, do
+                // not expose a second copy of this version before commit.
+                var msg = await channel.SendMessageAsync(embed: embed,
+                    components: postedEvent is null ? buttons.Build() : null);
+                finalizing = true;
+                db.LifecycleEvents.Add(new LifecycleEvent
+                {
+                    PlayerId = player.Id,
+                    EventType = "TEMPLE_MISSING_DISCORD_POSTED",
+                    MetadataJson = JsonUtil.Serialize(new
+                    {
+                        Player = player.Username, RequiredEventId = ev.Id, ReviewVersion = review.Version,
+                        ChannelId = _options.ChannelId, DiscordMessageId = msg.Id, RenderFingerprint = renderFingerprint
+                    }),
+                    Status = "DONE", CreatedAt = DateTimeOffset.UtcNow
+                });
+                lease.Status = "DONE";
+                await db.SaveChangesAsync(ct);
+                if (tx is not null) await tx.CommitAsync(ct);
+                if (postedEvent is not null)
+                    await msg.ModifyAsync(props => props.Components = buttons.Build());
+                RecordMessagePatched(msg.Id, renderFingerprint);
             }
             finally
             {
-                lease.Status = "DONE";
-                await db.SaveChangesAsync(ct);
+                // Do not replay a failed receipt save outside its transaction.
+                if (!finalizing)
+                {
+                    lease.Status = "DONE";
+                    await db.SaveChangesAsync(ct);
+                }
             }
         }
         await db.SaveChangesAsync(ct);
@@ -6622,12 +6705,39 @@ public class DiscordPromotionBotWorker(
             .ToListAsync(ct);
 
         // Self-heal: ensure WOM-missing players have actionable events.
-        var womGroupIdForSelfHeal = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 7173;
-        var templeGroupIdForSelfHeal = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
+        var templeGroupIdForSelfHeal = TempleRoster.GetGroupId(configuration);
         var missingPlayers = await db.Players
             .Where(x => x.Status == PlayerStatus.MISSING_PENDING_REVIEW)
             .Select(x => new { x.Id, x.Username })
             .ToListAsync(ct);
+        var observed = missingPlayers.Count == 0 ? null : await ReviewCases.ReadAsync(db, ct);
+        // Cached reads can nominate a repair/recovery, never authorize one.
+        // All subjects and versions above predate this scan's first provider
+        // read. Refresh each provider at most once for the whole decision batch.
+        TempleRosterLookupResult? freshTemple = null;
+        IReadOnlyDictionary<string, string>? freshWom = null;
+        async Task<(bool? Temple, bool? Wom)> ConfirmAsync(string username)
+        {
+            if (freshTemple is null)
+            {
+                freshTemple = await FetchTempleGroupUsernamesAsync(templeGroupIdForSelfHeal, ct);
+                if (freshTemple.Succeeded)
+                {
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    timeout.CancelAfter(TimeSpan.FromSeconds(10));
+                    try { freshWom = await wiseOldManClient.GetMemberRolesFreshAsync(timeout.Token); }
+                    catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or
+                        OperationCanceledException or WiseOldManRateLimitException or InvalidOperationException or NotSupportedException)
+                    {
+                        logger.LogDebug("Fresh WOM roster unavailable. Missing-member decisions deferred.");
+                    }
+                }
+            }
+            if (!freshTemple.Succeeded || freshWom is null) return (null, null);
+            return (freshTemple.Usernames.Contains(NormalizeUsername(username)),
+                MissingReviewLifecycle.WomMembership(freshWom, username));
+        }
+
         foreach (var mp in missingPlayers)
         {
             if (ReviewCases.AwaitingTempleHandoff(openTempleNameChanges, mp.Id, mp.Username)) continue;
@@ -6638,30 +6748,13 @@ public class DiscordPromotionBotWorker(
 
             var inTemple = await IsPlayerInTempleGroupAsync(mp.Username, templeGroupIdForSelfHeal, ct);
             if (inTemple is not true) continue;
-            var inWom = await IsPlayerInWiseOldManGroupAsync(
-                wiseOldManClient,
-                mp.Username,
-                womGroupIdForSelfHeal,
-                ct);
+            var inWom = await wiseOldManClient.IsMemberForReconciliationAsync(mp.Username, ct);
             if (inWom) continue;
 
-            var hasPendingAction = await db.LifecycleEvents.AnyAsync(x =>
-                x.PlayerId == mp.Id &&
-                x.EventType == "WOM_MISSING_ACTION_REQUIRED" &&
-                x.Status == "OPEN", ct);
-            if (!hasPendingAction)
-            {
-                db.LifecycleEvents.Add(new LifecycleEvent
-                {
-                    PlayerId = mp.Id,
-                    EventType = "WOM_MISSING_ACTION_REQUIRED",
-                    MetadataJson = JsonUtil.Serialize(new { mp.Username, MissingAt = DateTimeOffset.UtcNow, Source = "discord-self-heal" }),
-                    Status = "OPEN",
-                    CreatedAt = DateTimeOffset.UtcNow
-                });
-            }
+            if (observed?.Get(mp.Id) is { WomRequiredId: null } review && review.Player.Username == mp.Username &&
+                MissingReviewLifecycle.HasSingleOwner(observed, review) && await ConfirmAsync(mp.Username) is (true, false))
+                await RepairMissingRequirementAsync(db, review, "WOM_MISSING_ACTION_REQUIRED", ct);
         }
-        if (missingPlayers.Count > 0) await db.SaveChangesAsync(ct);
 
         var pending = await db.LifecycleEvents
             .Where(x => x.EventType == "WOM_MISSING_ACTION_REQUIRED" && x.Status == "OPEN")
@@ -6696,7 +6789,7 @@ public class DiscordPromotionBotWorker(
                 continue;
             }
 
-            var templeGroupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
+            var templeGroupId = TempleRoster.GetGroupId(configuration);
             var templeAdded = await IsPlayerInTempleGroupAsync(player.Username, templeGroupId, ct);
             if (templeAdded is null)
             {
@@ -6704,41 +6797,21 @@ public class DiscordPromotionBotWorker(
                 // requirement is resolved or that the player is active again.
                 continue;
             }
-            var womGroupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 7173;
-            var womAdded = await IsPlayerInWiseOldManGroupAsync(
-                wiseOldManClient,
-                player.Username,
-                womGroupId,
-                ct);
+            var womAdded = await wiseOldManClient.IsMemberForReconciliationAsync(player.Username, ct);
             if (womAdded)
             {
-                await CloseOpenLifecycleEventsAsync(db, player.Id, "WOM_MISSING_ACTION_REQUIRED");
-                if (templeAdded is true && player.Status == PlayerStatus.MISSING_PENDING_REVIEW)
-                {
-                    player.Status = PlayerStatus.ACTIVE;
-                    await CloseOpenLifecycleEventsAsync(db, player.Id,
-                        "MISSING_IN_ROSTER",
-                        "TEMPLE_MISSING_ACTION_REQUIRED");
-                }
-                ev.Status = "DONE";
-                db.LifecycleEvents.Add(new LifecycleEvent
-                {
-                    PlayerId = player.Id,
-                    EventType = "WOM_MISSING_SUPPRESSED_BY_LIVE_CHECK",
-                    MetadataJson = JsonUtil.Serialize(new
-                    {
-                        player.Username,
-                        Source = "discord-post-guard",
-                        Temple = templeAdded is true ? "Added" : "Missing",
-                        Wom = "Added"
-                    }),
-                    Status = "DONE",
-                    CreatedAt = DateTimeOffset.UtcNow
-                });
+                // The reload can see a later episode that did not exist during
+                // self-heal. Never apply this batch's observations to that row.
+                var original = observed?.Get(player.Id);
+                if (original is null || !original.Matches(review.Version) ||
+                    !MissingReviewLifecycle.HasSingleOwner(observed!, original)) continue;
+                if (await ConfirmAsync(player.Username) is (bool presentInTemple, true))
+                    await ResolveWomLiveCheckAsync(original, presentInTemple, ct);
                 continue;
             }
             var discordGuess = await GuessDiscordMemberForPlayerAsync(db, player.Id, player.Username, ct);
 
+            var pets = RankRules.EffectivePetCount(player.StoredPetCount, player.ManualPetOverride);
             var embedBuilder = new EmbedBuilder()
                 .WithTitle("WiseOldMan Membership Missing")
                 .WithColor(new Color(249, 115, 22))
@@ -6747,7 +6820,7 @@ public class DiscordPromotionBotWorker(
                 .AddField("Status", player.Status.ToString(), true)
                 .AddField("Temple", templeAdded is true ? "Added" : "Missing", true)
                 .AddField("WiseOldMan", "Missing", true)
-                .AddField("Pets", (player.ManualPetOverride ?? player.StoredPetCount) > 0 ? (player.ManualPetOverride ?? player.StoredPetCount).ToString() : "N/A", true);
+                .AddField("Pets", pets > 0 ? pets.ToString() : "N/A", true);
             AddDiscordGuessField(embedBuilder, "Player", discordGuess);
             var embed = embedBuilder
                 .AddField("Last Synced (Swedish Time)", FormatSwedishTime(player.LastSynced), false)
@@ -6764,25 +6837,25 @@ public class DiscordPromotionBotWorker(
                 Temple = templeAdded is true ? "Added" : "Missing",
                 Wom = "Missing",
                 DiscordGuess = FormatDiscordGuessForFingerprint(discordGuess),
-                Pets = player.ManualPetOverride ?? player.StoredPetCount,
+                Pets = pets,
                 LastSynced = FormatSwedishTime(player.LastSynced)
             });
 
             var buttons = new ComponentBuilder()
                 .WithButton("Reinstate in WiseOldMan", $"wommissing:reinstate:{player.Id}:{review.Version}", ButtonStyle.Success)
                 .WithButton("Review rename", $"missingrename:choose:{player.Id}:{review.Version}", ButtonStyle.Primary)
-                .WithButton("Remove from Temple + DB", $"wommissing:remove:{player.Id}:{review.Version}", ButtonStyle.Danger);
+                .WithButton("Remove from Temple (keep history)", $"wommissing:remove:{player.Id}:{review.Version}", ButtonStyle.Danger);
 
             var postedEvent = await db.LifecycleEvents
                 .Where(x => x.EventType == "WOM_MISSING_DISCORD_POSTED" && x.PlayerId == ev.PlayerId)
-                .OrderByDescending(x => x.CreatedAt)
+                .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
                 .FirstOrDefaultAsync(ct);
-            if (postedEvent is not null)
+            if (postedEvent is not null && !WasRequeued(postedEvent))
             {
                 await CancelOpenMissingCardDeleteScheduleAsync(db, postedEvent, ct);
                 var lookupKey = $"wom-missing:{ev.Id}";
                 if (IsLookupBackoffActive(lookupKey)) continue;
-                var (lookupState, liveDiscordMessage, channelId, messageId) = await TryGetPostedUserMessageAsync(postedEvent, lookupKey);
+                var (lookupState, liveDiscordMessage, channelId, messageId) = await TryGetPostedUserMessageAsync(postedEvent, lookupKey, requireConfirmedMissing: true);
                 if (lookupState == PostedMessageLookupState.Unknown)
                 {
                     SetLookupBackoff(lookupKey);
@@ -6808,7 +6881,11 @@ public class DiscordPromotionBotWorker(
                 }
                 if (lookupState == PostedMessageLookupState.Found && liveDiscordMessage is not null)
                 {
-                    if (ShouldSkipMessagePatch(liveDiscordMessage.Id, renderFingerprint))
+                    var (valid, activation) = await LockActivationAsync(db, ev, postedEvent, ct);
+                    await using var patch = activation;
+                    if (!valid || !await CanActivateAsync(db, ev, postedEvent, liveDiscordMessage, player.Username, ct, review)) continue;
+                    if (!MetadataStringEquals(postedEvent.MetadataJson, "RefreshRequested", "true") &&
+                        ShouldSkipMessagePatch(liveDiscordMessage.Id, renderFingerprint))
                     {
                         continue;
                     }
@@ -6827,52 +6904,125 @@ public class DiscordPromotionBotWorker(
                         DiscordMessageId = liveDiscordMessage.Id,
                         RenderFingerprint = renderFingerprint
                     });
+                    if (patch is not null)
+                    {
+                        await db.SaveChangesAsync(ct);
+                        await patch.CommitAsync(ct);
+                    }
                     continue;
                 }
             }
 
+            if (postedEvent is not null && !IsRecoveryChannel(channel, _options.ChannelId)) continue;
             var lease = await TryAcquirePostLeaseAsync(db, ev.PlayerId, $"wom-missing:{ev.Id}", ct);
             if (lease is null) continue;
+            var finalizing = false;
             try
             {
-                await db.Entry(ev).ReloadAsync(ct);
-                if (ev.Status != "OPEN") continue;
+                var (current, transaction) = await LockReviewSlotAsync(db, ev, "WOM_MISSING_DISCORD_POSTED", postedEvent, ct);
+                await using var tx = transaction;
+                if (!current || !await review.IsCurrentAsync(db, ct)) continue;
 
-                var msg = await channel.SendMessageAsync(embed: embed, components: buttons.Build());
-            db.LifecycleEvents.Add(new LifecycleEvent
-            {
-                PlayerId = player.Id,
-                EventType = "WOM_MISSING_DISCORD_POSTED",
-                MetadataJson = JsonUtil.Serialize(new { Player = player.Username, RequiredEventId = ev.Id, ReviewVersion = review.Version, ChannelId = _options.ChannelId, DiscordMessageId = msg.Id, RenderFingerprint = renderFingerprint }),
-                Status = "DONE",
-                CreatedAt = DateTimeOffset.UtcNow
-            });
-            RecordMessagePatched(msg.Id, renderFingerprint);
+                // Preserve the usual initial card. During replacement, do
+                // not expose a second copy of this version before commit.
+                var msg = await channel.SendMessageAsync(embed: embed,
+                    components: postedEvent is null ? buttons.Build() : null);
+                finalizing = true;
+                db.LifecycleEvents.Add(new LifecycleEvent
+                {
+                    PlayerId = player.Id,
+                    EventType = "WOM_MISSING_DISCORD_POSTED",
+                    MetadataJson = JsonUtil.Serialize(new
+                    {
+                        Player = player.Username, RequiredEventId = ev.Id, ReviewVersion = review.Version,
+                        ChannelId = _options.ChannelId, DiscordMessageId = msg.Id, RenderFingerprint = renderFingerprint
+                    }),
+                    Status = "DONE", CreatedAt = DateTimeOffset.UtcNow
+                });
+                lease.Status = "DONE";
+                await db.SaveChangesAsync(ct);
+                if (tx is not null) await tx.CommitAsync(ct);
+                if (postedEvent is not null)
+                    await msg.ModifyAsync(props => props.Components = buttons.Build());
+                RecordMessagePatched(msg.Id, renderFingerprint);
             }
             finally
             {
-                lease.Status = "DONE";
-                await db.SaveChangesAsync(ct);
+                // Do not replay a failed receipt save outside its transaction.
+                if (!finalizing)
+                {
+                    lease.Status = "DONE";
+                    await db.SaveChangesAsync(ct);
+                }
             }
         }
 
         await db.SaveChangesAsync(ct);
     }
 
-    private static bool RequiresWomOnlyActionForCleanup(JsonElement root)
+    // Never recreate an episode an admin resolved during the provider lookup.
+    private static async Task RepairMissingRequirementAsync(
+        TrackerDbContext db, ReviewCase observed, string eventType, CancellationToken ct, DateTimeOffset? templeSighting = null)
     {
-        if (!root.TryGetProperty("Extra", out var extra) || extra.ValueKind != JsonValueKind.Object)
+        var gate = await ReviewCases.LockMissingAsync(db, observed.Player.Id, ct);
+        if (!gate.Acquired) return;
+        await using var tx = gate.Transaction;
+        if (!await MissingReviewLifecycle.IsObservationCurrentAsync(db, observed, ct, templeSighting)) return;
+        var now = DateTimeOffset.UtcNow;
+        db.LifecycleEvents.Add(new LifecycleEvent
         {
-            return false;
-        }
+            PlayerId = observed.Player.Id,
+            EventType = eventType,
+            MetadataJson = JsonUtil.Serialize(new { observed.Player.Username, MissingAt = now, Source = "discord-self-heal" }),
+            Status = "OPEN",
+            CreatedAt = now
+        });
+        await db.SaveChangesAsync(ct);
+        if (tx is not null) await tx.CommitAsync(ct);
+    }
 
-        if (!extra.TryGetProperty("Reason", out var reasonProperty) || reasonProperty.ValueKind != JsonValueKind.String)
+    private async Task ResolveWomLiveCheckAsync(ReviewCase review, bool templeAdded, CancellationToken ct)
+    {
+        // Both normal and deferred recoveries must commit before the next player's
+        // I/O, without flushing unrelated work or reusing the posting scope's player.
+        if (!review.IsMissing || review.WomRequiredId is not int requiredId) return;
+        await using var scope = scopeFactory.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
+        var gate = await ReviewCases.LockMissingAsync(db, review.Player.Id, ct);
+        if (!gate.Acquired) return;
+        await using var tx = gate.Transaction;
+        var player = await db.Players.SingleOrDefaultAsync(p => p.Id == review.Player.Id, ct);
+        if (player?.Status != PlayerStatus.MISSING_PENDING_REVIEW || player.Username != review.Player.Username) return;
+        var events = await db.LifecycleEvents.Where(e => e.PlayerId == player.Id && e.Status == "OPEN" &&
+            review.EventIds.Contains(e.Id)).ToListAsync(ct);
+        var required = events.SingleOrDefault(e => e.Id == requiredId && e.EventType == "WOM_MISSING_ACTION_REQUIRED");
+        if (required is null || !await MissingReviewLifecycle.IsObservationCurrentAsync(db, review, ct)) return;
+
+        required.Status = "DONE";
+        if (templeAdded)
         {
-            return false;
+            player.Status = PlayerStatus.ACTIVE;
+            foreach (var row in events.Where(e => e.EventType is "MISSING_IN_ROSTER" or "TEMPLE_MISSING_ACTION_REQUIRED"))
+                row.Status = "DONE";
+            if (review.EventIds.Length == 1)
+                DeferredDiscovery.Restore(db, player, required, DateTimeOffset.UtcNow);
         }
-
-        var reason = reasonProperty.GetString() ?? "";
-        return string.Equals(reason, "wom-only-action-handled", StringComparison.OrdinalIgnoreCase);
+        db.LifecycleEvents.Add(new LifecycleEvent
+        {
+            PlayerId = player.Id,
+            EventType = "WOM_MISSING_SUPPRESSED_BY_LIVE_CHECK",
+            MetadataJson = JsonUtil.Serialize(new
+            {
+                player.Username,
+                Source = "discord-post-guard",
+                Temple = templeAdded is true ? "Added" : "Missing",
+                Wom = "Added"
+            }),
+            Status = "DONE",
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync(ct);
+        if (tx is not null) await tx.CommitAsync(ct);
     }
 
     private static async Task<bool> HasWomOnlyActionForScheduledDeleteAsync(
@@ -6929,7 +7079,7 @@ public class DiscordPromotionBotWorker(
         var ignoredUsernames = await ReadOpenWomOnlyIgnoredUsernamesAsync(db, ct);
         var posted = await db.LifecycleEvents
             .Where(x => x.EventType == "WOM_ONLY_DISCORD_POSTED")
-            .OrderByDescending(x => x.CreatedAt)
+            .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
             .ToListAsync(ct);
         var seenUsernames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -6991,11 +7141,16 @@ public class DiscordPromotionBotWorker(
                 ActualWomRole = womRole
             });
             var latestPostedEvent = postedEventsForRequirement.FirstOrDefault();
-            if (latestPostedEvent is not null)
+            if (latestPostedEvent is not null && !WasRequeued(latestPostedEvent))
             {
+                if (IsPendingActivation(latestPostedEvent) && !SameWomOnlyCard(ev, latestPostedEvent)) continue;
+                // A failed suppression lookup leaves the original fingerprint cached
+                // but still schedules deletion. Disarm it before lookup/patch shortcuts.
+                if (await CancelOpenMissingCardDeleteScheduleAsync(db, latestPostedEvent, ct))
+                    await db.SaveChangesAsync(ct);
                 var lookupKey = $"wom-only:{ev.Id}";
                 if (IsLookupBackoffActive(lookupKey)) continue;
-                var (lookupState, liveDiscordMessage, channelId, messageId) = await TryGetPostedUserMessageAsync(latestPostedEvent, lookupKey);
+                var (lookupState, liveDiscordMessage, channelId, messageId) = await TryGetPostedUserMessageAsync(latestPostedEvent, lookupKey, requireConfirmedMissing: true);
                 if (lookupState == PostedMessageLookupState.Unknown)
                 {
                     SetLookupBackoff(lookupKey);
@@ -7021,7 +7176,11 @@ public class DiscordPromotionBotWorker(
                 }
                 if (lookupState == PostedMessageLookupState.Found && liveDiscordMessage is not null)
                 {
-                    if (ShouldSkipMessagePatch(liveDiscordMessage.Id, renderFingerprint))
+                    var (valid, activation) = await LockActivationAsync(db, ev, latestPostedEvent, ct);
+                    await using var patch = activation;
+                    if (!valid || !await CanActivateAsync(db, ev, latestPostedEvent, liveDiscordMessage, normalizedUsername, ct)) continue;
+                    if (!MetadataStringEquals(latestPostedEvent.MetadataJson, "RefreshRequested", "true") &&
+                        ShouldSkipMessagePatch(liveDiscordMessage.Id, renderFingerprint))
                     {
                         continue;
                     }
@@ -7040,21 +7199,30 @@ public class DiscordPromotionBotWorker(
                         DiscordMessageId = liveDiscordMessage.Id,
                         RenderFingerprint = renderFingerprint
                     });
+                    if (patch is not null)
+                    {
+                        await db.SaveChangesAsync(ct);
+                        await patch.CommitAsync(ct);
+                    }
                     continue;
                 }
             }
 
+            if (latestPostedEvent is not null && !IsRecoveryChannel(channel, _options.ChannelId)) continue;
             var lease = await TryAcquirePostLeaseAsync(db, ev.PlayerId, $"wom-only:{ev.Id}", ct);
             if (lease is null) continue;
+            var finalizing = false;
             try
             {
-                await db.Entry(ev).ReloadAsync(ct);
-                if (ev.Status != "OPEN") continue;
+                var (current, transaction) = await LockReviewSlotAsync(db, ev, "WOM_ONLY_DISCORD_POSTED", latestPostedEvent, ct);
+                await using var tx = transaction;
+                if (!current) continue;
 
                 var msg = await channel.SendMessageAsync(
                     embed: BuildWomOnlyRequiredEmbed(normalizedUsername, womRole),
                     components: BuildWomOnlyRequiredComponents(ev.Id));
 
+                finalizing = true;
                 db.LifecycleEvents.Add(new LifecycleEvent
                 {
                     PlayerId = ev.PlayerId,
@@ -7071,17 +7239,27 @@ public class DiscordPromotionBotWorker(
                     Status = "DONE",
                     CreatedAt = DateTimeOffset.UtcNow
                 });
+                lease.Status = "DONE";
+                await db.SaveChangesAsync(ct);
+                if (tx is not null) await tx.CommitAsync(ct);
                 RecordMessagePatched(msg.Id, renderFingerprint);
             }
             finally
             {
-                lease.Status = "DONE";
-                await db.SaveChangesAsync(ct);
+                // Do not replay a failed receipt save outside its transaction.
+                if (!finalizing)
+                {
+                    lease.Status = "DONE";
+                    await db.SaveChangesAsync(ct);
+                }
             }
         }
 
         await db.SaveChangesAsync(ct);
     }
+
+    private static bool WasRequeued(LifecycleEvent post) =>
+        PickLifecycleValue(ReadLifecycleMetadata(post.MetadataJson), "RequeuedAt") is not null;
 
     private async Task PostWomRankMismatchMessages(CancellationToken ct)
     {
@@ -7132,11 +7310,14 @@ public class DiscordPromotionBotWorker(
             var actualWomRole = PickLifecycleValue(metadata, "ActualWomRole") ?? "Unknown";
             var direction = GetWomRankMismatchDirection(expectedRank, actualWomRole);
             var discordGuess = await GuessDiscordMemberForPlayerAsync(db, player.Id, player.Username, ct);
-            var embed = BuildWomRankMismatchEmbed(player.Username, expectedRank, actualWomRole, direction, discordGuess);
-            var components = BuildWomRankMismatchComponents(player.Id, ev.Id, expectedRank, actualWomRole);
+            var (import, export) = GetWomRankActions(player, ev.Id, metadata);
+            var embed = BuildWomRankMismatchEmbed(player.Username, expectedRank, actualWomRole, direction, discordGuess, import, export);
+            var components = BuildWomRankMismatchComponents(player.Id, ev.Id, import, export);
             var renderFingerprint = ComputeRenderFingerprint(new
             {
-                Type = "wom-rank-mismatch-card",
+                Type = "wom-rank-mismatch-card-v3",
+                ImportVersion = import?.Version,
+                ExportVersion = export?.Version,
                 EventId = ev.Id,
                 PlayerId = player.Id,
                 player.Username,
@@ -7148,14 +7329,14 @@ public class DiscordPromotionBotWorker(
 
             var postedEvents = await db.LifecycleEvents
                 .Where(x => x.EventType == "WOM_RANK_MISMATCH_DISCORD_POSTED" && x.PlayerId == ev.PlayerId)
-                .OrderByDescending(x => x.CreatedAt)
+                .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
                 .ToListAsync(ct);
             var postedEvent = postedEvents.FirstOrDefault();
-            if (postedEvent is not null)
+            if (postedEvent is not null && !WasRequeued(postedEvent))
             {
                 var lookupKey = $"wom-rank-mismatch:{ev.Id}";
                 if (IsLookupBackoffActive(lookupKey)) continue;
-                var (lookupState, liveDiscordMessage, postedChannelId, postedMessageId) = await TryGetPostedUserMessageAsync(postedEvent, lookupKey);
+                var (lookupState, liveDiscordMessage, postedChannelId, postedMessageId) = await TryGetPostedUserMessageAsync(postedEvent, lookupKey, requireConfirmedMissing: true);
                 if (lookupState == PostedMessageLookupState.Unknown)
                 {
                     SetLookupBackoff(lookupKey);
@@ -7180,21 +7361,40 @@ public class DiscordPromotionBotWorker(
                         ct);
                 }
                 var postedWasHandled = await HasWomRankMismatchActionForPostedEventAsync(db, ev.PlayerId, postedEvent, ct);
-                if (lookupState == PostedMessageLookupState.Found && liveDiscordMessage is not null)
+                if (lookupState == PostedMessageLookupState.Found && postedWasHandled)
                 {
-                    if (postedWasHandled)
-                    {
-                        ScheduleWomRankMismatchMessageDelete(
-                            db,
-                            ev.PlayerId,
-                            postedChannelId,
-                            postedMessageId,
-                            "wom-rank-mismatch-action-handled",
-                            $"WOM rank mismatch alert for {player.Username}");
-                        continue;
-                    }
+                    var cleanup = ScheduleWomRankMismatchMessageDelete(
+                        db,
+                        ev.PlayerId,
+                        postedChannelId,
+                        postedMessageId,
+                        "wom-rank-mismatch-action-handled",
+                        $"WOM rank mismatch alert for {player.Username}");
 
-                    if (ShouldSkipMessagePatch(liveDiscordMessage.Id, renderFingerprint))
+                    // A permanently refused delete cannot block the next case
+                    // forever. Never patch the handled card, nor supersede it
+                    // for the same case or while its own cleanup is pending.
+                    if (cleanup.Status != "FAILED" || cleanup.PlayerId != ev.PlayerId ||
+                        cleanup.EventType != "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED" ||
+                        !(MetadataStringEquals(cleanup.MetadataJson, "DeletionOutcome", "REJECTED") ||
+                          MetadataStringEquals(cleanup.MetadataJson, "DeletionOutcome", "EXPIRED")) ||
+                        postedChannelId is not ulong channelId || !MetadataUlongEquals(cleanup.MetadataJson, "ChannelId", channelId) ||
+                        postedMessageId is not ulong messageId || !MetadataUlongEquals(cleanup.MetadataJson, "DiscordMessageId", messageId) ||
+                        ExtractInt(postedEvent.MetadataJson, "RequiredEventId") is not int previous || previous == ev.Id ||
+                        !await db.LifecycleEvents.AnyAsync(x => x.Id == previous && x.PlayerId == ev.PlayerId &&
+                            x.EventType == "WOM_RANK_MISMATCH_REQUIRED" && x.Status == "DONE", ct))
+                        continue;
+                }
+                else if (lookupState == PostedMessageLookupState.Found && liveDiscordMessage is not null)
+                {
+                    var (valid, activation) = await LockActivationAsync(db, ev, postedEvent, ct);
+                    await using var patch = activation;
+                    if (!valid || !await CanActivateAsync(db, ev, postedEvent, liveDiscordMessage, player.Username, ct, rank: player.CurrentRank)) continue;
+                    // Discord may have accepted the patch before our database save failed.
+                    // Retry until the stored evidence catches up with the clickable card.
+                    if (!MetadataStringEquals(postedEvent.MetadataJson, "RefreshRequested", "true") &&
+                        ShouldSkipMessagePatch(liveDiscordMessage.Id, renderFingerprint) &&
+                        MetadataStringEquals(postedEvent.MetadataJson, "RenderFingerprint", renderFingerprint))
                     {
                         continue;
                     }
@@ -7216,6 +7416,11 @@ public class DiscordPromotionBotWorker(
                         DiscordMessageId = liveDiscordMessage.Id,
                         RenderFingerprint = renderFingerprint
                     });
+                    if (patch is not null)
+                    {
+                        await db.SaveChangesAsync(ct);
+                        await patch.CommitAsync(ct);
+                    }
                     continue;
                 }
 
@@ -7262,14 +7467,18 @@ public class DiscordPromotionBotWorker(
                 }
             }
 
+            if (postedEvent is not null && !IsRecoveryChannel(channel, _options.ChannelId)) continue;
             var lease = await TryAcquirePostLeaseAsync(db, ev.PlayerId, $"wom-rank-mismatch:{ev.Id}", ct);
             if (lease is null) continue;
+            var finalizing = false;
             try
             {
-                await db.Entry(ev).ReloadAsync(ct);
-                if (ev.Status != "OPEN") continue;
+                var (current, transaction) = await LockReviewSlotAsync(db, ev, "WOM_RANK_MISMATCH_DISCORD_POSTED", postedEvent, ct);
+                await using var tx = transaction;
+                if (!current) continue;
 
                 var msg = await channel.SendMessageAsync(embed: embed, components: components);
+                finalizing = true;
                 db.LifecycleEvents.Add(new LifecycleEvent
                 {
                     PlayerId = player.Id,
@@ -7288,12 +7497,19 @@ public class DiscordPromotionBotWorker(
                     Status = "DONE",
                     CreatedAt = DateTimeOffset.UtcNow
                 });
+                lease.Status = "DONE";
+                await db.SaveChangesAsync(ct);
+                if (tx is not null) await tx.CommitAsync(ct);
                 RecordMessagePatched(msg.Id, renderFingerprint);
             }
             finally
             {
-                lease.Status = "DONE";
-                await db.SaveChangesAsync(ct);
+                // Do not replay a failed receipt save outside its transaction.
+                if (!finalizing)
+                {
+                    lease.Status = "DONE";
+                    await db.SaveChangesAsync(ct);
+                }
             }
         }
 
@@ -7356,11 +7572,11 @@ public class DiscordPromotionBotWorker(
             var msg = await channel.GetMessageAsync(msgProp.GetUInt64());
             if (msg is IUserMessage userMessage)
             {
-                var handled = $"Handled by {handledBy} ({action}) via {source}";
+                var result = MissingReviewOutcomeEmbed.FromWeb(update, ud.RootElement, action, handledBy, source);
                 await userMessage.ModifyAsync(props =>
                 {
                     props.Components = new ComponentBuilder().Build();
-                    props.Embed = BuildHandledEmbed(userMessage.Embeds.FirstOrDefault(), handled, action == "add" ? "approve" : "dismiss");
+                    props.Embed = result;
                 });
                 ScheduleChannelMessageDelete(
                     db,
@@ -7378,6 +7594,38 @@ public class DiscordPromotionBotWorker(
         await db.SaveChangesAsync(ct);
     }
 
+    private static bool IsConfirmedMissingMessage(Discord.Net.HttpException ex) =>
+        ex.DiscordCode == DiscordErrorCode.UnknownMessage;
+
+    private async Task<bool> TryDeleteRequeuedMessageAsync(IUserMessage message, CancellationToken ct)
+    {
+        try
+        {
+            await message.DeleteAsync();
+            return true;
+        }
+        catch (Discord.Net.HttpException ex) when (IsConfirmedMissingMessage(ex))
+        {
+            return true; // Gone between the lookup and delete.
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            // The delete may already have succeeded. Look up this exact message
+            // again on the next maintenance cycle before considering another write.
+            logger.LogWarning(ex, "Unconfirmed Discord review deletion for {MessageId}.", message.Id);
+            return false;
+        }
+    }
+
+    private static async Task<ReviewCase.PostedCards?> CurrentRequeuePostsAsync(
+        TrackerDbContext db, int playerId, CancellationToken ct)
+    {
+        var cases = await ReviewCases.ReadAsync(db, ct);
+        var review = cases.Get(playerId);
+        return review is null || cases.IsControlled(review.Player)
+            ? null : await review.CapturePostsAsync(db, ct);
+    }
+
     private async Task ProcessReviewCardRequeueRequests(CancellationToken ct)
     {
         if (_client is null) return;
@@ -7393,43 +7641,64 @@ public class DiscordPromotionBotWorker(
         foreach (var request in requests)
         {
             await using var tx = await ReviewCases.LockAsync(db, ct, request.PlayerId);
-            var cases = await ReviewCases.ReadAsync(db, ct);
-            var review = cases.Get(request.PlayerId);
-            var snapshot = review is null || cases.IsControlled(review.Player)
-                ? null : await review.CapturePostsAsync(db, ct);
-            if (snapshot is null || !MetadataStringEquals(request.MetadataJson, "PostsVersion", snapshot.Version))
-            {
-                request.Status = "DONE"; // Never act on an unbound or replaced card.
-                await db.SaveChangesAsync(ct);
-                if (tx is not null) await tx.CommitAsync(ct);
-                continue;
-            }
+            await db.Entry(request).ReloadAsync(ct);
+            if (db.Entry(request).State == EntityState.Detached || request.Status != "OPEN") continue;
+            var snapshot = await CurrentRequeuePostsAsync(db, request.PlayerId, ct);
+            var metadata = ParseLifecycleMetadataObject(request.MetadataJson);
+            var retry = new JsonObject();
+            var resumed = metadata.TryGetPropertyValue("PendingPostVersions", out var pending);
+            var bound = snapshot is not null && (resumed
+                ? pending is JsonObject
+                : MetadataStringEquals(request.MetadataJson, "PostsVersion", snapshot.Version));
 
-            foreach (var post in snapshot.Posts)
+            foreach (var post in bound ? snapshot!.Posts : [])
             {
+                var key = post.Id.ToString(CultureInfo.InvariantCulture);
+                var version = snapshot!.PostVersions[post.Id];
+                if (WasRequeued(post) || (resumed && pending![key]?.ToString() != version)) continue;
+
+                var lookup = await TryGetPostedUserMessageAsync(post, $"manual-requeue:{post.Id}", requireConfirmedMissing: true);
+                ct.ThrowIfCancellationRequested();
+                if (lookup.State == PostedMessageLookupState.Malformed) continue;
+                // Posted rows can be patched or replaced during a Discord read.
+                var current = await CurrentRequeuePostsAsync(db, request.PlayerId, ct);
+                if (current?.PostVersions.GetValueOrDefault(post.Id) != version) continue;
+                if (lookup.State == PostedMessageLookupState.Unknown ||
+                    (lookup.Message is not null && !await TryDeleteRequeuedMessageAsync(lookup.Message, ct)))
+                {
+                    retry[key] = version;
+                    continue;
+                }
+
                 var postedEvent = await db.LifecycleEvents.SingleOrDefaultAsync(x => x.Id == post.Id, ct);
                 if (postedEvent is null || post.MetadataJson != postedEvent.MetadataJson) continue;
-                var lookup = await TryGetPostedUserMessageAsync(postedEvent, $"manual-requeue:{postedEvent.Id}");
-                if (lookup.State == PostedMessageLookupState.Found && lookup.Message is not null)
-                    await lookup.Message.DeleteAsync();
-                else if (lookup.State != PostedMessageLookupState.Missing)
-                    continue;
 
-                // Retain the delivery history, but a deleted marker must not
-                // suppress the next post of the same (unchanged) merge review.
-                if (postedEvent.EventType == "MERGE_DISCORD_POSTED")
-                {
-                    var data = JsonNode.Parse(post.MetadataJson)!.AsObject();
-                    data["RequeuedAt"] = DateTimeOffset.UtcNow;
-                    postedEvent.MetadataJson = data.ToJsonString();
-                }
+                // Retain delivery history without treating a deleted card as
+                // current while its replacement is still pending.
+                var data = JsonNode.Parse(post.MetadataJson)!.AsObject();
+                data["RequeuedAt"] = DateTimeOffset.UtcNow;
+                postedEvent.MetadataJson = data.ToJsonString();
                 await RecordMissingTrackedMessageEventAsync(db, request.PlayerId, "manual-requeue",
                     postedEvent.Id, ExtractInt(postedEvent.MetadataJson, "RequiredEventId"),
                     ExtractUlong(post.MetadataJson, "ChannelId"), ExtractUlong(post.MetadataJson, "DiscordMessageId"),
                     "manual-requeue-request", ct);
             }
 
-            request.Status = "DONE";
+            // Old slash requests and the web endpoint stay conservative. A
+            // permanently inaccessible receipt must not retry forever.
+            if (retry.Count == 0) request.Status = "DONE";
+            else
+            {
+                var attempts = (ExtractInt(request.MetadataJson, "Attempts") ?? 0) + 1;
+                metadata["Attempts"] = attempts;
+                metadata["PendingPostVersions"] = retry;
+                if (attempts >= 3)
+                {
+                    request.Status = "FAILED";
+                    metadata["Outcome"] = "Could not verify or remove the original. Check /requeue-review-card in Discord.";
+                }
+                request.MetadataJson = metadata.ToJsonString();
+            }
             await db.SaveChangesAsync(ct);
             if (tx is not null) await tx.CommitAsync(ct);
         }
@@ -7450,7 +7719,7 @@ public class DiscordPromotionBotWorker(
         if (confirmedRequirements.Count == 0) return;
 
         var before = await ReviewCases.ReadAsync(db, ct);
-        var templeGroupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
+        var templeGroupId = TempleRoster.GetGroupId(configuration);
         var templeRoster = await TryGetTempleGroupUsernamesAsync(templeGroupId, ct, forceRefresh: true);
         if (!templeRoster.Succeeded) return;
 
@@ -8201,7 +8470,10 @@ public class DiscordPromotionBotWorker(
         var alreadySuppressed = await db.LifecycleEvents
             .Where(x => x.EventType == TempleNameChangeReviewEventTypes.SuppressedCard)
             .ToListAsync(ct);
-        if (alreadySuppressed.Any(x => ExtractInt(x.MetadataJson, "PostedEventId") == postedEvent.Id)) return;
+        // A restored message can be reserved by a different rename later.
+        if (alreadySuppressed.Any(x =>
+            MetadataIntEquals(x.MetadataJson, "RequiredEventId", requiredEvent.Id) &&
+            MetadataIntEquals(x.MetadataJson, "PostedEventId", postedEvent.Id))) return;
 
         var channelId = ExtractUlong(postedEvent.MetadataJson, "ChannelId");
         var messageId = ExtractUlong(postedEvent.MetadataJson, "DiscordMessageId");
@@ -8300,17 +8572,19 @@ public class DiscordPromotionBotWorker(
                 .ThenByDescending(x => x.Id)
                 .ToListAsync(ct);
             var posted = mergePostedEvents.FirstOrDefault(x => MetadataIntEquals(x.MetadataJson, "RequiredEventId", ev.Id));
-            if (posted is not null && PickLifecycleValue(ReadLifecycleMetadata(posted.MetadataJson), "RequeuedAt") is not null)
+            var observedPost = posted;
+            if (posted is not null && WasRequeued(posted))
                 posted = null; // Only the exact post deleted by the completed request is invalidated.
             IUserMessage? existing = null;
             if (posted is not null)
             {
-                if (LifecycleMetadataMatcher.HasStringProperty(posted.MetadataJson, "ReviewVersion", review.Version, StringComparison.Ordinal))
+                if (!MetadataStringEquals(posted.MetadataJson, "RefreshRequested", "true") &&
+                    LifecycleMetadataMatcher.HasStringProperty(posted.MetadataJson, "ReviewVersion", review.Version, StringComparison.Ordinal))
                     continue;
                 // Old buttons carried only PlayerId. Refresh live cards in place;
                 // a historical post alone must not strand a changed/legacy case.
-                var lookup = await TryGetPostedUserMessageAsync(posted, $"merge:{ev.Id}");
-                if (lookup.State == PostedMessageLookupState.Unknown) continue;
+                var lookup = await TryGetPostedUserMessageAsync(posted, $"merge:{ev.Id}", requireConfirmedMissing: true);
+                if (lookup.State is PostedMessageLookupState.Unknown or PostedMessageLookupState.Malformed) continue;
                 existing = lookup.Message;
             }
 
@@ -8326,13 +8600,19 @@ public class DiscordPromotionBotWorker(
             var embedBuilder = new EmbedBuilder()
                 .WithTitle("Possible Rename Review")
                 .WithColor(new Color(234, 179, 8))
-                .WithDescription($"New: `{newPlayer}`\nSuggested previous: `{suggested}`\nChoose how to resolve this rename review.\nIf confirmed/reassigned and the old name has unknown WOM role, old-name WOM cleanup is attempted automatically.");
+                .WithDescription($"New: `{newPlayer}`\nSuggested previous: `{suggested}`\nChoose how to resolve this rename review.\nConfirming or reassigning removes the old name from WOM only if a fresh check shows the Member role.");
             AddDiscordGuessField(embedBuilder, "New Player", newPlayerDiscordGuess);
             AddDiscordGuessField(embedBuilder, "Suggested Previous", previousPlayerDiscordGuess);
             var embed = embedBuilder.Build();
             var components = BuildInlineMergeReviewComponents(ev.PlayerId, review.Version);
+            var (current, transaction) = await LockReviewSlotAsync(db, ev, "MERGE_DISCORD_POSTED", observedPost, ct);
+            await using var tx = transaction;
+            if (!current || !await review.IsCurrentAsync(db, ct)) continue;
+            var replacement = existing is null && observedPost is not null;
+            if (replacement && !IsRecoveryChannel(channel, _options.ChannelId)) continue;
             if (existing is not null)
             {
+                if (!await CanActivateAsync(db, ev, posted!, existing, newPlayer, ct, review)) continue;
                 await existing.ModifyAsync(props =>
                 {
                     props.Embed = embed;
@@ -8341,7 +8621,9 @@ public class DiscordPromotionBotWorker(
             }
             else
             {
-                existing = await channel.SendMessageAsync(embed: embed, components: components);
+                // A lost send response must not create another actionable
+                // copy of the same version. Arm only the registered replacement.
+                existing = await channel.SendMessageAsync(embed: embed, components: replacement ? null : components);
                 posted = new LifecycleEvent
                 {
                     PlayerId = ev.PlayerId,
@@ -8354,6 +8636,7 @@ public class DiscordPromotionBotWorker(
             posted!.MetadataJson = JsonUtil.Serialize(new
             {
                 InlinePromotionCard = IsInlineMergePost(posted),
+                RefreshRequested = replacement,
                 RequiredEventId = ev.Id,
                 ReviewVersion = review.Version,
                 NewPlayer = newPlayer,
@@ -8365,6 +8648,8 @@ public class DiscordPromotionBotWorker(
                 DiscordMessageId = existing.Id
             });
             await db.SaveChangesAsync(ct);
+            if (tx is not null) await tx.CommitAsync(ct);
+            if (replacement) await existing.ModifyAsync(props => props.Components = components);
         }
     }
 
@@ -8382,20 +8667,6 @@ public class DiscordPromotionBotWorker(
                 x.SuggestedPreviousUsername,
                 normalizedUsername,
                 StringComparison.OrdinalIgnoreCase));
-    }
-
-    private static async Task<LifecycleEvent?> FindOpenMergeForPromotionAsync(
-        TrackerDbContext db,
-        int playerId,
-        string username,
-        CancellationToken ct)
-    {
-        var openMergeEvents = await db.LifecycleEvents
-            .Where(x => x.EventType == "MERGE_ACTION_REQUIRED" && x.Status == "OPEN")
-            .OrderBy(x => x.CreatedAt)
-            .ToListAsync(ct);
-
-        return openMergeEvents.FirstOrDefault(x => IsMergeEventRelatedToPlayer(x, playerId, username));
     }
 
     private async Task CloseOpenTempleNameChangeForMergeAsync(
@@ -8746,8 +9017,8 @@ public class DiscordPromotionBotWorker(
 
         var lookupKey = $"promotion-supersede:{postedEvent.Id}";
         var (lookupState, liveDiscordMessage, resolvedChannelId, resolvedMessageId) =
-            await TryGetPostedUserMessageAsync(postedEvent, lookupKey);
-        if (lookupState == PostedMessageLookupState.Unknown)
+            await TryGetPostedUserMessageAsync(postedEvent, lookupKey, requireConfirmedMissing: mergeActionEventId.HasValue);
+        if (lookupState == PostedMessageLookupState.Unknown && !mergeActionEventId.HasValue)
         {
             SetLookupBackoff(lookupKey);
             return;
@@ -8848,7 +9119,7 @@ public class DiscordPromotionBotWorker(
         if (LifecycleMetadataMatcher.TryGetIntProperty(mergeActionEvent.MetadataJson, "PreviousPlayerId", out var previousId))
             relatedPlayerIds.Add(previousId);
 
-        var pendingCandidates = await db.PromotionCandidates
+        var pendingCandidates = await db.PromotionCandidates.Include(x => x.Player)
             .Where(x => x.Status == PromotionStatus.PENDING && relatedPlayerIds.Contains(x.PlayerId) &&
                         x.CreatedAt <= mergeActionEvent.CreatedAt && x.Player.Status != PlayerStatus.MERGE_SUGGESTED)
             .OrderBy(x => x.CreatedAt)
@@ -8856,10 +9127,14 @@ public class DiscordPromotionBotWorker(
         if (pendingCandidates.Count == 0) return;
 
         var candidateIds = pendingCandidates.Select(x => x.Id).ToArray();
-        var postedEvents = await db.LifecycleEvents
-            .Where(x => x.EventType == "PROMOTION_DISCORD_POSTED")
-            .OrderByDescending(x => x.CreatedAt)
-            .ToListAsync(ct);
+        var postedEvents = new List<LifecycleEvent>();
+        foreach (var owner in pendingCandidates.Select(x => x.Player).DistinctBy(x => x.Id))
+            postedEvents.AddRange(await ReadPromotionPostsAsync(db.LifecycleEvents, owner.Id, owner.Username, ct));
+        // One inline promotion and its rename review can share a Discord
+        // message. Retiring that delivery must survive even a later abort.
+        var retired = await db.LifecycleEvents.AsNoTracking().Where(x =>
+            relatedPlayerIds.Contains(x.PlayerId) && x.EventType == ReviewCases.ReplacedCard &&
+            x.Status == "DONE").ToListAsync(ct);
         var scheduledDeletes = await db.LifecycleEvents
             .Where(x => (x.EventType == "PROMOTION_DISCORD_DELETE_SCHEDULED" ||
                          x.EventType == "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED") && x.Status == "OPEN")
@@ -8873,6 +9148,10 @@ public class DiscordPromotionBotWorker(
         {
             var channelId = ExtractUlong(postedEvent.MetadataJson, "ChannelId");
             var messageId = ExtractUlong(postedEvent.MetadataJson, "DiscordMessageId");
+            if (channelId.HasValue && messageId.HasValue && retired.Any(x =>
+                    MetadataUlongEquals(x.MetadataJson, "OldChannel", channelId.Value) &&
+                    MetadataUlongEquals(x.MetadataJson, "OldMessage", messageId.Value)))
+                continue; // Leave it superseded. The pending candidate gets a fresh post.
             foreach (var scheduledDelete in scheduledDeletes.Where(x =>
                          messageId.HasValue && MetadataUlongEquals(x.MetadataJson, "DiscordMessageId", messageId.Value) &&
                          (x.EventType == "PROMOTION_DISCORD_DELETE_SCHEDULED" ||
@@ -8914,32 +9193,24 @@ public class DiscordPromotionBotWorker(
         {
             var updateMetadata = ReadLifecycleMetadata(update.MetadataJson);
             var mergeAction = (PickLifecycleValue(updateMetadata, "Action") ?? "").Trim().ToLowerInvariant();
-            if (mergeAction is "confirm" or "reassign")
+            if (IsIdentityMerge(mergeAction))
             {
-                var transferredPendingCandidateIds = ExtractIntArray(update.MetadataJson, "TransferredPendingCandidateIds");
-                if (transferredPendingCandidateIds.Count > 0)
+                // Both the incoming and the canonical player's pre-rename cards
+                // are stale. A replacement can already exist when cleanup runs.
+                var candidateIds = ExtractIntArray(update.MetadataJson, "TransferredPendingCandidateIds").ToHashSet();
+                candidateIds.UnionWith(await db.PromotionCandidates
+                    .Where(x => x.PlayerId == update.PlayerId && x.Status == PromotionStatus.PENDING)
+                    .Select(x => x.Id).ToListAsync(ct));
+                var priorPosts = await db.LifecycleEvents
+                    .Where(x => x.PlayerId == update.PlayerId && x.EventType == "PROMOTION_DISCORD_POSTED" && x.Id < update.Id)
+                    .ToListAsync(ct);
+                foreach (var post in priorPosts)
                 {
-                    foreach (var candidateId in transferredPendingCandidateIds)
-                    {
-                        var postedPromotionEvents = await db.LifecycleEvents
-                            .Where(x => x.EventType == "PROMOTION_DISCORD_POSTED")
-                            .OrderByDescending(x => x.CreatedAt)
-                            .ToListAsync(ct);
-                        postedPromotionEvents = postedPromotionEvents
-                            .Where(x => MetadataIntEquals(x.MetadataJson, "CandidateId", candidateId))
-                            .ToList();
-                        foreach (var postedPromotionEvent in postedPromotionEvents)
-                        {
-                            await SupersedePromotionCardForMergeAsync(
-                                db,
-                                postedPromotionEvent,
-                                candidateId,
-                                update.PlayerId,
-                                "merge-action-applied",
-                                update.Id,
-                                ct);
-                        }
-                    }
+                    if (!LifecycleMetadataMatcher.TryGetIntProperty(post.MetadataJson, "CandidateId", out var id) ||
+                        !candidateIds.Contains(id) || ExtractInt(post.MetadataJson, "SupersededByMergeActionEventId").HasValue)
+                        continue;
+                    await SupersedePromotionCardForMergeAsync(
+                        db, post, id, update.PlayerId, "merge-action-applied", update.Id, ct);
                 }
 
                 shouldRefreshPromotions = true;
@@ -9061,7 +9332,8 @@ public class DiscordPromotionBotWorker(
             .ToListAsync();
         if (review.SuggestedPrevious is not null) ids.Insert(0, review.SuggestedPrevious.Id);
         return ids.Distinct().Select(cases.Get).OfType<ReviewCase>()
-            .Where(x => !cases.IsControlled(x.Player, playerId)).ToList();
+            .Where(x => x.IsSelectablePrevious && cases.Find(x.Player.Username) == x.Player &&
+                !cases.IsControlled(x.Player, playerId)).ToList();
     }
 
     private async Task<IMessageChannel?> ResolveMessageChannelAsync(ulong channelId)
@@ -9086,27 +9358,152 @@ public class DiscordPromotionBotWorker(
         }
     }
 
+    private async Task<string> QueuePriorityUpdateAsync(string usernameRaw, string requestedBy)
+    {
+        await using var updateScope = scopeFactory.CreateAsyncScope();
+        var updateDb = updateScope.ServiceProvider.GetRequiredService<TrackerDbContext>();
+        // Preserve the usual case-insensitive spelling match. Fallback only
+        // when needed: distinct legacy IDs can share a normalized username.
+        var normalized = NormalizeUsername(usernameRaw);
+        if (normalized.Length == 0) return "Please provide a player username.";
+        var strict = await updateDb.Players
+            .Where(x => x.Username.ToLower() == usernameRaw.ToLower())
+            .Take(2).ToListAsync();
+        if (strict.Count > 1) return "Multiple players match that spelling. No update was queued.";
+        var foundPlayer = strict.SingleOrDefault();
+        if (foundPlayer is null)
+        {
+            var names = await updateDb.Players.Select(x => new { x.Id, x.Username }).ToListAsync();
+            var matches = names.Where(x =>
+                    string.Equals(NormalizeUsername(x.Username), normalized, StringComparison.OrdinalIgnoreCase))
+                .Take(2).ToArray();
+            if (matches.Length > 1)
+                return "Multiple players match that name. Use the stored spelling, including spaces and underscores.";
+            if (matches.SingleOrDefault() is { } match)
+                foundPlayer = await updateDb.Players.SingleOrDefaultAsync(x => x.Id == match.Id && x.Username == match.Username);
+        }
+        if (foundPlayer is null)
+        {
+            return $"No player found for `{usernameRaw}`.";
+        }
+
+        var wasActive = foundPlayer.Status == PlayerStatus.ACTIVE;
+        var templeGroupId = TempleRoster.GetGroupId(configuration);
+        var inTemple = await IsPlayerInTempleGroupAsync(foundPlayer.Username, templeGroupId, CancellationToken.None);
+        if (inTemple is null)
+        {
+            return "Temple membership could not be verified; no missing decision was created.";
+        }
+        var suppressedByPendingMerge = await HasOpenMergePendingForPreviousUsernameAsync(updateDb, foundPlayer.Username, CancellationToken.None);
+        if (inTemple is false && foundPlayer.Status != PlayerStatus.REMOVED_CONFIRMED)
+        {
+            if (suppressedByPendingMerge)
+            {
+                // Keep the observed missing evidence open. The rename
+                // review suppresses the independent action; it does
+                // not erase or resolve the evidence.
+            }
+            else
+            {
+                foundPlayer.Status = PlayerStatus.MISSING_PENDING_REVIEW;
+                await MissingReviewLifecycle.EnsureOpenPairAsync(
+                    updateDb,
+                    foundPlayer,
+                    "discord-slash-update",
+                    CancellationToken.None);
+            }
+        }
+
+        if (wasActive && inTemple is true)
+        {
+            // One marker per accepted command. A request accepted while an
+            // earlier lookup is running must retain its own rename recheck.
+            updateDb.LifecycleEvents.Add(new LifecycleEvent
+            {
+                PlayerId = foundPlayer.Id,
+                EventType = RenameReviewEventTypes.RecheckRequested,
+                MetadataJson = JsonUtil.Serialize(new
+                {
+                    Player = foundPlayer.Username,
+                    RequestedBy = requestedBy,
+                    Source = "discord-slash-update"
+                }),
+                Status = "OPEN",
+                CreatedAt = DateTimeOffset.UtcNow
+            });
+        }
+
+        var request = new LifecycleEvent
+        {
+            PlayerId = foundPlayer.Id,
+            EventType = "PRIORITY_UPDATE_REQUEST",
+            MetadataJson = JsonUtil.Serialize(new
+            {
+                Player = foundPlayer.Username,
+                RequestedBy = requestedBy,
+                Source = "discord-slash-update"
+            }),
+            Status = "OPEN",
+            CreatedAt = DateTimeOffset.UtcNow
+        };
+        updateDb.LifecycleEvents.Add(request);
+        await updateDb.SaveChangesAsync();
+        if (foundPlayer.Status is PlayerStatus.MISSING_PENDING_REVIEW or PlayerStatus.NEW_PENDING_REVIEW)
+            queue.EnqueueMissingPriority(foundPlayer.Id, request.Id);
+        else
+            queue.EnqueueFront(foundPlayer.Id, request.Id);
+
+        return foundPlayer.Status is PlayerStatus.MISSING_PENDING_REVIEW or PlayerStatus.NEW_PENDING_REVIEW
+            ? $"`{foundPlayer.Username}` was queued as high-priority review."
+            : $"Queued `{foundPlayer.Username}` for priority update.";
+    }
+
     private async Task HandleSlashCommandAsync(SocketSlashCommand command)
     {
         var sw = Stopwatch.StartNew();
+        var isDiscordRankAudit = string.Equals(command.Data.Name, DiscordRankAuditCommandName, StringComparison.OrdinalIgnoreCase);
+        var privateOnly = isDiscordRankAudit || string.Equals(command.Data.Name, RequeueCommand, StringComparison.OrdinalIgnoreCase);
+        var deferredPrivately = false;
         logger.LogInformation("Discord slash start: {Command} by {User}", command.Data.Name, command.User.Username);
         try
         {
             var adminLocked = IsAdminLockedSlashCommand(command.Data.Name);
             var allowed = !adminLocked || HasDiscordAdminRole(command.User);
-            await LogSlashCommandAsync(command, adminLocked, allowed);
-
-            if (!allowed)
+            try
             {
-                await DenySlashCommandAsync(command);
+                // Private recovery codes and rank audits cannot inherit a public deferral.
+                var alreadyAcknowledged = command.HasResponded;
+                if (privateOnly && alreadyAcknowledged)
+                {
+                    logger.LogWarning("Skipping an already acknowledged /{Command}.", command.Data.Name);
+                    return;
+                }
+
+                if (!allowed)
+                {
+                    await DenySlashCommandAsync(command, alreadyAcknowledged);
+                    return;
+                }
+
+                if (!alreadyAcknowledged)
+                {
+                    var deferEphemeral = IsEphemeralSlashCommand(command.Data.Name);
+                    await command.DeferAsync(ephemeral: deferEphemeral);
+                    deferredPrivately = deferEphemeral;
+                    logger.LogInformation("Discord slash deferred: {Command} ephemeral={Ephemeral}", command.Data.Name, deferEphemeral);
+                }
+            }
+            catch (Exception ex)
+            {
+                // Discord may have accepted the callback. Don't retry, follow up or run the command.
+                logger.LogError(ex, "Could not confirm acknowledgment for /{Command}.", command.Data.Name);
                 return;
             }
-
-            var deferEphemeral = IsEphemeralSlashCommand(command.Data.Name);
-            if (!command.HasResponded)
+            finally
             {
-                await command.DeferAsync(ephemeral: deferEphemeral);
-                logger.LogInformation("Discord slash deferred: {Command} ephemeral={Ephemeral}", command.Data.Name, deferEphemeral);
+                // Record the permission decision once, even on denial, skip or a lost callback.
+                // No database work belongs on the path to the initial Discord response.
+                await LogSlashCommandAsync(command, adminLocked, allowed);
             }
 
             if (string.Equals(command.Data.Name, "update", StringComparison.OrdinalIgnoreCase))
@@ -9118,87 +9515,8 @@ public class DiscordPromotionBotWorker(
                     return;
                 }
 
-                await using var updateScope = scopeFactory.CreateAsyncScope();
-                var updateDb = updateScope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-                var foundPlayer = await updateDb.Players.FirstOrDefaultAsync(x => x.Username.ToLower() == usernameRaw.ToLower());
-                if (foundPlayer is null)
-                {
-                    await RespondAndAutoDeleteAsync(command, $"No player found for `{usernameRaw}`.");
-                    return;
-                }
-
-                var wasActive = foundPlayer.Status == PlayerStatus.ACTIVE;
-                var templeGroupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
-                var inTemple = await IsPlayerInTempleGroupAsync(foundPlayer.Username, templeGroupId, CancellationToken.None);
-                if (inTemple is null)
-                {
-                    await RespondAndAutoDeleteAsync(command, "Temple membership could not be verified; no missing decision was created.");
-                    return;
-                }
-                var suppressedByPendingMerge = await HasOpenMergePendingForPreviousUsernameAsync(updateDb, foundPlayer.Username, CancellationToken.None);
-                if (inTemple is false && foundPlayer.Status != PlayerStatus.REMOVED_CONFIRMED)
-                {
-                    if (suppressedByPendingMerge)
-                    {
-                        // Keep the observed missing evidence open. The rename
-                        // review suppresses the independent action; it does
-                        // not erase or resolve the evidence.
-                    }
-                    else
-                    {
-                        foundPlayer.Status = PlayerStatus.MISSING_PENDING_REVIEW;
-                        await MissingReviewLifecycle.EnsureOpenPairAsync(
-                            updateDb,
-                            foundPlayer,
-                            "discord-slash-update",
-                            CancellationToken.None);
-                    }
-                }
-
-                if (wasActive && inTemple is true)
-                {
-                    var hasOpenRenameRecheck = await updateDb.LifecycleEvents.AnyAsync(x =>
-                        x.PlayerId == foundPlayer.Id &&
-                        x.EventType == RenameReviewEventTypes.RecheckRequested &&
-                        x.Status == "OPEN");
-                    if (!hasOpenRenameRecheck)
-                    {
-                        updateDb.LifecycleEvents.Add(new LifecycleEvent
-                        {
-                            PlayerId = foundPlayer.Id,
-                            EventType = RenameReviewEventTypes.RecheckRequested,
-                            MetadataJson = JsonUtil.Serialize(new
-                            {
-                                Player = foundPlayer.Username,
-                                RequestedBy = command.User.Username,
-                                Source = "discord-slash-update"
-                            }),
-                            Status = "OPEN",
-                            CreatedAt = DateTimeOffset.UtcNow
-                        });
-                    }
-                }
-
-                updateDb.LifecycleEvents.Add(new LifecycleEvent
-                {
-                    PlayerId = foundPlayer.Id,
-                    EventType = "PRIORITY_UPDATE_REQUEST",
-                    MetadataJson = JsonUtil.Serialize(new
-                    {
-                        Player = foundPlayer.Username,
-                        RequestedBy = command.User.Username,
-                        Source = "discord-slash-update"
-                    }),
-                    Status = "OPEN",
-                    CreatedAt = DateTimeOffset.UtcNow
-                });
-                await updateDb.SaveChangesAsync();
-                if (foundPlayer.Status is PlayerStatus.MISSING_PENDING_REVIEW or PlayerStatus.NEW_PENDING_REVIEW) queue.EnqueueMissingPriority(foundPlayer.Id);
-                else queue.EnqueueFront(foundPlayer.Id);
-
-                await RespondAndAutoDeleteAsync(command, foundPlayer.Status is PlayerStatus.MISSING_PENDING_REVIEW or PlayerStatus.NEW_PENDING_REVIEW
-                    ? $"`{foundPlayer.Username}` was queued as high-priority review."
-                    : $"Queued `{foundPlayer.Username}` for priority update.");
+                var result = await QueuePriorityUpdateAsync(usernameRaw, command.User.Username);
+                await RespondAndAutoDeleteAsync(command, result);
                 return;
             }
 
@@ -9228,9 +9546,15 @@ public class DiscordPromotionBotWorker(
                 var isRankUpgradeExcludedRole = await ReevaluatePlayerForManualPetsAsync(petDb, petWom, petsPlayer);
                 await petDb.SaveChangesAsync();
 
-                await RespondAndAutoDeleteAsync(command, isRankUpgradeExcludedRole
-                    ? $"Manual pets set: `{petsPlayer.Username}` -> `{petCount}`. Player has a non-clan WiseOldMan role and is excluded from rank upgrades."
-                    : $"Manual pets set: `{petsPlayer.Username}` -> `{petCount}`. Rank eligibility has been re-evaluated.", ephemeral: false);
+                var confirmation = $"Manual pets set: `{petsPlayer.Username}` -> `{petCount}`.";
+                var effectivePets = RankRules.EffectivePetCount(petsPlayer.StoredPetCount, petsPlayer.ManualPetOverride);
+                if (effectivePets > petCount)
+                    confirmation += $" The higher stored Temple count (`{effectivePets}`) still applies.";
+                if (isRankUpgradeExcludedRole)
+                    confirmation += " Player has a non-clan WiseOldMan role and is excluded from rank upgrades.";
+                else if (petsPlayer.Snapshots.Count > 0)
+                    confirmation += " Rank eligibility has been re-evaluated.";
+                await RespondAndAutoDeleteAsync(command, confirmation, ephemeral: false);
                 return;
             }
 
@@ -9409,9 +9733,9 @@ public class DiscordPromotionBotWorker(
                 return;
             }
 
-            if (string.Equals(command.Data.Name, "discord-rank-audit", StringComparison.OrdinalIgnoreCase))
+            if (isDiscordRankAudit)
             {
-                await HandleDiscordRankAuditSlashCommandAsync(command);
+                if (deferredPrivately) await HandleDiscordRankAuditSlashCommandAsync(command);
                 return;
             }
 
@@ -9469,9 +9793,9 @@ public class DiscordPromotionBotWorker(
                 return;
             }
 
-            if (string.Equals(command.Data.Name, "requeue-review-card", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(command.Data.Name, RequeueCommand, StringComparison.OrdinalIgnoreCase))
             {
-                await HandleRequeueReviewCardSlashCommandAsync(command);
+                if (deferredPrivately) await HandleRequeueReviewCardSlashCommandAsync(command);
                 return;
             }
 
@@ -9497,7 +9821,8 @@ public class DiscordPromotionBotWorker(
                     x.CurrentRank,
                     x.EligibleRank,
                     x.Status,
-                    Pets = x.ManualPetOverride ?? x.StoredPetCount,
+                    x.StoredPetCount,
+                    x.ManualPetOverride,
                     x.LastSynced,
                     Latest = x.Snapshots
                         .OrderByDescending(s => s.Timestamp)
@@ -9518,7 +9843,8 @@ public class DiscordPromotionBotWorker(
                 return;
             }
 
-            var lookupTempleGroupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
+            var pets = RankRules.EffectivePetCount(player.StoredPetCount, player.ManualPetOverride);
+            var lookupTempleGroupId = TempleRoster.GetGroupId(configuration);
             var lookupWomGroupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
             var templeMembership = await IsPlayerInTempleGroupAsync(player.Username, lookupTempleGroupId, CancellationToken.None);
             var womAdded = await IsPlayerInWiseOldManGroupAsync(
@@ -9536,9 +9862,9 @@ public class DiscordPromotionBotWorker(
                 .AddField("EHB", player.Latest is null ? "N/A" : player.Latest.Ehb.ToString("0.0", CultureInfo.InvariantCulture), true)
                 .AddField("EHP", player.Latest is null ? "N/A" : player.Latest.Ehp.ToString("0.0", CultureInfo.InvariantCulture), true)
                 .AddField("Collections", player.Latest?.Collections.ToString() ?? "N/A", true)
-                .AddField("Pets", player.Pets > 0 ? player.Pets.ToString() : "N/A", true)
+                .AddField("Pets", pets > 0 ? pets.ToString() : "N/A", true)
                 .AddField("Temple", templeMembership is null ? "Unknown" : templeMembership.Value ? "Added" : "Missing", true)
-                .AddField("WiseOldMan", womAdded ? "Added" : "Missing", true)
+                .AddField("WiseOldMan", FormatWomMembership(womAdded), true)
                 .AddField("Last Synced (Swedish Time)", FormatSwedishTime(player.LastSynced), false)
                 .WithTimestamp(DateTimeOffset.Now)
                 .Build();
@@ -9548,6 +9874,7 @@ public class DiscordPromotionBotWorker(
         catch (Exception ex)
         {
             logger.LogError(ex, "Failed handling /{Command}.", command.Data.Name);
+            if (privateOnly && !deferredPrivately) return;
             await RespondAndAutoDeleteAsync(
                 command,
                 DiscordCommandErrorMessages.Format(ex),
@@ -9880,12 +10207,15 @@ public class DiscordPromotionBotWorker(
             var results = await BuildDiscordRankAuditResultsAsync(db, timeout.Token);
             var embed = BuildDiscordRankAuditSummaryEmbed(results);
             var csv = BuildDiscordRankAuditCsv(results);
-            await RespondWithCsvAsync(command, embed, csv, $"discord-rank-audit-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}.csv");
+            await using var stream = new MemoryStream(Encoding.UTF8.GetBytes(csv));
+            await command.FollowupWithFileAsync(stream, $"discord-rank-audit-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}.csv",
+                embed: embed, ephemeral: true);
+            await ScheduleInteractionResponseDeleteAsync(command);
         }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested)
         {
             logger.LogWarning("Discord rank audit slash command timed out.");
-            await RespondAndAutoDeleteAsync(command, "Discord rank audit timed out. Try again after the member cache has warmed up.", ephemeral: false);
+            await RespondAndAutoDeleteAsync(command, "Discord rank audit timed out. Try again after the member cache has warmed up.", ephemeral: true);
         }
     }
 
@@ -10089,12 +10419,12 @@ public class DiscordPromotionBotWorker(
         catch (OperationCanceledException) when (timeout.IsCancellationRequested)
         {
             logger.LogWarning("Discord rank set slash command timed out.");
-            await RespondAndAutoDeleteAsync(command, "Discord rank update timed out. Try again in a moment.", ephemeral: false);
+            await RespondAndAutoDeleteAsync(command, "Discord rank update timed out. Verify the member's roles before retrying.", ephemeral: false);
         }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Discord rank set slash command failed.");
-            await RespondAndAutoDeleteAsync(command, $"Discord rank update failed: {EscapeInlineCode(ex.Message)}", ephemeral: false);
+            await RespondAndAutoDeleteAsync(command, "Discord rank update did not complete. Verify the member's roles before retrying.", ephemeral: false);
         }
     }
 
@@ -10142,7 +10472,7 @@ public class DiscordPromotionBotWorker(
             return DiscordRankAuditResult.Skipped(player, "UnknownDatabaseRank", $"Database rank `{normalizedRank}` is not a known clan rank.");
         }
 
-        var guild = _client?.GetGuild(_options.GuildId);
+        var guild = testHooks?.RankGuild ?? _client?.GetGuild(_options.GuildId);
         if (guild is null)
         {
             return DiscordRankAuditResult.Skipped(player, "DiscordGuildUnavailable", "Discord guild is not available in the bot cache.");
@@ -10188,7 +10518,16 @@ public class DiscordPromotionBotWorker(
                 match);
         }
 
-        var foundRankRoles = GetDiscordRankRolesForUser(guildUser, rankRoles);
+        return EvaluateDiscordRankMatch(player, expectedRole, GetDiscordRankRolesForUser(guildUser, rankRoles), match);
+    }
+
+    private static DiscordRankAuditResult EvaluateDiscordRankMatch(
+        DiscordRankAuditPlayer player,
+        DiscordRankRole expectedRole,
+        IReadOnlyList<DiscordRankRole> foundRankRoles,
+        DiscordMemberGuessMatch match)
+    {
+        var normalizedRank = RankRules.NormalizeRankName(player.CurrentRank);
         var verdict = foundRankRoles.Count switch
         {
             0 => "MissingExpectedRankRole",
@@ -10217,7 +10556,7 @@ public class DiscordPromotionBotWorker(
             x.Status == "OPEN",
             ct);
 
-    private DiscordRankRoleConfiguration BuildDiscordRankRoleConfiguration(SocketGuild guild)
+    private DiscordRankRoleConfiguration BuildDiscordRankRoleConfiguration(IGuild guild)
     {
         var rolesByRank = new Dictionary<string, DiscordRankRole>(StringComparer.OrdinalIgnoreCase);
         var missing = new List<string>();
@@ -10269,7 +10608,7 @@ public class DiscordPromotionBotWorker(
 
     private static IReadOnlyList<string> GetDiscordRoleNamesForUser(
         IGuildUser guildUser,
-        SocketGuild guild)
+        IGuild guild)
     {
         var roleIds = guildUser is SocketGuildUser socketUser
             ? socketUser.Roles.Select(x => x.Id)
@@ -10278,14 +10617,14 @@ public class DiscordPromotionBotWorker(
         return roleIds
             .Distinct()
             .Select(guild.GetRole)
-            .OfType<SocketRole>()
+            .OfType<IRole>()
             .Select(x => x.Name)
             .ToList();
     }
 
     private static IReadOnlyList<DiscordRankRole> GetDiscordGuestRolesForUser(
         IGuildUser guildUser,
-        SocketGuild guild,
+        IGuild guild,
         DiscordRankRoleConfiguration rankRoles)
     {
         var rankRoleIds = rankRoles.RankByRoleId.Keys.ToHashSet();
@@ -10297,7 +10636,7 @@ public class DiscordPromotionBotWorker(
             .Where(x => !rankRoleIds.Contains(x))
             .Distinct()
             .Select(guild.GetRole)
-            .OfType<SocketRole>()
+            .OfType<IRole>()
             .Where(x => string.Equals(x.Name, PromotionDiscordActionRules.GuestRoleName, StringComparison.OrdinalIgnoreCase))
             .Select(x => new DiscordRankRole(PromotionDiscordActionRules.GuestRoleName, x.Id, x.Name))
             .ToList();
@@ -10319,14 +10658,16 @@ public class DiscordPromotionBotWorker(
             : guildUser.RoleIds.ToHashSet();
         var addRole = !userRoleIds.Contains(selectedRole.RoleId);
 
-        foreach (var roleId in removeRoleIds)
-        {
-            await guildUser.RemoveRoleAsync(roleId);
-        }
-
+        // Discord role changes are separate requests. An add failure must never
+        // leave a member without their previous role.
         if (addRole)
         {
             await guildUser.AddRoleAsync(selectedRole.RoleId);
+        }
+
+        foreach (var roleId in removeRoleIds)
+        {
+            await guildUser.RemoveRoleAsync(roleId);
         }
 
         var removedRoles = existingRankRoles
@@ -10335,12 +10676,11 @@ public class DiscordPromotionBotWorker(
         return new DiscordRankRoleUpdateResult(removedRoles, addRole);
     }
 
-    private static async Task<IGuildUser?> ResolveGuildUserAsync(SocketGuild guild, ulong userId, CancellationToken ct)
+    private static async Task<IGuildUser?> ResolveGuildUserAsync(IGuild guild, ulong userId, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        var socketUser = guild.GetUser(userId);
-        if (socketUser is not null) return socketUser;
-        return await ((IGuild)guild).GetUserAsync(userId, CacheMode.AllowDownload);
+        if (guild is SocketGuild socket && socket.GetUser(userId) is { } socketUser) return socketUser;
+        return await guild.GetUserAsync(userId, CacheMode.AllowDownload);
     }
 
     private static async Task<IGuildUser?> ResolveSelectedGuildUserAsync(SocketSlashCommand command, SocketGuild guild, CancellationToken ct)
@@ -10356,102 +10696,171 @@ public class DiscordPromotionBotWorker(
         };
     }
 
+    private const string StaleDiscordRank =
+        "This Discord rank review changed or can no longer be verified. No roles were changed. Run /discord-rank-review-post again or use /discord-rank-set manually.";
+
+    // A cached suggestion is useful for discovery, not evidence for a role write.
+    // Read the selected member's current identity and roles directly from Discord.
+    private async Task<IGuildUser?> ReadRankMemberAsync(IGuild guild, ulong userId)
+    {
+        if (guild.Id != _options.GuildId || userId == 0) return null;
+        try
+        {
+            IGuildUser? member = testHooks?.RankGuild is not null
+                ? await guild.GetUserAsync(userId)
+                : await _client!.Rest.GetGuildUserAsync(guild.Id, userId, new RequestOptions { Timeout = 12000 });
+            return member?.Id == userId && member.GuildId == guild.Id ? member : null;
+        }
+        catch (Discord.Net.HttpException ex) when (ex.DiscordCode is DiscordErrorCode.UnknownMember or DiscordErrorCode.UnknownUser)
+        {
+            return null;
+        }
+    }
+
+    private static bool SameRankUsername(string username, string? value) =>
+        !string.IsNullOrWhiteSpace(value) &&
+        string.Equals(NormalizeUsername(username), NormalizeUsername(value), StringComparison.OrdinalIgnoreCase);
+
+    private static async Task<DiscordMemberGuessMatch?> CurrentRankMatchAsync(
+        Player player, IGuild guild, IGuildUser member)
+    {
+        // Discovery includes historical suggestions, even aborted and unchosen
+        // players. Only the current RSN, with tracker normalization, authorizes
+        // a write. Check all member fields for duplicates before scoring display data.
+        bool Matches(IGuildUser user) => !user.IsBot &&
+            (SameRankUsername(player.Username, user.Nickname) || SameRankUsername(player.Username, user.DisplayName) ||
+             SameRankUsername(player.Username, user.GlobalName) || SameRankUsername(player.Username, user.Username));
+
+        if (!Matches(member) || guild is SocketGuild { HasAllMembers: false }) return null;
+        var roster = await guild.GetUsersAsync(CacheMode.CacheOnly);
+        if (roster.Any(x => x.Id != member.Id && Matches(x))) return null;
+
+        var guess = DiscordMemberGuessing.Guess([NormalizeUsername(player.Username)], [ToLookupCandidate(member, false)]);
+        var match = PromotionDiscordActionRules.FindUniqueExactMatch(guess);
+        return match is not null && SameRankUsername(player.Username, match.MatchedValue) ? match : null;
+    }
+
+    private static async Task<Player?> ReadRankPlayerAsync(TrackerDbContext db, int playerId)
+    {
+        var player = await db.Players.AsNoTracking().SingleOrDefaultAsync(x => x.Id == playerId);
+        if (player is null || player.Status != PlayerStatus.ACTIVE || !RankRules.IsKnownClanRank(player.CurrentRank))
+            return null;
+        var cases = await ReviewCases.ReadAsync(db, CancellationToken.None);
+        var review = cases.Get(player.Id);
+        // Use the same exact-requirement reservation as approval. A newer
+        // historical post for another requirement must not reassign the pair.
+        if (review is null || review.Player.Status != player.Status || review.Player.Username != player.Username ||
+            cases.IsAmbiguous(player.Username) || cases.IsControlledByTemple(player.Id) || review.HasMissingEvidence ||
+            await MergeReviewPolicy.BlocksPromotionAsync(db, player.Id, player.Username, CancellationToken.None))
+            return null;
+        return player;
+    }
+
+    private string DiscordRankReviewVersion(DiscordRankAuditResult card) =>
+        ReviewCases.Fingerprint(new
+        {
+            card.PlayerId, card.Username, card.PlayerStatus, card.DatabaseRank, card.WomRankMismatchIgnored,
+            card.DiscordUserId, card.PlayerAlias, card.MatchedField, card.MatchedValue, card.ExpectedRoleId,
+            FoundRoleIds = card.FoundRoleIds.Order(),
+            // The manual menu offers every configured rank, not just the expected one.
+            RankMap = DiscordRankNames.Select(rank => new
+            {
+                Rank = rank,
+                Id = TryGetConfiguredRankRoleId(rank, out var roleId) ? roleId : 0UL
+            })
+        });
+
     private async Task HandleDiscordRankReviewButtonAsync(SocketMessageComponent component, string[] parts)
     {
-        var action = parts[1];
-        if (string.Equals(action, "dismiss", StringComparison.OrdinalIgnoreCase))
+        if (parts[1] == "dismiss")
         {
             await RespondToComponentAsync(component, "Dismissed Discord rank review card.", ephemeral: true);
             await DeleteDiscordRankReviewCardAsync(component);
             return;
         }
-
-        if (!string.Equals(action, "accept", StringComparison.OrdinalIgnoreCase) ||
-            parts.Length != 4 ||
-            !ulong.TryParse(parts[2], out var userId))
+        if (parts[1] != "accept")
         {
             await RespondToComponentAsync(component, "Unknown action.", ephemeral: true);
             return;
         }
-
-        var rank = parts[3];
-        await ApplyDiscordRankReviewRoleAsync(component, userId, rank, "Accepted");
+        await ApplyDiscordRankReviewRoleAsync(component, parts, manualRank: null);
     }
 
     private async Task HandleDiscordRankReviewManualSelectAsync(SocketMessageComponent component, string customId)
     {
         var parts = customId.Split(':');
-        if (parts.Length != 3 ||
-            !string.Equals(parts[0], "drankreview", StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(parts[1], "manual", StringComparison.OrdinalIgnoreCase) ||
-            !ulong.TryParse(parts[2], out var userId))
+        var rank = component.Data.Values.FirstOrDefault();
+        if (parts.Length < 2 || parts[0] != "drankreview" || parts[1] != "manual" ||
+            !DiscordRankNames.Contains(rank, StringComparer.OrdinalIgnoreCase))
         {
             await RespondToComponentAsync(component, "Malformed rank selection.", ephemeral: true);
             return;
         }
+        await ApplyDiscordRankReviewRoleAsync(component, parts, rank);
+    }
 
-        var rank = component.Data.Values.FirstOrDefault();
-        if (string.IsNullOrWhiteSpace(rank))
+    private async Task ApplyDiscordRankReviewRoleAsync(SocketMessageComponent component, string[] parts, string? manualRank)
+    {
+        if (parts.Length != 5 || !int.TryParse(parts[2], out var playerId) ||
+            !ulong.TryParse(parts[3], out var userId) || parts[4].Length != 32)
         {
-            await RespondToComponentAsync(component, "No rank selected.", ephemeral: true);
+            await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
             return;
         }
 
-        await ApplyDiscordRankReviewRoleAsync(component, userId, rank, "Manual rank");
-    }
-
-    private async Task ApplyDiscordRankReviewRoleAsync(SocketMessageComponent component, ulong userId, string rank, string actionLabel)
-    {
         try
         {
-            var guild = _client?.GetGuild(_options.GuildId);
-            if (guild is null)
+            await using var scope = scopeFactory.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
+            await using var tx = await ReviewCases.LockAsync(db, CancellationToken.None, playerId);
+            var guild = testHooks?.RankGuild ?? _client?.GetGuild(_options.GuildId);
+            if (guild is null || await ReadRankMemberAsync(guild, userId) is not { } member)
             {
-                await RespondToComponentAsync(component, "Discord guild is not available in the bot cache.", ephemeral: true);
+                await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
+                return;
+            }
+            var player = await ReadRankPlayerAsync(db, playerId);
+            var roles = BuildDiscordRankRoleConfiguration(guild);
+            if (player is null ||
+                !roles.RolesByRank.TryGetValue(RankRules.NormalizeRankName(player.CurrentRank), out var expected) ||
+                await CurrentRankMatchAsync(player, guild, member) is not { } match)
+            {
+                await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
                 return;
             }
 
-            if (!DiscordRankNames.Contains(rank, StringComparer.OrdinalIgnoreCase))
+            var audit = new DiscordRankAuditPlayer(player.Id, player.Username, player.CurrentRank, player.Status,
+                await HasOpenWomRankMismatchIgnoreAsync(db, player.Id, CancellationToken.None));
+            var found = GetDiscordRankRolesForUser(member, roles);
+            var current = EvaluateDiscordRankMatch(audit, expected, found, match);
+            // The manual menu may intentionally choose another rank, but never
+            // another player or a changed review. /discord-rank-set is independent.
+            if (!IsActionableDiscordRankReviewResult(current) || DiscordRankReviewVersion(current) != parts[4] ||
+                (manualRank is null && audit.WomRankMismatchIgnored &&
+                    found.Any(x => RankRules.RankOrder(x.Rank) > RankRules.RankOrder(player.CurrentRank))) ||
+                !roles.RolesByRank.TryGetValue(manualRank ?? expected.Rank, out var selectedRole) ||
+                guild.GetRole(selectedRole.RoleId) is null)
             {
-                await RespondToComponentAsync(component, "Selected rank is not a configured clan rank.", ephemeral: true);
+                await RespondToComponentAsync(component, StaleDiscordRank, ephemeral: true);
                 return;
             }
 
-            var rankRoles = BuildDiscordRankRoleConfiguration(guild);
-            if (rankRoles.MissingRanks.Contains(rank, StringComparer.OrdinalIgnoreCase))
-            {
-                await RespondToComponentAsync(component, $"No configured Discord role ID for `{EscapeInlineCode(rank)}`.", ephemeral: true);
-                return;
-            }
-
-            var selectedRole = rankRoles.RolesByRank[rank];
-            if (guild.GetRole(selectedRole.RoleId) is null)
-            {
-                await RespondToComponentAsync(component, $"Configured Discord role for `{EscapeInlineCode(rank)}` was not found in this guild.", ephemeral: true);
-                return;
-            }
-
-            var guildUser = await ResolveGuildUserAsync(guild, userId, CancellationToken.None);
-            if (guildUser is null)
-            {
-                await RespondToComponentAsync(component, "Discord member could not be resolved.", ephemeral: true);
-                return;
-            }
-
-            var update = await ApplyDiscordRankRoleAsync(guildUser, selectedRole, rankRoles);
+            var update = await ApplyDiscordRankRoleAsync(member, selectedRole, roles);
+            if (tx is not null) await tx.CommitAsync();
+            var actionLabel = manualRank is null ? "Accepted" : "Manual rank";
             var removedText = update.RemovedRoles.Count == 0
                 ? "none"
                 : string.Join(", ", update.RemovedRoles.Select(x => x.RoleName));
             await RespondToComponentAsync(
                 component,
-                $"{actionLabel}: set {guildUser.Mention} to {FormatDiscordRoleMention(selectedRole.RoleId, selectedRole.RoleName)}. Removed: {removedText}.",
+                $"{actionLabel}: set {member.Mention} to {FormatDiscordRoleMention(selectedRole.RoleId, selectedRole.RoleName)}. Removed: {removedText}.",
                 ephemeral: true);
             await DeleteDiscordRankReviewCardAsync(component);
         }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Failed applying Discord rank review action.");
-            await RespondToComponentAsync(component, $"Discord rank update failed: {EscapeInlineCode(ex.Message)}", ephemeral: true);
+            await RespondToComponentAsync(component, "Discord rank update did not complete. Verify the member's roles before retrying.", ephemeral: true);
         }
     }
 
@@ -10468,7 +10877,8 @@ public class DiscordPromotionBotWorker(
     }
 
     private static bool IsActionableDiscordRankReviewResult(DiscordRankAuditResult result) =>
-        result.DiscordUserId.HasValue &&
+        result.PlayerStatus == PlayerStatus.ACTIVE && result.DiscordUserId.HasValue &&
+        SameRankUsername(result.Username, result.MatchedValue) &&
         result.Verdict is "WrongRankRole" or "MultipleRankRoles" or "MissingExpectedRankRole";
 
     private static Embed BuildDiscordRankReviewEmbed(DiscordRankAuditResult result)
@@ -10488,12 +10898,12 @@ public class DiscordPromotionBotWorker(
             .Build();
     }
 
-    private static MessageComponent BuildDiscordRankReviewComponents(DiscordRankAuditResult result)
+    private MessageComponent BuildDiscordRankReviewComponents(DiscordRankAuditResult result)
     {
         var userId = result.DiscordUserId!.Value;
-        var rank = RankRules.NormalizeRankName(result.DatabaseRank);
+        var evidence = $"{result.PlayerId}:{userId}:{DiscordRankReviewVersion(result)}";
         var menu = new SelectMenuBuilder()
-            .WithCustomId($"drankreview:manual:{userId}")
+            .WithCustomId($"drankreview:manual:{evidence}")
             .WithPlaceholder("Manual rank")
             .WithMinValues(1)
             .WithMaxValues(1);
@@ -10504,7 +10914,7 @@ public class DiscordPromotionBotWorker(
         }
 
         return new ComponentBuilder()
-            .WithButton("Accept", $"drankreview:accept:{userId}:{rank}", ButtonStyle.Success)
+            .WithButton("Accept", $"drankreview:accept:{evidence}", ButtonStyle.Success)
             .WithButton("Dismiss", $"drankreview:dismiss:{userId}", ButtonStyle.Secondary)
             .WithSelectMenu(menu)
             .Build();
@@ -10655,25 +11065,6 @@ public class DiscordPromotionBotWorker(
             _ => 11
         };
 
-    private async Task RespondWithCsvAsync(SocketSlashCommand command, Embed embed, string csv, string fileName, bool ephemeral = false)
-    {
-        await using var stream = new MemoryStream(Encoding.UTF8.GetBytes(csv));
-        var response = await command.FollowupWithFileAsync(stream, fileName, embed: embed, ephemeral: ephemeral);
-        var messageDescription = BuildSlashEmbedCleanupDescription(command, embed);
-        if (ephemeral)
-        {
-            await ScheduleInteractionResponseDeleteAsync(command, messageDescription);
-        }
-        else if (command.ChannelId.HasValue)
-        {
-            await ScheduleChannelResponseDeleteAsync(command.ChannelId.Value, response.Id, $"slash-{command.CommandName}-followup", messageDescription);
-        }
-        else
-        {
-            await ScheduleInteractionResponseDeleteAsync(command, messageDescription);
-        }
-    }
-
     private static string EscapeCsv(string value)
     {
         var normalized = value ?? "";
@@ -10764,52 +11155,6 @@ public class DiscordPromotionBotWorker(
             ephemeral: false);
     }
 
-    private async Task HandleRequeueReviewCardSlashCommandAsync(SocketSlashCommand command)
-    {
-        var playerRaw = command.Data.Options.FirstOrDefault(x => x.Name == "player")?.Value?.ToString()?.Trim();
-        if (string.IsNullOrWhiteSpace(playerRaw))
-        {
-            await RespondAndAutoDeleteAsync(command, "Please provide a player username.", ephemeral: false);
-            return;
-        }
-
-        await using var scope = scopeFactory.CreateAsyncScope();
-        var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-        var player = await db.Players.FirstOrDefaultAsync(x => x.Username.ToLower() == playerRaw.ToLower());
-        if (player is null)
-        {
-            await RespondAndAutoDeleteAsync(command, $"No player found for `{playerRaw}`.", ephemeral: false);
-            return;
-        }
-
-        var cases = await ReviewCases.ReadAsync(db, CancellationToken.None);
-        var review = cases.Get(player.Id);
-        if (review is null || review.Player.Username != player.Username || cases.IsControlled(review.Player))
-        {
-            await RespondAndAutoDeleteAsync(command, ReviewCases.Stale, ephemeral: true);
-            return;
-        }
-        var snapshot = await review.CapturePostsAsync(db, CancellationToken.None);
-        db.LifecycleEvents.Add(new LifecycleEvent
-        {
-            PlayerId = player.Id,
-            EventType = "DISCORD_REVIEW_REQUEUE_REQUESTED",
-            MetadataJson = JsonUtil.Serialize(new
-            {
-                Player = player.Username,
-                PostsVersion = snapshot.Version,
-                HandledBy = command.User.Username,
-                HandledByDiscordUserId = command.User.Id,
-                Source = "discord-slash"
-            }),
-            Status = "OPEN",
-            CreatedAt = DateTimeOffset.UtcNow
-        });
-        await db.SaveChangesAsync();
-
-        await RespondAndAutoDeleteAsync(command, $"Queued review-card requeue for `{player.Username}`.", ephemeral: false);
-    }
-
     private async Task HandleHistorySlashCommandAsync(SocketSlashCommand command)
     {
         var limit = ParseHistoryRowLimit(command);
@@ -10875,7 +11220,8 @@ public class DiscordPromotionBotWorker(
                     x.Status,
                     x.CreatedAt,
                     candidate?.OldRank,
-                    candidate?.NewRank);
+                    candidate?.NewRank,
+                    LifecycleActionHistory.Read(x.EventType, x.MetadataJson));
             })
             .Where(x => !IsHistoryCommandLog(x))
             .Take(limit)
@@ -10900,7 +11246,7 @@ public class DiscordPromotionBotWorker(
         foreach (var row in rows)
         {
             builder.AddField(
-                ShortenHistoryText($"{FormatDiscordRelativeTime(row.CreatedAt)} | {FormatHistoryEventLabel(row.EventType)}", 256),
+                ShortenHistoryText($"{FormatDiscordRelativeTime(row.CreatedAt)} | {row.History?.Title ?? FormatHistoryEventLabel(row.EventType)}", 256),
                 BuildHistoryFieldValue(row),
                 false);
         }
@@ -10932,22 +11278,17 @@ public class DiscordPromotionBotWorker(
     {
         var player = GetHistoryPlayerName(row);
         var playerText = string.IsNullOrWhiteSpace(player) ? "Player" : $"`{EscapeInlineCode(player)}`";
-        var action = PickLifecycleValue(row.Metadata, "Action");
+        if (row.History is { } history)
+            return $"{playerText}: {EscapeHistoryText(history.Summary)}.";
         var commandName = PickLifecycleValue(row.Metadata, "Command", "CommandName");
         var commandTarget = GetHistoryCommandTarget(row);
         var actor = GetHistoryActor(row);
         var newPlayer = PickLifecycleValue(row.Metadata, "NewPlayer", "Username", "Player");
         var previousPlayer = PickLifecycleValue(row.Metadata, "SuggestedPrevious", "PreviousPlayer", "PreviousUsername");
-        var newRank = PickLifecycleValue(row.Metadata, "NewRank", "AcceptedRank", "RequestedRank") ?? row.CandidateNewRank;
+        var newRank = PickLifecycleValue(row.Metadata, "NewRank") ?? row.CandidateNewRank;
         var oldRank = PickLifecycleValue(row.Metadata, "OldRank", "PreviousRank") ?? row.CandidateOldRank;
         var expectedRank = PickLifecycleValue(row.Metadata, "ExpectedRank");
         var actualWomRole = PickLifecycleValue(row.Metadata, "ActualWomRole");
-        var requestedRole = PickLifecycleValue(row.Metadata, "RequestedRole");
-        var updatedRole = PickLifecycleValue(row.Metadata, "UpdatedRole");
-        var dbRankBefore = PickLifecycleValue(row.Metadata, "DbRankBefore");
-        var dbRankAfter = PickLifecycleValue(row.Metadata, "DbRankAfter");
-        var womRankBefore = PickLifecycleValue(row.Metadata, "WomRankBefore");
-        var womRankAfter = PickLifecycleValue(row.Metadata, "WomRankAfter");
 
         return row.EventType switch
         {
@@ -10957,25 +11298,16 @@ public class DiscordPromotionBotWorker(
             "PRIORITY_UPDATE_REQUEST" => $"{playerText} was queued for immediate sync.",
             "MERGE_SUGGESTED" => $"Possible rename: `{EscapeInlineCode(newPlayer ?? "new player")}` may be `{EscapeInlineCode(previousPlayer ?? "previous player")}`.",
             "MERGE_ACTION_REQUIRED" => $"Rename review opened for `{EscapeInlineCode(newPlayer ?? player ?? "player")}`.",
-            "MERGE_ACTION_APPLIED" => $"Rename review resolved: `{EscapeInlineCode(previousPlayer ?? "previous name unavailable")}` -> `{EscapeInlineCode(PickLifecycleValue(row.Metadata, "CanonicalPlayer", "NewPlayer") ?? "new name unavailable")}` (`{EscapeInlineCode(action ?? "unknown")}`).",
             "TEMPLE_MISSING_ACTION_REQUIRED" => $"{playerText} needs a Temple decision.",
-            "TEMPLE_MISSING_ACTION_APPLIED" => $"{playerText} Temple review resolved: `{EscapeInlineCode(action ?? "unknown")}`.",
-            "TEMPLE_NAME_CHANGE_ACTION_APPLIED" => $"{playerText} Temple name-change review resolved: `{EscapeInlineCode(action ?? "unknown")}`.",
             "WOM_MISSING_ACTION_REQUIRED" => $"{playerText} needs a Wise Old Man decision.",
-            "WOM_MISSING_ACTION_APPLIED" => $"{playerText} Wise Old Man review resolved: `{EscapeInlineCode(action ?? "unknown")}`.",
             "WOM_ONLY_ACTION_REQUIRED" => $"{playerText} is in Wise Old Man only.",
-            "WOM_ONLY_ACTION_APPLIED" => $"{playerText} Wise Old Man only review resolved: `{EscapeInlineCode(action ?? "unknown")}`.",
             "WOM_RANK_MISMATCH_REQUIRED" => $"{playerText} rank mismatch: tracker `{EscapeInlineCode(expectedRank ?? "unknown")}`, WOM `{EscapeInlineCode(actualWomRole ?? "unknown")}`.",
-            "WOM_RANK_MISMATCH_ACTION_APPLIED" => $"{playerText} rank mismatch resolved: `{EscapeInlineCode(action ?? "unknown")}`{FormatRankOutcome(action, dbRankBefore, dbRankAfter, womRankBefore, womRankAfter, requestedRole, updatedRole)}.",
-            "WOM_ROLE_UPDATE_APPLIED" => $"{playerText} WOM role update: `{EscapeInlineCode(requestedRole ?? "unknown")}` -> `{EscapeInlineCode(updatedRole ?? "unknown")}`.",
             "PROMOTION_CANDIDATE_CREATED" => oldRank is null || newRank is null
                 ? $"{playerText} is ready for promotion."
                 : $"{playerText} is ready for promotion: `{EscapeInlineCode(oldRank)}` -> `{EscapeInlineCode(newRank)}`.",
             "PROMOTION_DISCORD_POSTED" => $"{playerText} promotion card was posted.",
-            "PROMOTION_DISCORD_ACTION_APPLIED" => $"{playerText} promotion resolved: `{EscapeInlineCode(action ?? "unknown")}`{FormatAcceptedRankOutcome(action, newRank, oldRank)}.",
-            "PROMOTION_DISCORD_RANK_ACTION_APPLIED" => $"{playerText} Discord rank action: `{EscapeInlineCode(action ?? "set")}`{FormatAcceptedRankOutcome(action, newRank, oldRank)}.",
             "DISCORD_MARK_RENAME_SUSPECT" => $"{playerText} promotion flagged as possible rename.",
-            "DISCORD_REVIEW_REQUEUE_REQUESTED" => $"{playerText} review card was requeued.",
+            "DISCORD_REVIEW_REQUEUE_REQUESTED" => $"{playerText} review card refresh was requested.",
             "DISCORD_POSTED_MESSAGE_MISSING" => $"{playerText} Discord review card is missing.",
             "DISCORD_SLASH_COMMAND_USED" => string.IsNullOrWhiteSpace(commandName)
                 ? $"Slash command used{(string.IsNullOrWhiteSpace(actor) ? "" : $" by {EscapeHistoryText(actor)}")}."
@@ -11016,6 +11348,11 @@ public class DiscordPromotionBotWorker(
 
     private static string? GetHistoryPlayerName(HistoryEventRow row)
     {
+        // A slash command or WOM-only event may use an unrelated player as its storage FK.
+        if (row.EventType is LifecycleActionHistory.PromotionWriteAttempt or PromotionWomRecovery.ReconciledEvent or
+            "WOM_ROLE_UPDATE_APPLIED" or "WOM_RANK_MISMATCH_ACTION_APPLIED" or "WOM_ONLY_ACTION_APPLIED")
+            return row.History?.Target;
+
         if (string.Equals(row.EventType, "MISSING_IN_ROSTER", StringComparison.OrdinalIgnoreCase))
         {
             // A merge may later transfer this event to the canonical player
@@ -11055,61 +11392,14 @@ public class DiscordPromotionBotWorker(
 
     private static string? GetHistoryActor(HistoryEventRow row)
     {
-        return PickLifecycleValue(row.Metadata, "HandledBy", "RequestedBy", "User", "IgnoredBy");
+        return row.History is { } action ? action.Actor : PickLifecycleValue(row.Metadata, "HandledBy", "RequestedBy", "User", "IgnoredBy");
     }
 
     private static bool IsDiscordActionHistoryEvent(string eventType)
     {
         return eventType.EndsWith("_ACTION_APPLIED", StringComparison.OrdinalIgnoreCase) ||
-            eventType is "WOM_ROLE_UPDATE_APPLIED" or "DISCORD_MARK_RENAME_SUSPECT";
-    }
-
-    private static string FormatAcceptedRankOutcome(string? action, string? newRank, string? oldRank)
-    {
-        if (!string.Equals(action, "approve", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(action, "set", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(action, "sync_db_to_wom", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(action, "sync_wom_to_db", StringComparison.OrdinalIgnoreCase))
-        {
-            return "";
-        }
-
-        if (string.IsNullOrWhiteSpace(newRank)) return " (accepted rank unavailable)";
-        return string.IsNullOrWhiteSpace(oldRank)
-            ? $" (accepted rank `{EscapeInlineCode(newRank)}`)"
-            : $" (accepted rank `{EscapeInlineCode(oldRank)}` -> `{EscapeInlineCode(newRank)}`)";
-    }
-
-    private static string FormatRankOutcome(
-        string? action,
-        string? dbRankBefore,
-        string? dbRankAfter,
-        string? womRankBefore,
-        string? womRankAfter,
-        string? requestedRole,
-        string? updatedRole)
-    {
-        if (string.Equals(action, "sync_wom_to_db", StringComparison.OrdinalIgnoreCase))
-        {
-            return string.IsNullOrWhiteSpace(dbRankAfter)
-                ? " (accepted database rank unavailable)"
-                : $" (accepted database rank `{EscapeInlineCode(dbRankBefore ?? "unknown")}` -> `{EscapeInlineCode(dbRankAfter)}`)";
-        }
-
-        if (string.Equals(action, "sync_db_to_wom", StringComparison.OrdinalIgnoreCase))
-        {
-            var accepted = updatedRole ?? womRankAfter ?? requestedRole;
-            return string.IsNullOrWhiteSpace(accepted)
-                ? " (accepted Wise Old Man rank unavailable)"
-                : $" (accepted Wise Old Man rank `{EscapeInlineCode(womRankBefore ?? "unknown")}` -> `{EscapeInlineCode(accepted)}`)";
-        }
-
-        if (string.Equals(action, "ignore", StringComparison.OrdinalIgnoreCase))
-        {
-            return $" (mismatch allowed; database `{EscapeInlineCode(dbRankAfter ?? dbRankBefore ?? "unknown")}`, WOM `{EscapeInlineCode(womRankAfter ?? womRankBefore ?? "unknown")}`)";
-        }
-
-        return string.IsNullOrWhiteSpace(updatedRole) ? "" : $" (final role `{EscapeInlineCode(updatedRole)}`)";
+            eventType is LifecycleActionHistory.PromotionWriteAttempt or PromotionWomRecovery.ReconciledEvent or
+                "WOM_ROLE_UPDATE_APPLIED" or "DISCORD_MARK_RENAME_SUSPECT";
     }
 
     private static string FormatHistoryEventName(string eventType)
@@ -11123,20 +11413,11 @@ public class DiscordPromotionBotWorker(
         return eventType switch
         {
             "PROMOTION_CANDIDATE_CREATED" => "Promotion ready",
-            "PROMOTION_DISCORD_ACTION_APPLIED" => "Promotion resolved",
-            "PROMOTION_DISCORD_RANK_ACTION_APPLIED" => "Discord rank applied",
             "NEW_PLAYER" => "New member",
             "MISSING_IN_ROSTER" => "Missing member",
             "STATUS_UPDATED" => "Status changed",
             "MERGE_SUGGESTED" => "Possible rename",
-            "MERGE_ACTION_APPLIED" => "Rename resolved",
-            "TEMPLE_NAME_CHANGE_ACTION_APPLIED" => "Name change resolved",
-            "TEMPLE_MISSING_ACTION_APPLIED" => "Temple resolved",
-            "WOM_MISSING_ACTION_APPLIED" => "WOM resolved",
-            "WOM_ONLY_ACTION_APPLIED" => "WOM-only resolved",
             "WOM_RANK_MISMATCH_REQUIRED" => "Rank mismatch",
-            "WOM_RANK_MISMATCH_ACTION_APPLIED" => "Rank fixed",
-            "WOM_ROLE_UPDATE_APPLIED" => "WOM role update",
             "PLAYER_SNAPSHOT_CONTAMINATION_REQUIRED" => "Snapshot warning",
             _ => FormatHistoryEventName(eventType)
         };
@@ -11172,7 +11453,8 @@ public class DiscordPromotionBotWorker(
         string Status,
         DateTimeOffset CreatedAt,
         string? CandidateOldRank,
-        string? CandidateNewRank);
+        string? CandidateNewRank,
+        LifecycleActionHistory? History);
 
     private async Task HandleShowIgnoredSlashCommandAsync(SocketSlashCommand command)
     {
@@ -11299,7 +11581,7 @@ public class DiscordPromotionBotWorker(
 
         await using var stream = new MemoryStream(Encoding.UTF8.GetBytes(BuildAttachedList(womOnlyIgnored, womRankMismatchIgnored)));
         await command.FollowupWithFileAsync(stream, "ignored-players.txt", embed: embedBuilder.Build(), ephemeral: true);
-        await ScheduleInteractionResponseDeleteAsync(command, BuildSlashEmbedCleanupDescription(command, embedBuilder.Build()));
+        await ScheduleInteractionResponseDeleteAsync(command);
     }
 
     private async Task HandleHelpSlashCommandAsync(SocketSlashCommand command)
@@ -11319,7 +11601,7 @@ Shows the bot's best Discord member match for a tracked player, including a clic
 Checks an exact Discord match's rank role against the database.
 
 **/discord-rank-audit**  
-Runs a read-only exact-match rank role audit and attaches a CSV.
+Only the invoking admin sees the read-only exact-match rank role audit and attached CSV.
 
 **/ungnomify**
 Lists current Goblin and Short green guy roles with the player's current tracker rank.
@@ -11363,14 +11645,14 @@ Combo command: adds players to both TempleOSRS and Wise Old Man.
 Combo command: removes players from both TempleOSRS and Wise Old Man.
 
 **/wom-role-update <player> <rank>**  
-Updates a player's Wise Old Man group role.
+Sets a clan rank on Wise Old Man for a Member or a player with a clan rank. Only a current clan rank can be changed to Imp. Special roles are protected.
 
 **/wom-cache-refresh**  
 Refreshes the local Wise Old Man roster cache immediately.
 
 ### Review / Ignore Handling
-**/requeue-review-card <player>**  
-Forces review card reposting/recreation for a player when the review is still active.
+**/requeue-review-card <player> [replace]**
+Check or refresh a card. Use the private replacement code only to retire a moved or inaccessible card.
 
 **/unignore <player>**  
 Removes ignore flags for a player in:
@@ -11412,11 +11694,12 @@ Shows all currently ignored players in:
 
     private async Task LogSlashCommandAsync(SocketSlashCommand command, bool adminLocked, bool allowed)
     {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
         try
         {
             await using var scope = scopeFactory.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-            var ownerId = await ResolveSlashCommandOwnerPlayerIdAsync(db, command, CancellationToken.None);
+            var ownerId = await ResolveSlashCommandOwnerPlayerIdAsync(db, command, timeout.Token);
             if (!ownerId.HasValue)
             {
                 logger.LogWarning("Unable to record slash command /{Command}; no valid player row exists for lifecycle ownership.", command.Data.Name);
@@ -11436,13 +11719,18 @@ Shows all currently ignored players in:
                     GuildId = (command.User as SocketGuildUser)?.Guild.Id,
                     AdminLocked = adminLocked,
                     Allowed = allowed,
-                    Options = DescribeSlashCommandOptions(command.Data.Options),
+                    Options = DescribeSlashCommandOptions(command.Data.Name == RequeueCommand
+                        ? command.Data.Options.Where(x => x.Name != "replace").ToArray() : command.Data.Options),
                     Source = "discord-slash"
                 }),
                 Status = "DONE",
                 CreatedAt = DateTimeOffset.UtcNow
             });
-            await db.SaveChangesAsync();
+            await db.SaveChangesAsync(timeout.Token);
+        }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+        {
+            logger.LogWarning("Timed out recording slash command /{Command}.", command.Data.Name);
         }
         catch (Exception ex)
         {
@@ -11454,20 +11742,19 @@ Shows all currently ignored players in:
     {
         var effectiveEphemeral = ephemeral;
         var response = await command.FollowupAsync(text: text, ephemeral: effectiveEphemeral);
-        var messageDescription = BuildSlashTextCleanupDescription(command, text);
         if (effectiveEphemeral)
         {
-            await ScheduleInteractionResponseDeleteAsync(command, messageDescription);
+            await ScheduleInteractionResponseDeleteAsync(command);
         }
         else
         {
             if (command.ChannelId.HasValue)
             {
-                await ScheduleChannelResponseDeleteAsync(command.ChannelId.Value, response.Id, $"slash-{command.CommandName}-followup", messageDescription);
+                await ScheduleChannelResponseDeleteAsync(command.ChannelId.Value, response.Id, $"slash-{command.CommandName}-followup");
             }
             else
             {
-                await ScheduleInteractionResponseDeleteAsync(command, messageDescription);
+                await ScheduleInteractionResponseDeleteAsync(command);
             }
         }
     }
@@ -11476,47 +11763,21 @@ Shows all currently ignored players in:
     {
         var effectiveEphemeral = ephemeral;
         var response = await command.FollowupAsync(embed: embed, ephemeral: effectiveEphemeral);
-        var messageDescription = BuildSlashEmbedCleanupDescription(command, embed);
         if (effectiveEphemeral)
         {
-            await ScheduleInteractionResponseDeleteAsync(command, messageDescription);
+            await ScheduleInteractionResponseDeleteAsync(command);
         }
         else
         {
             if (command.ChannelId.HasValue)
             {
-                await ScheduleChannelResponseDeleteAsync(command.ChannelId.Value, response.Id, $"slash-{command.CommandName}-followup", messageDescription);
+                await ScheduleChannelResponseDeleteAsync(command.ChannelId.Value, response.Id, $"slash-{command.CommandName}-followup");
             }
             else
             {
-                await ScheduleInteractionResponseDeleteAsync(command, messageDescription);
+                await ScheduleInteractionResponseDeleteAsync(command);
             }
         }
-    }
-
-    private static string BuildSlashTextCleanupDescription(SocketSlashCommand command, string text)
-    {
-        return BuildSlashCleanupDescription(command, text, $"slash-{command.CommandName}-followup");
-    }
-
-    private static string BuildSlashEmbedCleanupDescription(SocketSlashCommand command, IEmbed embed)
-    {
-        return BuildSlashCleanupDescription(command, BuildEmbedCleanupSummary(embed), $"slash-{command.CommandName}-followup");
-    }
-
-    private static string BuildInteractionCleanupDescription(SocketSlashCommand command, string? messageDescription = null)
-    {
-        return string.IsNullOrWhiteSpace(messageDescription)
-            ? BuildSlashCleanupDescription(command, "interaction response cleanup", $"slash-{command.CommandName}-interaction-response")
-            : NormalizeCleanupDescription(messageDescription, $"slash-{command.CommandName}-interaction-response");
-    }
-
-    private static string BuildSlashCleanupDescription(SocketSlashCommand command, string? summary, string fallback)
-    {
-        var text = string.IsNullOrWhiteSpace(summary)
-            ? fallback
-            : $"/{command.CommandName}: {summary}";
-        return NormalizeCleanupDescription(text, fallback);
     }
 
     private static IReadOnlyList<object> DescribeSlashCommandOptions(IReadOnlyCollection<SocketSlashCommandDataOption> options)
@@ -11542,22 +11803,6 @@ Shows all currently ignored players in:
     {
         if (string.IsNullOrWhiteSpace(value)) return value;
         return value.Length <= 160 ? value : value[..157] + "...";
-    }
-
-    private static string? BuildEmbedCleanupSummary(IEmbed? embed)
-    {
-        if (embed is null) return null;
-        var parts = new List<string>();
-        if (!string.IsNullOrWhiteSpace(embed.Title)) parts.Add(embed.Title);
-        if (!string.IsNullOrWhiteSpace(embed.Description)) parts.Add(embed.Description);
-        return parts.Count == 0 ? null : string.Join(": ", parts);
-    }
-
-    private static string NormalizeCleanupDescription(string? value, string fallback)
-    {
-        var source = string.IsNullOrWhiteSpace(value) ? fallback : value;
-        var normalized = string.Join(" ", source.Split([' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries));
-        return normalized.Length <= 240 ? normalized : normalized[..237] + "...";
     }
 
     private static string TruncateDetails(string? value)
@@ -11617,7 +11862,7 @@ Shows all currently ignored players in:
             var response = await component.FollowupAsync(text: text, ephemeral: ephemeral);
             if (ephemeral && response is not null)
             {
-                await ScheduleInteractionFollowupDeleteAsync(component, response.Id, text);
+                await ScheduleInteractionFollowupDeleteAsync(component, response.Id);
             }
             return response;
         }
@@ -11638,6 +11883,8 @@ Shows all currently ignored players in:
                string.Equals(commandName, "clear", StringComparison.OrdinalIgnoreCase) ||
                string.Equals(commandName, "help", StringComparison.OrdinalIgnoreCase) ||
                string.Equals(commandName, "rank-conditions", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(commandName, DiscordRankAuditCommandName, StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(commandName, RequeueCommand, StringComparison.OrdinalIgnoreCase) ||
                string.Equals(commandName, "wom-cache-refresh", StringComparison.OrdinalIgnoreCase) ||
                string.Equals(commandName, "show-ignored", StringComparison.OrdinalIgnoreCase);
     }
@@ -11661,7 +11908,7 @@ Shows all currently ignored players in:
         return string.Equals(commandName, "update", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "discord-guess", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "discord-rank-check", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(commandName, "discord-rank-audit", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(commandName, DiscordRankAuditCommandName, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "ungnomify", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "discord-rank-set", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "discord-rank-review-post", StringComparison.OrdinalIgnoreCase) ||
@@ -11678,7 +11925,7 @@ Shows all currently ignored players in:
             string.Equals(commandName, "wom-cache-refresh", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "unignore", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "show-ignored", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(commandName, "requeue-review-card", StringComparison.OrdinalIgnoreCase);
+            string.Equals(commandName, RequeueCommand, StringComparison.OrdinalIgnoreCase);
     }
 
     private bool HasDiscordAdminRole(SocketUser user)
@@ -11705,39 +11952,16 @@ Shows all currently ignored players in:
         await component.RespondAsync(text: message, ephemeral: true);
     }
 
-    private static async Task DenySlashCommandAsync(SocketSlashCommand command)
+    private static async Task DenySlashCommandAsync(SocketSlashCommand command, bool alreadyAcknowledged)
     {
         const string message = "You need the Swedes admin Discord role to use this command.";
-        if (command.HasResponded)
+        if (alreadyAcknowledged)
         {
             await command.FollowupAsync(text: message, ephemeral: true);
             return;
         }
 
         await command.RespondAsync(text: message, ephemeral: true);
-    }
-
-    private async Task SchedulePublicOriginalResponseDeleteAsync(SocketSlashCommand command, string reason)
-    {
-        try
-        {
-            if (!command.ChannelId.HasValue)
-            {
-                await ScheduleInteractionResponseDeleteAsync(command);
-                return;
-            }
-
-            var original = await command.GetOriginalResponseAsync();
-            var messageDescription = BuildSlashCleanupDescription(
-                command,
-                string.IsNullOrWhiteSpace(original.Content) ? BuildEmbedCleanupSummary(original.Embeds.FirstOrDefault()) : original.Content,
-                reason);
-            await ScheduleChannelResponseDeleteAsync(command.ChannelId.Value, original.Id, reason, messageDescription);
-        }
-        catch
-        {
-            await ScheduleInteractionResponseDeleteAsync(command);
-        }
     }
 
     private string FormatSwedishTime(DateTimeOffset? value)
@@ -12118,8 +12342,8 @@ Shows all currently ignored players in:
         return candidateType switch
         {
             PromotionCandidateType.wom_already_at_new_rank => "Database only",
-            PromotionCandidateType.needs_wom_rank_update => "Ingame + database",
-            _ => "Review needed"
+            PromotionCandidateType.needs_wom_rank_update => "WOM + database",
+            _ => "Check WOM; may update WOM + database"
         };
     }
 
@@ -12181,7 +12405,7 @@ Shows all currently ignored players in:
             $"Previous name: `{previousUsername}`\n" +
             $"New name: `{newUsername}`\n\n" +
             "Next step: manually confirm/update the name change on TempleOSRS so the new profile receives the old Temple history.\n\n" +
-            "Do not remove the player from DB or add/remove plain group membership as the primary fix.";
+            "Do not mark the player removed or change group membership as the primary fix.";
 
         var builder = new EmbedBuilder()
             .WithTitle("Temple Name Change Needed")
@@ -12213,12 +12437,47 @@ Shows all currently ignored players in:
             .Build();
     }
 
+    private sealed record WomRankImport(string Rank, string Version);
+
+    private sealed record WomRankExport(string Target, string WomRole, string Version);
+
+    private static (WomRankImport? Import, WomRankExport? Export) GetWomRankActions(
+        Player player, int requiredId, Dictionary<string, string> metadata)
+    {
+        var subject = NormalizeUsername(PickLifecycleValue(metadata, "Username", "Player") ?? "");
+        var expected = RankRules.NormalizeRankName(PickLifecycleValue(metadata, "ExpectedRank") ?? "");
+        var actual = RankRules.NormalizeRankName(PickLifecycleValue(metadata, "ActualWomRole") ?? "");
+        if (player.Status != PlayerStatus.ACTIVE ||
+            subject.Length == 0 || !string.Equals(subject, NormalizeUsername(player.Username), StringComparison.OrdinalIgnoreCase) ||
+            expected.Length == 0 || !string.Equals(expected, RankRules.NormalizeRankName(player.CurrentRank), StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(expected, actual, StringComparison.OrdinalIgnoreCase))
+            return default;
+
+        // Bind each direction to the displayed roles, not DetectedAt (refreshed every scan).
+        // A legacy tracker rank can be repaired, but Member is never an importable rank.
+        var rank = RankRules.AssignableClanRanks.FirstOrDefault(x => string.Equals(x, actual, StringComparison.OrdinalIgnoreCase));
+        var import = rank is null ? null : new WomRankImport(rank, ReviewCases.Fingerprint(new
+        {
+            player.Id, requiredId, Subject = subject.ToUpperInvariant(), Expected = expected.ToUpperInvariant(), rank
+        }));
+
+        var target = RankRules.AssignableClanRanks.FirstOrDefault(x => string.Equals(x, expected, StringComparison.OrdinalIgnoreCase));
+        var womRole = RankRules.IsWomMember(actual) ? "Member" : rank;
+        var export = target is null || womRole is null ? null : new WomRankExport(target, womRole, ReviewCases.Fingerprint(new
+        {
+            Action = "sync_db_to_wom", player.Id, requiredId, Subject = subject.ToUpperInvariant(), target, womRole
+        }));
+        return (import, export);
+    }
+
     private static Embed BuildWomRankMismatchEmbed(
         string playerName,
         string expectedRank,
         string actualWomRole,
         string direction,
-        DiscordMemberGuessResult discordGuess)
+        DiscordMemberGuessResult discordGuess,
+        WomRankImport? import,
+        WomRankExport? export)
     {
         var directionText = direction switch
         {
@@ -12232,9 +12491,13 @@ Shows all currently ignored players in:
             "lower" => "lower",
             _ => "different"
         };
+        var syncOptions = import is null
+            ? "The WOM role can't be imported into the tracker."
+            : $"**Set tracker to {import.Rank}** changes only the database.";
+        if (export is not null)
+            syncOptions += $" **Set WOM to {export.Target}** changes only Wise Old Man, not the in-game rank.";
         var description =
-            $"**Ingame (WOM)** is {rankMismatchLabel} than **database**.\n\n" +
-            $"Select \"Sync to WOM ({actualWomRole})\" to set both to {actualWomRole}, or \"Sync to database ({expectedRank})\" to set both to {expectedRank}.\n\n" +
+            $"**Ingame (WOM)** is {rankMismatchLabel} than **database**.\n\n{syncOptions}\n\n" +
             "Use **Dismiss** to review later, or **Ignore** to permanently allow this mismatch for this player.";
 
         var builder = new EmbedBuilder()
@@ -12251,68 +12514,70 @@ Shows all currently ignored players in:
             .Build();
     }
 
-    private static MessageComponent BuildWomRankMismatchComponents(int playerId, int requiredEventId, string expectedRank, string actualWomRole)
+    private static MessageComponent BuildWomRankMismatchComponents(int playerId, int requiredEventId, WomRankImport? import, WomRankExport? export)
     {
-        var womRankLabel = string.IsNullOrWhiteSpace(actualWomRole) ? "Unknown" : actualWomRole.Trim();
-        var dbRankLabel = string.IsNullOrWhiteSpace(expectedRank) ? "Unknown" : expectedRank.Trim();
-        return new ComponentBuilder()
-            .WithButton($"Sync to WOM ({womRankLabel})", $"womrank:sync_wom_to_db:{playerId}:{requiredEventId}", ButtonStyle.Primary)
-            .WithButton($"Sync to database ({dbRankLabel})", $"womrank:sync_db_to_wom:{playerId}:{requiredEventId}", ButtonStyle.Primary)
+        var builder = new ComponentBuilder();
+        if (import is not null)
+            builder.WithButton($"Set tracker to {import.Rank}", $"womrank:sync_wom_to_db:{playerId}:{requiredEventId}:{import.Version}", ButtonStyle.Primary);
+        if (export is not null)
+            builder.WithButton($"Set WOM to {export.Target}", $"womrank:sync_db_to_wom:{playerId}:{requiredEventId}:{export.Version}", ButtonStyle.Primary);
+        return builder
             .WithButton("Dismiss", $"womrank:dismiss:{playerId}:{requiredEventId}", ButtonStyle.Secondary)
             .WithButton("Ignore tracking for this player", $"womrank:ignore:{playerId}:{requiredEventId}", ButtonStyle.Danger)
             .Build();
     }
 
-    private sealed record WomRoleUpdateResult(
-        bool Success,
-        int HttpStatus,
-        string Details,
-        string? UpdatedRole,
-        int? WomPlayerId,
-        string? DisplayName);
-
-    private async Task<WomRoleUpdateResult> ExecuteWomRoleUpdateForPlayerAsync(string playerName, string role)
+    private static async Task<bool> IsCurrentWomExportAsync(TrackerDbContext db, Player player, int id,
+        LifecycleEvent post, WomRankExport export, CancellationToken ct)
     {
-        var womGroupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
-        var womVerificationCode = configuration["WiseOldMan:VerificationCode"] ?? "";
-        if (womGroupId <= 0 || string.IsNullOrWhiteSpace(womVerificationCode))
+        // The player and requirement are locked on PostgreSQL. Recheck fresh
+        // persisted evidence as a post or a merge can arrive during the GET.
+        var current = await db.Players.AsNoTracking().SingleOrDefaultAsync(x => x.Id == player.Id, ct);
+        if (current is null || !RankRules.IsExactKnownClanRankMatch(current.CurrentRank, player.CurrentRank)) return false;
+        var rows = db.LifecycleEvents.AsNoTracking().Where(x => x.PlayerId == player.Id);
+        var open = await rows.Where(x => x.Status == "OPEN" &&
+            (x.EventType == "WOM_RANK_MISMATCH_REQUIRED" || x.EventType == "WOM_RANK_MISMATCH_IGNORED")).ToListAsync(ct);
+        if (open.Count != 1 || open[0].Id != id || open[0].EventType != "WOM_RANK_MISMATCH_REQUIRED" ||
+            GetWomRankActions(current, id, ReadLifecycleMetadata(open[0].MetadataJson)).Export != export)
+            return false;
+        var latest = await rows.Where(x => x.EventType == "WOM_RANK_MISMATCH_DISCORD_POSTED")
+            .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id).FirstOrDefaultAsync(ct);
+        return latest?.Id == post.Id && latest.MetadataJson == post.MetadataJson && !WasRequeued(latest);
+    }
+
+    private static async Task<WomRoleUpdateResult> UpdateCheckedWomRoleAsync(
+        TrackerDbContext db, IWiseOldManClient wom, string name, string target, ReviewIdentity? owner,
+        string? displayedRole = null, Func<CancellationToken, Task<bool>>? recheck = null)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = timeout.Token;
+        async Task<bool> SameOwnerAsync()
         {
-            return new WomRoleUpdateResult(false, 0, "WiseOldMan settings are missing (`WiseOldMan:GroupId` or `WiseOldMan:VerificationCode`).", null, null, null);
+            var subject = (await ReviewCases.ReadAsync(db, ct)).WomRoleSubject(name);
+            if (subject.Ambiguous || subject.Reserved || subject.Owner != owner) return false;
+            return owner is null || !await MergeReviewPolicy.BlocksPromotionAsync(db, owner.Id, owner.Username, ct);
         }
 
-        var client = httpClientFactory.CreateClient();
-        var updateBody = JsonSerializer.Serialize(new
+        try
         {
-            verificationCode = womVerificationCode,
-            username = playerName,
-            role = role.ToLowerInvariant()
-        });
-        var updateReq = new HttpRequestMessage(HttpMethod.Put, $"https://api.wiseoldman.net/v2/groups/{womGroupId}/role")
-        {
-            Content = new StringContent(updateBody, Encoding.UTF8, "application/json")
-        };
-        var response = await client.SendAsync(updateReq);
-        var responseText = await response.Content.ReadAsStringAsync();
-
-        var details = response.IsSuccessStatusCode
-            ? "Role update accepted by WiseOldMan."
-            : $"HTTP {(int)response.StatusCode}: {TruncateDetails(responseText)}";
-        var updatedRole = role;
-        int? womPlayerId = null;
-        string? displayName = null;
-        if (response.IsSuccessStatusCode &&
-            TryReadWomRoleUpdateResponse(responseText, out var parsedUpdatedRole, out womPlayerId, out displayName))
-        {
-            updatedRole = parsedUpdatedRole;
+            if (!await SameOwnerAsync()) return WomRoleUpdateResult.Blocked(ReviewCases.Stale);
+            var check = await wom.CheckRoleForUpdateAsync(name, ct);
+            if (!check.CanWriteTo(target))
+                return WomRoleUpdateResult.Blocked("The current Wise Old Man role is missing or cannot be changed to that rank. No update was sent.");
+            // The checked role is normalized. Compare the exact label, not rank order:
+            // Member and Brassican have the same ordering but are different evidence.
+            if ((displayedRole is not null && !string.Equals(displayedRole, check.Role, StringComparison.OrdinalIgnoreCase)) ||
+                (recheck is not null && !await recheck(ct)) || !await SameOwnerAsync())
+                return WomRoleUpdateResult.Blocked(ReviewCases.Stale);
+            if (await PromotionApprovalService.HasUnresolvedWomAttemptAsync(db, owner?.Id, name, ct))
+                return WomRoleUpdateResult.Blocked("A prior promotion may already have changed Wise Old Man. Have an admin verify it at /api/promotions/wom-attempts. No update was sent.");
+            return await check.UpdateAsync(target, ct);
         }
-
-        return new WomRoleUpdateResult(
-            response.IsSuccessStatusCode,
-            (int)response.StatusCode,
-            response.IsSuccessStatusCode ? details : TruncateDetails(responseText),
-            response.IsSuccessStatusCode ? updatedRole : null,
-            womPlayerId,
-            displayName);
+        catch (Exception ex) when (ex is HttpRequestException or WiseOldManRateLimitException or
+            InvalidOperationException or NotSupportedException or OperationCanceledException)
+        {
+            return new(false, 0, "Could not verify the Wise Old Man role. Check the roster and try again.", null, null, null);
+        }
     }
 
     private static string GetWomRankMismatchDirection(string expectedRank, string actualWomRole)
@@ -12368,7 +12633,7 @@ Shows all currently ignored players in:
 
     private async Task<Embed> ExecuteTempleAddAsync(List<string> players)
     {
-        var templeGroupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 0;
+        var templeGroupId = TempleRoster.GetGroupId(configuration, requireExplicit: true);
         var templeApiKey = configuration["TempleOsrs:ApiKey"] ?? "";
         if (templeGroupId <= 0 || string.IsNullOrWhiteSpace(templeApiKey))
         {
@@ -12460,7 +12725,7 @@ Shows all currently ignored players in:
 
     private async Task<Embed> ExecuteTempleRemoveAsync(List<string> players)
     {
-        var templeGroupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 0;
+        var templeGroupId = TempleRoster.GetGroupId(configuration, requireExplicit: true);
         var templeApiKey = configuration["TempleOsrs:ApiKey"] ?? "";
         if (templeGroupId <= 0 || string.IsNullOrWhiteSpace(templeApiKey))
         {
@@ -12553,76 +12818,37 @@ Shows all currently ignored players in:
     private async Task<Embed> ExecuteWomRoleUpdateAsync(SocketSlashCommand command, string playerName, string role)
     {
         var womGroupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
-        var womVerificationCode = configuration["WiseOldMan:VerificationCode"] ?? "";
-        if (womGroupId <= 0 || string.IsNullOrWhiteSpace(womVerificationCode))
+        var name = NormalizeUsername(playerName);
+        await using var scope = scopeFactory.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
+        var wom = scope.ServiceProvider.GetRequiredService<IWiseOldManClient>();
+        // An explicitly named untracked player is allowed. A tracker identity
+        // must be unique and serialize with web and Discord approvals.
+        var owner = (await ReviewCases.ReadAsync(db, default)).WomRoleSubject(name).Owner;
+        WomRoleUpdateResult update;
+        await using (var tx = owner is not null && db.Database.IsNpgsql()
+            ? await db.Database.BeginTransactionAsync() : null)
         {
-            await LogWomRoleUpdateAppliedAsync(command, playerName, role, false, null, null, null, null, "WiseOldMan settings are missing.");
-            return BuildWomRoleUpdateEmbed(
-                title: "WiseOldMan Role Update Failed",
-                success: false,
-                groupId: womGroupId,
-                playerName: playerName,
-                requestedRole: role,
-                updatedRole: null,
-                womPlayerId: null,
-                displayName: null,
-                details: "WiseOldMan settings are missing (`WiseOldMan:GroupId` or `WiseOldMan:VerificationCode`).");
+            if (tx is not null)
+                await db.Database.ExecuteSqlInterpolatedAsync(
+                    $"""SELECT 1 FROM "Players" WHERE "Id" = {owner!.Id} FOR UPDATE""");
+            update = await UpdateCheckedWomRoleAsync(db, wom, name, role, owner);
+            if (update.Success && owner is not null &&
+                await PromotionWomRecovery.RetireObservationsAsync(db, owner.Id, owner.Username, null, CancellationToken.None))
+                await db.SaveChangesAsync();
+            if (tx is not null) await tx.CommitAsync();
         }
 
-        var client = httpClientFactory.CreateClient();
-        var updateBody = JsonSerializer.Serialize(new
-        {
-            verificationCode = womVerificationCode,
-            username = playerName,
-            role = role.ToLowerInvariant()
-        });
-        var updateReq = new HttpRequestMessage(HttpMethod.Put, $"https://api.wiseoldman.net/v2/groups/{womGroupId}/role")
-        {
-            Content = new StringContent(updateBody, Encoding.UTF8, "application/json")
-        };
-        var response = await client.SendAsync(updateReq);
-        var responseText = await response.Content.ReadAsStringAsync();
-        var responseDetails = response.IsSuccessStatusCode
-            ? "Role update accepted by WiseOldMan."
-            : $"HTTP {(int)response.StatusCode}: {TruncateDetails(responseText)}";
-
-        var updatedRole = role;
-        int? womPlayerId = null;
-        string? displayName = null;
-        if (response.IsSuccessStatusCode)
-        {
-            if (TryReadWomRoleUpdateResponse(responseText, out var parsedUpdatedRole, out womPlayerId, out displayName))
-            {
-                updatedRole = parsedUpdatedRole;
-            }
-            await InvalidateWiseOldManCacheAsync("wom-role-update-command");
-        }
-
-        await LogWomRoleUpdateAppliedAsync(
-            command,
-            playerName,
-            role,
-            response.IsSuccessStatusCode,
-            (int)response.StatusCode,
-            updatedRole,
-            womPlayerId,
-            displayName,
-            response.IsSuccessStatusCode ? "Role update accepted by WiseOldMan." : TruncateDetails(responseText));
-
+        await LogWomRoleUpdateAppliedAsync(command, owner?.Id, owner?.Username ?? name, role, update.Success, update.HttpStatus,
+            update.UpdatedRole, update.WomPlayerId, update.DisplayName, update.Details);
         return BuildWomRoleUpdateEmbed(
-            title: response.IsSuccessStatusCode ? "WiseOldMan Role Update Completed" : "WiseOldMan Role Update Failed",
-            success: response.IsSuccessStatusCode,
-            groupId: womGroupId,
-            playerName: playerName,
-            requestedRole: role,
-            updatedRole: response.IsSuccessStatusCode ? updatedRole : null,
-            womPlayerId: womPlayerId,
-            displayName: displayName,
-            details: responseDetails);
+            update.Success ? "WiseOldMan Role Update Completed" : "WiseOldMan Role Update Failed",
+            update.Success, womGroupId, name, role, update.UpdatedRole, update.WomPlayerId, update.DisplayName, update.Details);
     }
 
     private async Task LogWomRoleUpdateAppliedAsync(
         SocketSlashCommand command,
+        int? playerId,
         string playerName,
         string requestedRole,
         bool success,
@@ -12636,10 +12862,7 @@ Shows all currently ignored players in:
         {
             await using var scope = scopeFactory.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-            var playerId = await db.Players
-                .Where(x => x.Username.ToLower() == playerName.ToLower())
-                .Select(x => (int?)x.Id)
-                .FirstOrDefaultAsync();
+            var trackerSubjectId = playerId ?? 0; // A required storage owner is not proof of identity.
             playerId ??= await ResolveLifecycleOwnerPlayerIdAsync(db, 0, CancellationToken.None);
             if (!playerId.HasValue) return;
 
@@ -12650,6 +12873,7 @@ Shows all currently ignored players in:
                 MetadataJson = JsonUtil.Serialize(new
                 {
                     Player = playerName,
+                    TrackerSubjectId = trackerSubjectId,
                     RequestedRole = requestedRole,
                     UpdatedRole = updatedRole,
                     Success = success,
@@ -12683,7 +12907,7 @@ Shows all currently ignored players in:
             await using var scope = scopeFactory.CreateAsyncScope();
             var wiseOldManClient = scope.ServiceProvider.GetRequiredService<IWiseOldManClient>();
             await wiseOldManClient.InvalidateCacheAsync(CancellationToken.None);
-            var roles = await wiseOldManClient.GetMemberRolesAsync(CancellationToken.None);
+            var roles = await wiseOldManClient.GetMemberRolesForReconciliationAsync(CancellationToken.None);
 
             logger.LogInformation(
                 "Wise Old Man roster cache refreshed by Discord slash command /{Command} from {User} ({UserId}); loaded {MemberCount} members.",
@@ -12709,41 +12933,6 @@ Shows all currently ignored players in:
         }
     }
 
-    private static bool TryReadWomRoleUpdateResponse(string json, out string updatedRole, out int? womPlayerId, out string? displayName)
-    {
-        updatedRole = "";
-        womPlayerId = null;
-        displayName = null;
-        try
-        {
-            using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.TryGetProperty("role", out var roleProp))
-            {
-                updatedRole = roleProp.GetString() ?? "";
-            }
-            if (doc.RootElement.TryGetProperty("playerId", out var playerIdProp) && playerIdProp.TryGetInt32(out var parsedPlayerId))
-            {
-                womPlayerId = parsedPlayerId;
-            }
-            if (doc.RootElement.TryGetProperty("player", out var playerProp) && playerProp.ValueKind == JsonValueKind.Object)
-            {
-                if (playerProp.TryGetProperty("displayName", out var displayNameProp))
-                {
-                    displayName = displayNameProp.GetString();
-                }
-                if (string.IsNullOrWhiteSpace(displayName) && playerProp.TryGetProperty("username", out var usernameProp))
-                {
-                    displayName = usernameProp.GetString();
-                }
-            }
-            return !string.IsNullOrWhiteSpace(updatedRole);
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
     private Task<TempleRosterLookupResult> TryGetTempleGroupUsernamesAsync(
         int groupId,
         CancellationToken ct,
@@ -12760,34 +12949,7 @@ Shows all currently ignored players in:
     {
         try
         {
-            var client = httpClientFactory.CreateClient();
-            using var requestTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            requestTimeout.CancelAfter(TimeSpan.FromSeconds(10));
-            using var response = await client.GetAsync(
-                $"https://templeosrs.com/api/groupmembers.php?id={groupId}",
-                requestTimeout.Token);
-            if (!response.IsSuccessStatusCode)
-            {
-                logger.LogDebug("Temple roster lookup returned HTTP {StatusCode} for group {GroupId}.", response.StatusCode, groupId);
-                return new TempleRosterLookupResult(false, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
-            }
-
-            var json = await response.Content.ReadAsStringAsync(requestTimeout.Token);
-            using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.ValueKind != JsonValueKind.Array)
-            {
-                logger.LogDebug("Temple roster lookup returned a non-array payload for group {GroupId}.", groupId);
-                return new TempleRosterLookupResult(false, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
-            }
-
-            var usernames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var element in doc.RootElement.EnumerateArray())
-            {
-                if (element.ValueKind != JsonValueKind.String) continue;
-                var username = NormalizeUsername(element.GetString() ?? "");
-                if (!string.IsNullOrWhiteSpace(username)) usernames.Add(username);
-            }
-
+            var usernames = await TempleRoster.FetchNormalizedAsync(httpClientFactory.CreateClient(), groupId, ct);
             return new TempleRosterLookupResult(true, usernames);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -12813,23 +12975,19 @@ Shows all currently ignored players in:
         return roster.Usernames.Contains(NormalizeUsername(username));
     }
 
-    private static async Task<bool> IsPlayerInWiseOldManGroupAsync(
-        IWiseOldManClient wiseOldManClient,
-        string username,
-        int groupId,
-        CancellationToken ct,
-        bool requireFresh = false)
+    private static string FormatWomMembership(bool? member) =>
+        member switch { true => "Added", false => "Missing", null => "Unknown" };
+
+    private static async Task<bool?> IsPlayerInWiseOldManGroupAsync(
+        IWiseOldManClient wiseOldManClient, string username, int groupId, CancellationToken ct)
     {
-        if (groupId <= 0) return false;
-        var role = requireFresh
-            ? await wiseOldManClient.GetMemberRoleFreshAsync(username, ct)
-            : await wiseOldManClient.GetMemberRoleAsync(username, ct);
-        return !string.IsNullOrWhiteSpace(role);
+        if (groupId <= 0) return null;
+        return !string.IsNullOrWhiteSpace(await wiseOldManClient.GetMemberRoleAsync(username, ct));
     }
 
     private static Embed BuildTempleResultEmbed(string title, bool success, int groupId, List<string> players, string details)
     {
-        var groupName = groupId == 449 ? "Swedes" : $"Group {groupId}";
+        var groupName = groupId == TempleRoster.DefaultGroupId ? "Swedes" : $"Group {groupId}";
         var color = success ? new Color(34, 197, 94) : new Color(239, 68, 68);
         return new EmbedBuilder()
             .WithTitle(title)
@@ -12929,100 +13087,98 @@ Shows all currently ignored players in:
         }
     }
 
-    private async Task<bool> AddPlayerToTempleAsync(string username)
+    private async Task<MissingProviderOutcome> AddPlayerToTempleAsync(string username)
     {
         try
         {
-            var groupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
+            var groupId = TempleRoster.GetGroupId(configuration);
             var apiKey = configuration["TempleOsrs:ApiKey"] ?? "";
-            if (string.IsNullOrWhiteSpace(apiKey)) return false;
+            if (groupId <= 0 || string.IsNullOrWhiteSpace(apiKey)) return new(MissingWrite.SkippedUnconfigured);
             var client = httpClientFactory.CreateClient();
-            var body = new FormUrlEncodedContent(new Dictionary<string, string>
+            using var body = new FormUrlEncodedContent(new Dictionary<string, string>
             {
                 ["id"] = groupId.ToString(CultureInfo.InvariantCulture),
                 ["key"] = apiKey,
                 ["players"] = username
             });
-            var response = await client.PostAsync("https://templeosrs.com/api/add_group_member.php", body);
-            return response.IsSuccessStatusCode;
+            using var response = await client.PostAsync("https://templeosrs.com/api/add_group_member.php", body);
+            return MissingProviderOutcome.From(response);
         }
-        catch { return false; }
+        catch { return new(MissingWrite.Unknown); }
     }
 
-    private async Task<bool> AddPlayerToWomAsync(string username)
+    private async Task<MissingProviderOutcome> AddPlayerToWomAsync(string username)
     {
         try
         {
             var groupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
             var verificationCode = configuration["WiseOldMan:VerificationCode"] ?? "";
-            if (groupId <= 0 || string.IsNullOrWhiteSpace(verificationCode)) return false;
+            if (groupId <= 0 || string.IsNullOrWhiteSpace(verificationCode)) return new(MissingWrite.SkippedUnconfigured);
             var client = httpClientFactory.CreateClient();
             var addBody = JsonSerializer.Serialize(new
             {
                 verificationCode,
                 members = new[] { new { username, role = "member" } }
             });
-            var req = new HttpRequestMessage(HttpMethod.Post, $"https://api.wiseoldman.net/v2/groups/{groupId}/members")
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"https://api.wiseoldman.net/v2/groups/{groupId}/members")
             {
                 Content = new StringContent(addBody, Encoding.UTF8, "application/json")
             };
-            var response = await client.SendAsync(req);
+            using var response = await client.SendAsync(req);
             if (response.IsSuccessStatusCode)
             {
                 await InvalidateWiseOldManCacheAsync("wom-add-helper");
-                return true;
             }
-            return false;
+            return MissingProviderOutcome.From(response);
         }
-        catch { return false; }
+        catch { return new(MissingWrite.Unknown); }
     }
 
-    private async Task<bool> RemovePlayerFromWomAsync(string username)
+    private async Task<MissingProviderOutcome> RemovePlayerFromWomAsync(string username)
     {
         try
         {
             var groupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
             var verificationCode = configuration["WiseOldMan:VerificationCode"] ?? "";
-            if (groupId <= 0 || string.IsNullOrWhiteSpace(verificationCode)) return true;
+            if (groupId <= 0 || string.IsNullOrWhiteSpace(verificationCode)) return new(MissingWrite.SkippedUnconfigured);
             var client = httpClientFactory.CreateClient();
             var removeBody = JsonSerializer.Serialize(new
             {
                 verificationCode,
                 members = new[] { username }
             });
-            var req = new HttpRequestMessage(HttpMethod.Delete, $"https://api.wiseoldman.net/v2/groups/{groupId}/members")
+            using var req = new HttpRequestMessage(HttpMethod.Delete, $"https://api.wiseoldman.net/v2/groups/{groupId}/members")
             {
                 Content = new StringContent(removeBody, Encoding.UTF8, "application/json")
             };
-            var response = await client.SendAsync(req);
+            using var response = await client.SendAsync(req);
             if (response.IsSuccessStatusCode)
             {
                 await InvalidateWiseOldManCacheAsync("wom-remove-helper");
-                return true;
             }
-            return false;
+            return MissingProviderOutcome.From(response);
         }
-        catch { return false; }
+        catch { return new(MissingWrite.Unknown); }
     }
 
-    private async Task<bool> RemovePlayerFromTempleAsync(string username)
+    private async Task<MissingProviderOutcome> RemovePlayerFromTempleAsync(string username)
     {
         try
         {
-            var groupId = configuration.GetValue<int?>("TempleOsrs:GroupId") ?? 449;
+            var groupId = TempleRoster.GetGroupId(configuration);
             var apiKey = configuration["TempleOsrs:ApiKey"] ?? "";
-            if (string.IsNullOrWhiteSpace(apiKey)) return false;
+            if (groupId <= 0 || string.IsNullOrWhiteSpace(apiKey)) return new(MissingWrite.SkippedUnconfigured);
             var client = httpClientFactory.CreateClient();
-            var body = new FormUrlEncodedContent(new Dictionary<string, string>
+            using var body = new FormUrlEncodedContent(new Dictionary<string, string>
             {
                 ["id"] = groupId.ToString(CultureInfo.InvariantCulture),
                 ["key"] = apiKey,
                 ["players"] = username
             });
-            var response = await client.PostAsync("https://templeosrs.com/api/remove_group_member.php", body);
-            return response.IsSuccessStatusCode;
+            using var response = await client.PostAsync("https://templeosrs.com/api/remove_group_member.php", body);
+            return MissingProviderOutcome.From(response);
         }
-        catch { return false; }
+        catch { return new(MissingWrite.Unknown); }
     }
 
     private async Task<bool> ReevaluatePlayerForManualPetsAsync(TrackerDbContext db, IWiseOldManClient wiseOldManClient, Player player)
@@ -13044,7 +13200,7 @@ Shows all currently ignored players in:
             Ehb = latest.Ehb,
             Ehp = latest.Ehp,
             Collections = latest.Collections,
-            PetCount = player.ManualPetOverride ?? player.StoredPetCount
+            PetCount = RankRules.EffectivePetCount(player.StoredPetCount, player.ManualPetOverride)
         };
         if (!snapshot.HasSameStats(latest))
         {
@@ -13056,7 +13212,7 @@ Shows all currently ignored players in:
         if (player.Status == PlayerStatus.REMOVED_CONFIRMED) return false;
 
         var womRole = await wiseOldManClient.GetMemberRoleAsync(player.Username, CancellationToken.None);
-        var isRankUpgradeExcludedRole = RankRules.IsSpecialWomRole(womRole ?? "");
+        var isRankUpgradeExcludedRole = RankRules.IsExcludedFromWomPromotion(womRole);
         if (isRankUpgradeExcludedRole)
         {
             var pendingForExcludedRole = await db.PromotionCandidates
@@ -13093,17 +13249,6 @@ Shows all currently ignored players in:
         return false;
     }
 
-}
-
-public class DiscordBotOptions
-{
-    public bool Enabled { get; set; }
-    public string Token { get; set; } = "";
-    public ulong GuildId { get; set; }
-    public ulong ChannelId { get; set; }
-    public ulong PetHiscoresChannelId { get; set; }
-    public ulong AdminRoleId { get; set; }
-    public Dictionary<string, string> RankRoleIds { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 public sealed record DiscordRankAuditPlayer(

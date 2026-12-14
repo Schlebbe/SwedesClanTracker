@@ -13,28 +13,7 @@ param(
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "pi-common.ps1")
 
-function Invoke-CheckedCommand {
-    param(
-        [Parameter(Mandatory = $true)][string]$FilePath,
-        [Parameter(Mandatory = $true)][string[]]$Arguments,
-        [string]$WorkingDirectory = ""
-    )
-
-    if (-not [string]::IsNullOrWhiteSpace($WorkingDirectory)) {
-        Push-Location $WorkingDirectory
-    }
-    try {
-        & $FilePath @Arguments
-        if ($LASTEXITCODE -ne 0) {
-            throw "Command failed: $FilePath $($Arguments -join ' ')"
-        }
-    }
-    finally {
-        if (-not [string]::IsNullOrWhiteSpace($WorkingDirectory)) {
-            Pop-Location
-        }
-    }
-}
+. (Join-Path $PSScriptRoot "publish-common.ps1")
 
 try {
     if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
@@ -57,16 +36,9 @@ try {
     }
 
     if (-not $SkipBuild) {
+        Build-FrontendBundle -Directory $frontendDir
         if (Test-Path -LiteralPath $frontendOut) { Remove-Item -LiteralPath $frontendOut -Recurse -Force }
         New-Item -ItemType Directory -Force -Path $frontendOut | Out-Null
-
-        if (Test-Path -LiteralPath (Join-Path $frontendDir "package-lock.json")) {
-            Invoke-CheckedCommand -FilePath "npm" -Arguments @("ci") -WorkingDirectory $frontendDir
-        }
-        else {
-            Invoke-CheckedCommand -FilePath "npm" -Arguments @("install") -WorkingDirectory $frontendDir
-        }
-        Invoke-CheckedCommand -FilePath "npm" -Arguments @("run", "build") -WorkingDirectory $frontendDir
 
         Copy-Item -Path (Join-Path $frontendDir "dist\*") -Destination $frontendOut -Recurse -Force
         Write-OpResult -Success $true -Step "Frontend build complete" -Details "Artifacts prepared in $frontendOut"
@@ -79,6 +51,8 @@ try {
         throw "Missing frontend artifact directory: $frontendOut"
     }
 
+    Assert-FrontendBundle -Directory $frontendOut
+
     $prepRemote = Invoke-Ssh -HostOrIp $HostOrIp -User $User -KeyPath $KeyPath -KnownHostsPath $KnownHostsPath -RemoteCommand "rm -rf /tmp/swedesclantracker-frontend-upload && mkdir -p /tmp/swedesclantracker-frontend-upload"
     if ($prepRemote.ExitCode -ne 0) {
         throw "Failed to prepare remote frontend upload directory."
@@ -88,6 +62,7 @@ try {
     if ($copyFrontend.ExitCode -ne 0) { throw "Failed to upload frontend artifacts." }
 
     $deployCommand = @"
+set -e
 sudo -n mkdir -p /opt/swedesclantracker/frontend
 sudo -n rsync -a --delete /tmp/swedesclantracker-frontend-upload/frontend/ /opt/swedesclantracker/frontend/
 sudo -n chown -R swedestracker:swedestracker /opt/swedesclantracker/frontend

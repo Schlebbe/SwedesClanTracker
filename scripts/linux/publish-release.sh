@@ -23,9 +23,6 @@ publish_project() {
     --output "$output_path"
 }
 
-publish_project "$api_project" "$output_root/api"
-publish_project "$worker_project" "$output_root/worker"
-
 echo "Building frontend -> $output_root/frontend"
 (
   cd "$frontend_dir"
@@ -35,7 +32,12 @@ echo "Building frontend -> $output_root/frontend"
     npm install
   fi
   npm run build
+  node scripts/assert-production-bundle.mjs dist
 )
+
+publish_project "$api_project" "$output_root/api"
+publish_project "$worker_project" "$output_root/worker"
+
 rm -rf "$output_root/frontend"
 mkdir -p "$output_root/frontend"
 cp -a "$frontend_dir/dist/." "$output_root/frontend/"

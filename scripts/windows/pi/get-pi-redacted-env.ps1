@@ -10,60 +10,73 @@ param(
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "pi-common.ps1")
 
-function Redact-Line {
-    param([string]$Line)
-
-    if ([string]::IsNullOrWhiteSpace($Line)) { return $Line }
-    if ($Line.TrimStart().StartsWith("#")) { return $Line }
-    if ($Line -notmatch "=") { return $Line }
-
-    $parts = $Line.Split("=", 2)
-    $key = $parts[0].Trim()
-    $value = $parts[1]
-
-    $sensitive = @(
-        "token",
-        "password",
-        "secret",
-        "connectionstrings__defaultconnection",
-        "apikey",
-        "privatekey",
-        "webhook"
-    )
-    $normalizedKey = $key.ToLowerInvariant()
-    foreach ($fragment in $sensitive) {
-        if ($normalizedKey.Contains($fragment)) {
-            return "$key=REDACTED"
-        }
-    }
-
-    return "$key=$value"
-}
-
 try {
     $HostOrIp = Resolve-PiHost -HostOrIp $HostOrIp
     $User = Resolve-PiUser -User $User
     $KeyPath = Resolve-PathWithPrompt -PathValue $KeyPath -PromptLabel "SSH private key path"
     $KnownHostsPath = Resolve-PathWithPrompt -PathValue $KnownHostsPath -PromptLabel "SSH known_hosts path"
 
-    $remoteCommand = "sudo -n sh -c 'echo ""### /etc/swedesclantracker/api.env""; cat /etc/swedesclantracker/api.env; echo; echo ""### /etc/swedesclantracker/worker.env""; cat /etc/swedesclantracker/worker.env'"
-
+    # Check assignment names on the Pi. No file contents, even unknown names
+    # or comments, should travel back over SSH.
+    $keys = @(
+        'ConnectionStrings__DefaultConnection'
+        'Auth__Username'
+        'Auth__Password'
+        'TempleOsrs__ApiKey'
+        'WiseOldMan__VerificationCode'
+        'DiscordBot__Enabled'
+        'DiscordBot__Token'
+        'DiscordBot__GuildId'
+        'DiscordBot__ChannelId'
+        'DiscordBot__AdminRoleId'
+        'DiscordBot__PetHiscoresChannelId'
+    )
+    $probe = @'
+BEGIN {
+    FS = "="
+    n = split(keys, labels, ",")
+    for (i = 1; i <= n; i++) allowed[tolower(labels[i])] = i
+}
+NF > 1 {
+    name = tolower($1)
+    gsub(/^[ \t]+|[ \t]+$/, "", name)
+    if (name in allowed) seen[FILENAME, allowed[name]] = 1
+}
+END {
+    for (f = 1; f <= 2; f++) {
+        printf "%s:", (f == 1 ? "api" : "worker")
+        for (i = 1; i <= n; i++) printf "%d", seen[ARGV[f], i]
+        print ""
+    }
+}
+'@
+    $payload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($probe.Replace("`r`n", "`n")))
+    $remoteCommand = "printf '%s' '$payload' | base64 -d | sudo -n awk -v keys=$($keys -join ',') -f - /etc/swedesclantracker/api.env /etc/swedesclantracker/worker.env"
     $result = Invoke-Ssh -HostOrIp $HostOrIp -User $User -KeyPath $KeyPath -KnownHostsPath $KnownHostsPath -RemoteCommand $remoteCommand
-    if ($result.ExitCode -ne 0) {
-        throw "Failed to read env files with sudo (exit $($result.ExitCode))."
+
+    # Invoke-Ssh merges stderr into stdout. Reject ErrorRecords before regex coercion.
+    $lines = @($result.Output)
+    if ($result.ExitCode -ne 0 -or $lines.Count -ne 2 -or
+        $lines[0] -isnot [string] -or $lines[1] -isnot [string] -or
+        $lines[0] -cnotmatch "^api:[01]{$($keys.Count)}$" -or
+        $lines[1] -cnotmatch "^worker:[01]{$($keys.Count)}$") {
+        throw 'Invalid presence response.'
     }
 
-    $redacted = @()
-    foreach ($line in $result.Output) {
-        $redacted += (Redact-Line -Line "$line")
+    foreach ($line in $lines) {
+        $service, $bits = $line -split ':'
+        Write-Host "### $service.env"
+        for ($i = 0; $i -lt $keys.Count; $i++) {
+            $status = if ($bits[$i] -eq '1') { 'present' } else { 'missing' }
+            Write-Host "$($keys[$i])=$status"
+        }
     }
-
-    $redacted | Out-Host
-    Write-OpResult -Success $true -Step "Redacted env snapshot" -Details "Printed sanitized api.env + worker.env values." -NextStep "Use for diagnostics only; never paste raw secrets."
+    Write-OpResult -Success $true -Step 'Pi env key check' -Details 'Presence only. Values and running service settings were not verified.'
     Pause-IfRequested -NoPause:$NoPause
 }
 catch {
-    Write-OpResult -Success $false -Step "Redacted env snapshot failed" -Details $_.Exception.Message -NextStep "Confirm sudo rights (NOPASSWD) and file paths."
+    # SSH errors can include arbitrary remote text. Never echo the exception.
+    Write-OpResult -Success $false -Step 'Pi env key check failed' -NextStep 'Check SSH, sudo access, awk and both file paths.'
     Pause-IfRequested -NoPause:$NoPause
     exit 1
 }

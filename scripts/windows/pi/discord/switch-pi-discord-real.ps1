@@ -13,7 +13,7 @@ try {
     }
 
     $target = "Discord profile 'real'"
-    $changeDescription = if ($NoRestart) { "Apply real Discord profile without restarting worker" } else { "Apply real Discord profile and restart worker" }
+    $changeDescription = if ($NoRestart) { "Apply real Discord profile without restarting worker" } else { "Apply real Discord profile and restart worker only if the file changes" }
     if (-not $PSCmdlet.ShouldProcess($target, $changeDescription)) {
         Write-Host "OK: Switch to real Discord profile canceled"
         Write-Host "Details: No changes made."
