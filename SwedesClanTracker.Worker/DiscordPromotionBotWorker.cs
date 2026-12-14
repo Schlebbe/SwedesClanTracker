@@ -544,7 +544,7 @@ public class DiscordPromotionBotWorker(
 
             // A merge can move a still-pending candidate, including while Discord
             // is accepting the card. Do not relabel an old render as the new owner's.
-            async Task<(int? PlayerId, bool Current)> ReadDeliveryAsync()
+            async Task<(int? PlayerId, bool Current)> ReadDeliveryAsync(CancellationToken token)
             {
                 var live = await db.PromotionCandidates.AsNoTracking().Where(x => x.Id == c.Id)
                     .Select(x => new
@@ -554,18 +554,20 @@ public class DiscordPromotionBotWorker(
                             x.Player.Username == c.PlayerName && x.Player.Status == c.PlayerStatus &&
                             x.Player.CurrentRank == c.CurrentRank && x.OldRank == c.OldRank && x.NewRank == c.NewRank &&
                             x.CandidateType == c.CandidateType && x.WomRoleAtEvaluation == c.WomRoleAtEvaluation
-                    }).SingleOrDefaultAsync(ct);
+                    }).SingleOrDefaultAsync(token);
                 return (live?.PlayerId, live?.Matches == true &&
-                    await PromotionPostSlotAvailableAsync(db, c.PlayerId, c.Id, postedEvent, ct));
+                    !await MergeReviewPolicy.BlocksPromotionAsync(db, c.PlayerId, c.PlayerName, token) &&
+                    await PromotionPostSlotAvailableAsync(db, c.PlayerId, c.Id, postedEvent, token));
             }
 
-            // A retry or rejected cleanup can outlive the lease. Don't create a
-            // fresh lease (or a duplicate card) every tick while the old one remains.
+            // A retry can outlive the lease. A definite denial is terminal: the
+            // unregistered card stays inert but must not hide a valid replacement.
             var discards = await db.LifecycleEvents.AsNoTracking()
                 .Where(x => x.EventType == "PROMOTION_DISCORD_DELETE_SCHEDULED" && x.Status != "DONE" &&
                     x.MetadataJson.Contains(StalePromotionDelivery))
-                .Select(x => x.MetadataJson).ToListAsync(ct);
-            if (discards.Any(json => LifecycleMetadataMatcher.TryGetStringProperty(json, "Extra", out var extra) &&
+                .Select(x => new { x.Status, x.MetadataJson }).ToListAsync(ct);
+            if (discards.Any(x => !(x.Status == "FAILED" && MetadataStringEquals(x.MetadataJson, "DeletionOutcome", "REJECTED")) &&
+                LifecycleMetadataMatcher.TryGetStringProperty(x.MetadataJson, "Extra", out var extra) &&
                 MetadataStringEquals(extra, "Reason", StalePromotionDelivery) &&
                 MetadataIntEquals(extra, "CandidateId", c.Id))) continue;
 
@@ -574,17 +576,19 @@ public class DiscordPromotionBotWorker(
             var sent = false;
             try
             {
-                if (!(await ReadDeliveryAsync()).Current) continue;
+                if (!(await ReadDeliveryAsync(ct)).Current) continue;
                 var msg = await channel.SendMessageAsync(embed: embed, components: builder);
                 sent = true;
 
-                // Only serialize the local finalization. Use the same player-first
-                // lock order as merges and decisions, never hold locks over Discord.
-                await using var tx = await ReviewCases.LockAsync(db, ct, c.PlayerId);
+                // Discord acknowledged the send. Keep its coordinates through a
+                // shutdown request, with a separate bounded local finalization.
+                // Match the decision lock order; never hold locks over Discord.
+                using var finish = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                await using var tx = await ReviewCases.LockAsync(db, finish.Token, c.PlayerId);
                 if (tx is not null)
                     await db.Database.ExecuteSqlAsync(
-                        $"""SELECT 1 FROM "PromotionCandidates" WHERE "Id" = {c.Id} FOR UPDATE""", ct);
-                var delivery = await ReadDeliveryAsync();
+                        $"""SELECT 1 FROM "PromotionCandidates" WHERE "Id" = {c.Id} FOR UPDATE""", finish.Token);
+                var delivery = await ReadDeliveryAsync(finish.Token);
                 if (delivery.Current)
                 {
                     db.LifecycleEvents.Add(new LifecycleEvent
@@ -607,14 +611,15 @@ public class DiscordPromotionBotWorker(
                     // A merge also transfers the lease. It identifies the original
                     // history even if sync has since removed the candidate entirely.
                     var ownerId = delivery.PlayerId ?? await db.LifecycleEvents.AsNoTracking()
-                        .Where(x => x.Id == lease.Id).Select(x => x.PlayerId).SingleAsync(ct);
+                        .Where(x => x.Id == lease.Id).Select(x => x.PlayerId).SingleAsync(finish.Token);
                     ScheduleChannelMessageDelete(db, ownerId, channel.Id, msg.Id, "PROMOTION_DISCORD_DELETE_SCHEDULED",
                         new { CandidateId = c.Id, Reason = StalePromotionDelivery }, _cleanupClock.GetUtcNow());
                 }
                 lease.Status = "DONE";
-                await db.SaveChangesAsync(ct);
-                if (tx is not null) await tx.CommitAsync(ct);
+                await db.SaveChangesAsync(finish.Token);
+                if (tx is not null) await tx.CommitAsync(finish.Token);
                 if (delivery.Current) RecordMessagePatched(msg.Id, renderFingerprint);
+                ct.ThrowIfCancellationRequested();
             }
             finally
             {
@@ -1017,7 +1022,7 @@ public class DiscordPromotionBotWorker(
         }
 
         if ((action is "approve" or "dismiss") &&
-            await FindOpenMergeForPromotionAsync(db, candidate.PlayerId, player.Username, CancellationToken.None) is not null)
+            await MergeReviewPolicy.BlocksPromotionAsync(db, candidate.PlayerId, player.Username, CancellationToken.None))
         {
             var postedEvent = await db.LifecycleEvents
                 .Where(x => x.EventType == "PROMOTION_DISCORD_POSTED")
@@ -1052,8 +1057,7 @@ public class DiscordPromotionBotWorker(
         var decisionCard = await FindPromotionPostedEventAsync(db, candidate.PlayerId, candidate.Id, component.Message.Id);
         if ((action is "approve" or "dismiss") &&
             (decisionCard is null || IsPromotionPostedSupersededByMerge(decisionCard) ||
-             !MetadataUlongEquals(decisionCard.MetadataJson, "DiscordMessageId", component.Message.Id) ||
-             (ExtractUlong(decisionCard.MetadataJson, "ChannelId") is { } channel && channel != component.Channel.Id)))
+             !MatchesPromotionCard(decisionCard, component, player.Username, allowLegacyChannel: true)))
         {
             await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
             return;
@@ -1694,6 +1698,17 @@ public class DiscordPromotionBotWorker(
             : $"{displayName} (@{user.Username})";
     }
 
+    private static bool MatchesPromotionCard(
+        LifecycleEvent post, SocketMessageComponent component, string username, bool allowLegacyChannel = false)
+    {
+        var metadata = ReadLifecycleMetadata(post.MetadataJson);
+        return MetadataUlongEquals(post.MetadataJson, "DiscordMessageId", component.Message.Id) &&
+            (allowLegacyChannel && !metadata.ContainsKey("ChannelId") ||
+                MetadataUlongEquals(post.MetadataJson, "ChannelId", component.Channel.Id)) &&
+            (!metadata.ContainsKey("PlayerName") ||
+                MetadataStringEquals(post.MetadataJson, "PlayerName", username, StringComparison.Ordinal));
+    }
+
     private async Task<LifecycleEvent?> FindPromotionPostedEventAsync(
         TrackerDbContext db,
         int playerId,
@@ -1935,7 +1950,8 @@ public class DiscordPromotionBotWorker(
         }
     }
 
-    private async Task UpdateComponentMessageAsync(SocketMessageComponent component, Embed embed)
+    private async Task UpdateComponentMessageAsync(
+        SocketMessageComponent component, Embed embed, MessageComponent? controls = null)
     {
         if (testHooks?.UpdateComponentMessageAsync is not null)
         {
@@ -1947,7 +1963,7 @@ public class DiscordPromotionBotWorker(
         {
             await userMessage.ModifyAsync(props =>
             {
-                props.Components = new ComponentBuilder().Build();
+                props.Components = controls ?? new ComponentBuilder().Build();
                 props.Embed = embed;
             });
         }
@@ -2897,6 +2913,41 @@ public class DiscordPromotionBotWorker(
             return;
         }
 
+        // A case version identifies the decision, not its delivery. A discarded
+        // send can have the same menu and version as a later replacement.
+        var postedEvents = await db.LifecycleEvents
+            .Where(x => x.PlayerId == candidate.PlayerId && x.EventType == "PROMOTION_DISCORD_POSTED")
+            .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
+            .ToListAsync();
+        var promotionPosted = postedEvents.FirstOrDefault(x => MetadataIntEquals(x.MetadataJson, "CandidateId", candidate.Id));
+        if (promotionPosted is null || !MatchesPromotionCard(promotionPosted, component, newPlayer.Username) ||
+            IsPromotionPostedSupersededByMerge(promotionPosted) != owner.MergeRequiredId.HasValue)
+        {
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
+            return;
+        }
+
+        // Re-selecting a previous identity is valid only on the current inline
+        // merge card, not on another superseded promotion or an old requeue.
+        LifecycleEvent? mergePosted = null;
+        if (owner.MergeRequiredId is { } mergeId)
+        {
+            var mergePosts = await db.LifecycleEvents
+                .Where(x => x.PlayerId == candidate.PlayerId && x.EventType == "MERGE_DISCORD_POSTED")
+                .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
+                .ToListAsync();
+            mergePosted = mergePosts.FirstOrDefault(x => MetadataIntEquals(x.MetadataJson, "RequiredEventId", mergeId));
+            if (!MetadataStringEquals(promotionPosted.MetadataJson, "InlineMergeCard", "true") ||
+                !MetadataIntEquals(promotionPosted.MetadataJson, "MergeActionRequiredEventId", mergeId) ||
+                mergePosted is null || WasRequeued(mergePosted) || !IsInlineMergePost(mergePosted) ||
+                !MatchesPromotionCard(mergePosted, component, newPlayer.Username) ||
+                !MetadataStringEquals(mergePosted.MetadataJson, "ReviewVersion", owner.Version, StringComparison.Ordinal))
+            {
+                await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
+                return;
+            }
+        }
+
         var now = DateTimeOffset.UtcNow;
         var metadata = JsonUtil.Serialize(new
         {
@@ -2953,32 +3004,16 @@ public class DiscordPromotionBotWorker(
             return;
         }
 
-        var postedEvents = await db.LifecycleEvents
-            .Where(x => x.EventType == "PROMOTION_DISCORD_POSTED")
-            .OrderByDescending(x => x.CreatedAt)
-            .ToListAsync();
-        var promotionPosted = postedEvents.FirstOrDefault(x =>
-            MetadataIntEquals(x.MetadataJson, "CandidateId", candidate.Id) &&
-            ExtractUlong(x.MetadataJson, "DiscordMessageId") == component.Message.Id);
-        if (promotionPosted is not null)
-        {
-            var promotionMetadata = ReadLifecycleMetadata(promotionPosted.MetadataJson);
-            promotionMetadata["SupersededByMerge"] = "true";
-            promotionMetadata["InlineMergeCard"] = "true";
-            promotionMetadata["SuggestedPrevious"] = previousPlayer.Username;
-            promotionMetadata["PreviousPlayerId"] = previousPlayer.Id.ToString(CultureInfo.InvariantCulture);
-            promotionMetadata["MergeActionRequiredEventId"] = requiredEvent.Id.ToString(CultureInfo.InvariantCulture);
-            promotionMetadata["SupersededAt"] = now.ToString("O", CultureInfo.InvariantCulture);
-            promotionPosted.MetadataJson = JsonUtil.Serialize(promotionMetadata);
-        }
+        var promotionMetadata = ReadLifecycleMetadata(promotionPosted.MetadataJson);
+        promotionMetadata["SupersededByMerge"] = "true";
+        promotionMetadata["InlineMergeCard"] = "true";
+        promotionMetadata["SuggestedPrevious"] = previousPlayer.Username;
+        promotionMetadata["PreviousPlayerId"] = previousPlayer.Id.ToString(CultureInfo.InvariantCulture);
+        promotionMetadata["MergeActionRequiredEventId"] = requiredEvent.Id.ToString(CultureInfo.InvariantCulture);
+        promotionMetadata["SupersededAt"] = now.ToString("O", CultureInfo.InvariantCulture);
+        promotionPosted.MetadataJson = JsonUtil.Serialize(promotionMetadata);
 
-        var mergePosts = await db.LifecycleEvents
-            .Where(x => x.PlayerId == newPlayer.Id && x.EventType == "MERGE_DISCORD_POSTED")
-            .OrderByDescending(x => x.CreatedAt)
-            .ToListAsync();
-        var mergePosted = mergePosts.FirstOrDefault(x =>
-            MetadataIntEquals(x.MetadataJson, "RequiredEventId", requiredEvent.Id) &&
-            MetadataUlongEquals(x.MetadataJson, "DiscordMessageId", component.Message.Id));
+
         string PostedMetadata(string? version) => JsonUtil.Serialize(new
         {
             RequiredEventId = requiredEvent.Id,
@@ -3017,16 +3052,10 @@ public class DiscordPromotionBotWorker(
             maxOptions: 24,
             CancellationToken.None);
 
-        await component.Message.ModifyAsync(props =>
-        {
-            props.Embed = BuildPromotionRenameReviewEmbed(
-                newPlayer.Username,
-                previousPlayer.Username,
-                newPlayer.CurrentRank,
-                newPlayer.EligibleRank,
-                component.User.Username);
-            props.Components = BuildInlineMergeReviewComponents(newPlayer.Id, candidate.Id, inlineRenameCandidates, refreshed, review.Version);
-        });
+        await UpdateComponentMessageAsync(component,
+            BuildPromotionRenameReviewEmbed(newPlayer.Username, previousPlayer.Username,
+                newPlayer.CurrentRank, newPlayer.EligibleRank, component.User.Username),
+            BuildInlineMergeReviewComponents(newPlayer.Id, candidate.Id, inlineRenameCandidates, refreshed, review.Version));
         // A failed Discord edit must remain eligible for the regular refresh.
         mergePosted.MetadataJson = PostedMetadata(review.Version);
         await db.SaveChangesAsync();
@@ -8344,20 +8373,6 @@ public class DiscordPromotionBotWorker(
                 x.SuggestedPreviousUsername,
                 normalizedUsername,
                 StringComparison.OrdinalIgnoreCase));
-    }
-
-    private static async Task<LifecycleEvent?> FindOpenMergeForPromotionAsync(
-        TrackerDbContext db,
-        int playerId,
-        string username,
-        CancellationToken ct)
-    {
-        var openMergeEvents = await db.LifecycleEvents
-            .Where(x => x.EventType == "MERGE_ACTION_REQUIRED" && x.Status == "OPEN")
-            .OrderBy(x => x.CreatedAt)
-            .ToListAsync(ct);
-
-        return openMergeEvents.FirstOrDefault(x => MergeReviewPolicy.RelatesToPromotion(x, playerId, username));
     }
 
     private async Task CloseOpenTempleNameChangeForMergeAsync(

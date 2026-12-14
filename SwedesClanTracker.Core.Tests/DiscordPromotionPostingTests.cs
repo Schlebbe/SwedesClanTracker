@@ -13,6 +13,9 @@ public sealed partial class DiscordMissingActionBehaviorTests
 {
     [Theory]
     [InlineData("manual")]
+    [InlineData("cancel-merge")]
+    [InlineData("cancel-current")]
+    [InlineData("rejected")]
     [InlineData("confirm")]
     [InlineData("reassign")]
     [InlineData("dismiss-on-merge")]
@@ -20,6 +23,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
     [InlineData("deleted")]
     [InlineData("renamed")]
     [InlineData("retargeted")]
+    [InlineData("suggested")]
     [InlineData("other-post")]
     [InlineData("send-failed")]
     public async Task Promotion_delivery_rechecks_the_exact_card_after_send(string scenario)
@@ -82,12 +86,13 @@ public sealed partial class DiscordMissingActionBehaviorTests
         Task Post() => Step("PostPendingPromotionCandidates");
         Task<List<LifecycleEvent>> Rows(string type) =>
             writer.LifecycleEvents.AsNoTracking().Where(x => x.EventType == type).ToListAsync();
-        var sending = Post();
+        using var shutdown = new CancellationTokenSource();
+        var sending = InvokePrivateAsync(worker, "PostPendingPromotionCandidates", shutdown.Token);
         await Task.WhenAny(sending, sent.Started.Task).WaitAsync(TimeSpan.FromSeconds(10));
         if (sending.IsCompleted) await sending;
         Assert.False(sending.IsCompleted);
 
-        if (scenario is "manual" or "confirm" or "reassign" or "dismiss-on-merge")
+        if (scenario is "manual" or "cancel-merge" or "confirm" or "reassign" or "dismiss-on-merge")
         {
             if (scenario is "confirm" or "reassign")
             {
@@ -116,7 +121,13 @@ public sealed partial class DiscordMissingActionBehaviorTests
             if (scenario == "approved") candidate.Status = PromotionStatus.APPROVED;
             if (scenario == "deleted") writer.Remove(candidate);
             if (scenario == "renamed") incoming.Username = "Changed";
-            if (scenario == "retargeted") candidate.NewRank = "Captain";
+            if (scenario is "retargeted" or "rejected") candidate.NewRank = "Captain";
+            if (scenario == "suggested")
+                writer.Add(new LifecycleEvent
+                {
+                    PlayerId = previous.Id, EventType = "MERGE_SUGGESTED",
+                    MetadataJson = JsonUtil.Serialize(new { SuggestedPreviousPlayerId = incoming.Id })
+                });
             if (scenario == "other-post")
                 writer.Add(new LifecycleEvent
                 {
@@ -134,8 +145,23 @@ public sealed partial class DiscordMissingActionBehaviorTests
         }
         else
         {
+            if (scenario.StartsWith("cancel-")) shutdown.Cancel();
             sent.Send.SetResult((IUserMessage)sent.State.Message!);
-            await sending;
+            if (shutdown.IsCancellationRequested)
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => sending);
+            else await sending;
+
+            if (scenario == "cancel-current")
+            {
+                var saved = Assert.Single(await Rows("PROMOTION_DISCORD_POSTED"));
+                Assert.Equal(incoming.Id, saved.PlayerId);
+                Assert.Equal(900UL, ExtractMetadataUlong(saved.MetadataJson, "DiscordMessageId"));
+                Assert.Equal("DONE", Assert.Single(await Rows("DISCORD_POST_LEASE")).Status);
+                Assert.Empty(await Rows("PROMOTION_DISCORD_DELETE_SCHEDULED"));
+                await Post();
+                Assert.Equal(1, sent.State.SendCalls);
+                return;
+            }
             Assert.DoesNotContain(await Rows("PROMOTION_DISCORD_POSTED"), row =>
                 ExtractMetadataUlong(row.MetadataJson, "DiscordMessageId") == 900);
             var cleanup = Assert.Single(await Rows("PROMOTION_DISCORD_DELETE_SCHEDULED"));
@@ -148,7 +174,14 @@ public sealed partial class DiscordMissingActionBehaviorTests
             {
                 foreach (var button in ReadMessageButtons(sent.State.Message!).Take(2))
                     await InvokeHandlerAsync(worker, "ProcessButtonActionAsync", CreateComponent(), button.CustomId.Split(':'));
-                Assert.Equal(new[] { ReviewCases.Stale, ReviewCases.Stale }, responses);
+                if (scenario == "suggested")
+                {
+                    Assert.Equal(2, responses.Count);
+                    Assert.All(responses, x => Assert.Contains("rename review", x));
+                    (await writer.LifecycleEvents.SingleAsync(x => x.EventType == "MERGE_SUGGESTED")).Status = "DONE";
+                    await writer.SaveChangesAsync();
+                }
+                else Assert.Equal(new[] { ReviewCases.Stale, ReviewCases.Stale }, responses);
                 Assert.Empty(await Rows("PROMOTION_DISCORD_ACTION_APPLIED"));
             }
 
@@ -162,14 +195,19 @@ public sealed partial class DiscordMissingActionBehaviorTests
             Assert.Equal(1, sent.State.SendCalls);
             Assert.Single(await Rows("DISCORD_POST_LEASE"));
             clock.Now = clock.Now.AddMinutes(2);
-            sent.DeleteFailure = scenario == "manual"
-                ? new Discord.Net.HttpException(HttpStatusCode.NotFound, null!, DiscordErrorCode.UnknownMessage) : null;
+            sent.DeleteFailure = scenario switch
+            {
+                "manual" => new Discord.Net.HttpException(HttpStatusCode.NotFound, null!, DiscordErrorCode.UnknownMessage),
+                "rejected" => new Discord.Net.HttpException(HttpStatusCode.Forbidden, null!, DiscordErrorCode.MissingPermissions),
+                _ => null
+            };
             await Step("ProcessScheduledDeletes");
             await Step("ProcessScheduledDeletes");
             Assert.Equal(new ulong[] { 900, 900 }, sent.Deletes);
             var completed = Assert.Single(await Rows("PROMOTION_DISCORD_DELETE_SCHEDULED"));
-            Assert.Equal("DONE", completed.Status);
-            Assert.Contains(scenario == "manual" ? "NOT_FOUND" : "DELETED", completed.MetadataJson);
+            Assert.Equal(scenario == "rejected" ? "FAILED" : "DONE", completed.Status);
+            Assert.Contains(scenario switch { "manual" => "NOT_FOUND", "rejected" => "REJECTED", _ => "DELETED" },
+                completed.MetadataJson);
         }
 
         var next = new FakeMessageState();
@@ -203,8 +241,94 @@ public sealed partial class DiscordMissingActionBehaviorTests
             Assert.Equal(approve ? PromotionStatus.APPROVED : PromotionStatus.DISMISSED,
                 (await writer.PromotionCandidates.AsNoTracking().SingleAsync()).Status);
         }
+        if (scenario == "rejected")
+        {
+            // The old send's controls still exist, with the same case version.
+            responses.Clear();
+            foreach (var button in ReadMessageButtons(sent.State.Message!).Take(2))
+                await InvokeHandlerAsync(worker, "ProcessButtonActionAsync", CreateComponent(), button.CustomId.Split(':'));
+            var menu = Assert.Single(ReadMessageButtons(sent.State.Message!),
+                x => x.CustomId.StartsWith("promo:rename-select:")).CustomId;
+            var option = $"{previous.Id}:{await VersionAsync(writer, previous.Id)}";
+            await InvokePrivateAsync(worker, "HandlePromotionRenameSelectAsync", RenameChoice(option, 900), menu);
+            Assert.Equal(new[] { ReviewCases.Stale, ReviewCases.Stale, ReviewCases.Stale }, responses);
+            Assert.Empty(await Rows("PROMOTION_DISCORD_ACTION_APPLIED"));
+            Assert.Empty(await Rows("MERGE_ACTION_REQUIRED"));
+            Assert.Equal(PlayerStatus.ACTIVE, (await writer.Players.AsNoTracking().SingleAsync(p => p.Id == incoming.Id)).Status);
+
+            var alternate = new Player { Username = "Alternate", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+            writer.Add(alternate);
+            await writer.SaveChangesAsync();
+            await InvokePrivateAsync(worker, "HandlePromotionRenameSelectAsync", RenameChoice(option, 901), menu);
+            Assert.Equal(1, handled);
+            var first = Assert.Single(await Rows("MERGE_ACTION_REQUIRED"));
+            Assert.True(LifecycleMetadataMatcher.HasIntProperty(first.MetadataJson, "PreviousPlayerId", previous.Id));
+
+            var inline = $"promo:rename-select:{candidate.Id}:{await VersionAsync(writer, incoming.Id)}";
+            var change = $"{alternate.Id}:{await VersionAsync(writer, alternate.Id)}";
+            workerDb.ChangeTracker.Clear();
+            await InvokePrivateAsync(worker, "HandlePromotionRenameSelectAsync", RenameChoice(change, 901), inline);
+            Assert.Equal(2, handled);
+            var selected = Assert.Single(await Rows("MERGE_ACTION_REQUIRED"));
+            Assert.Equal(first.Id, selected.Id);
+            Assert.True(LifecycleMetadataMatcher.HasIntProperty(selected.MetadataJson, "PreviousPlayerId", alternate.Id));
+            Assert.Equal(901UL, ExtractMetadataUlong(Assert.Single(await Rows("MERGE_DISCORD_POSTED")).MetadataJson,
+                "DiscordMessageId"));
+        }
         Assert.All(await Rows("DISCORD_POST_LEASE"), x => Assert.Equal("DONE", x.Status));
         Assert.Equal(0, http.RequestCount);
+    }
+
+    private static object RenameChoice(string value, ulong messageId)
+    {
+        var component = CreateComponent(messageId);
+        var data = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Discord.WebSocket.SocketMessageComponentData));
+        SetField(data, "<Values>k__BackingField", new[] { value });
+        SetField(component, "<Data>k__BackingField", data);
+        return component;
+    }
+
+    [Theory]
+    [InlineData("Other", 321)]
+    [InlineData("Fresh", 777)]
+    public async Task Promotion_delivery_rejects_an_explicit_name_or_channel_mismatch(string rendered, int channel)
+    {
+        await using var db = CreateDbContext();
+        var owner = new Player { Username = "Fresh", Status = PlayerStatus.ACTIVE, EligibleRank = "Commander" };
+        owner.Snapshots.Add(new PlayerSnapshot { TotalLevel = 2200, Timestamp = DateTimeOffset.UtcNow });
+        var previous = new Player { Username = "Previous", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        var candidate = new PromotionCandidate
+        {
+            Player = owner, OldRank = "Brassican", NewRank = "Commander", WomRoleAtEvaluation = "Commander",
+            CandidateType = PromotionCandidateType.wom_already_at_new_rank
+        };
+        db.AddRange(candidate, previous);
+        await db.SaveChangesAsync();
+        db.Add(new LifecycleEvent
+        {
+            PlayerId = owner.Id, EventType = "PROMOTION_DISCORD_POSTED", Status = "DONE",
+            MetadataJson = JsonUtil.Serialize(new { CandidateId = candidate.Id, PlayerName = rendered, ChannelId = channel, DiscordMessageId = 900 })
+        });
+        await db.SaveChangesAsync();
+        await using var provider = new ServiceCollection()
+            .AddSingleton(db)
+            .AddSingleton<IPromotionApprovalService>(new PromotionApprovalService(db, new FakeWiseOldManClient()))
+            .BuildServiceProvider();
+        var responses = new List<string>();
+        var worker = CreateWorker(provider, new RecordingHttpClientFactory(), new DiscordPromotionBotWorkerTestHooks
+        {
+            RespondToComponentAsync = (_, text, _) => { responses.Add(text); return Task.CompletedTask; },
+            UpdateComponentMessageAsync = (_, _) => throw new InvalidOperationException("Unexpected Discord edit")
+        });
+        foreach (var action in new[] { "approve", "dismiss" })
+            await InvokeHandlerAsync(worker, "ProcessButtonActionAsync", CreateComponent(), ["promo", action, candidate.Id.ToString()]);
+        var choice = RenameChoice($"{previous.Id}:{await VersionAsync(db, previous.Id)}", 900);
+        await InvokePrivateAsync(worker, "HandlePromotionRenameSelectAsync", choice,
+            $"promo:rename-select:{candidate.Id}:{await VersionAsync(db, owner.Id)}");
+        Assert.Equal(new[] { ReviewCases.Stale, ReviewCases.Stale, ReviewCases.Stale }, responses);
+        Assert.Equal(PromotionStatus.PENDING, candidate.Status);
+        Assert.Equal(PlayerStatus.ACTIVE, owner.Status);
+        Assert.Single(await db.LifecycleEvents.ToListAsync());
     }
 
     private sealed class PromotionClock : TimeProvider
