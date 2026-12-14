@@ -100,9 +100,9 @@ public sealed partial class DiscordMissingActionBehaviorTests
     [InlineData("add", "temple-invalid", 3, 0, false, "request accepted; membership could not be verified", "request accepted")]
     [InlineData("add", "wom-unavailable", 2, 1, false, "request accepted", "request failed (HTTP 503); membership could not be verified")]
     [InlineData("add", "wom-present", 3, 1, true, "request accepted; roster confirms membership", "request failed (HTTP 503); roster confirms membership")]
-    [InlineData("remove", "disabled", 0, 0, true, "not requested; membership not checked", "skipped (not configured); membership not checked")]
-    [InlineData("remove", "temple-remove", 2, 0, true, "request accepted; roster confirms absence", "not requested; membership not checked")]
-    [InlineData("remove", "wom-absent", 1, 1, true, "not requested; membership not checked", "request failed (HTTP 503); roster confirms absence")]
+    [InlineData("remove", "disabled", 1, 0, true, "not requested; roster confirms absence", "skipped (not configured); membership not checked")]
+    [InlineData("remove", "temple-remove", 2, 1, true, "request accepted; roster confirms absence", "not requested; roster confirms absence")]
+    [InlineData("remove", "wom-absent", 2, 1, true, "not requested; roster confirms absence", "request failed (HTTP 503); roster confirms absence")]
     [InlineData("reinstate", "disabled", 0, 1, true, "not requested; membership not checked", "skipped (not configured); roster confirms membership")]
     [InlineData("reinstate", "wom-absent", 1, 1, false, "not requested", "request failed (HTTP 503); roster confirms absence")]
     public async Task Missing_Discord_outcomes_report_each_request_and_only_observed_membership(
@@ -122,7 +122,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         await db.SaveChangesAsync();
         var wom = new FakeWiseOldManClient(new Dictionary<string, string?>
         {
-            [player.Username] = scenario == "wom-absent" ? null : "member"
+            [player.Username] = scenario is "wom-absent" or "temple-remove" ? null : "member"
         });
         var freshReads = 0;
         wom.DuringRoleRead = _ =>
@@ -133,7 +133,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         };
         var http = new RecordingHttpClientFactory([player.Username])
         {
-            RosterJson = scenario switch { "temple-absent" or "temple-remove" => "[]", "temple-invalid" => "private-response", _ => null },
+            RosterJson = action == "remove" ? "[]" : scenario switch { "temple-absent" => "[]", "temple-invalid" => "private-response", _ => null },
             StatusFor = request => request.Method != HttpMethod.Get &&
                 (request.RequestUri!.Host == "api.wiseoldman.net" ? scenario.StartsWith("wom-") : scenario == "temple-failed")
                     ? HttpStatusCode.ServiceUnavailable
@@ -188,7 +188,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         Assert.DoesNotContain("private-response", result.MetadataJson);
         using var metadata = JsonDocument.Parse(result.MetadataJson);
         var providers = metadata.RootElement.GetProperty("Providers");
-        Assert.Equal(action == "add" ? "Present" : scenario == "temple-remove" ? "Absent" : "NotChecked",
+        Assert.Equal(action == "add" ? "Present" : action == "remove" ? "Absent" : "NotChecked",
             providers.GetProperty("Temple").GetProperty("Membership").GetString());
         Assert.Equal(scenario switch
             {

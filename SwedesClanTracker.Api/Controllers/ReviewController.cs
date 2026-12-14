@@ -190,28 +190,49 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
     [HttpPost("players/{id:int}/temple-missing/remove-db")]
     public async Task<IActionResult> RemoveFromDb(int id, CancellationToken ct, [FromQuery] string? reviewVersion = null)
     {
-        await using var tx = await ReviewCases.LockAsync(db, ct, id);
         var cases = await ReviewCases.ReadAsync(db, ct);
         var review = cases.Get(id);
-        var p = await db.Players.FirstOrDefaultAsync(x => x.Id == id, ct);
-        if (p is null) return NotFound();
+        if (review is null && !await db.Players.AnyAsync(x => x.Id == id, ct)) return NotFound();
         if (review is null || !review.Matches(reviewVersion) || cases.IsControlled(review.Player) ||
-            p.Username != review.Player.Username || p.Status != review.Player.Status ||
-            !review.IsMissing || !review.TempleRequiredId.HasValue)
+            cases.IsAmbiguous(review.Player.Username) || !review.IsMissing || !review.TempleRequiredId.HasValue)
             return Conflict(ReviewCases.Stale);
+
+        // A pending card is not evidence that Temple still omits this member.
+        // Do the read before locking, even when WOM writes are disabled.
+        var providers = new MissingProviderOutcomes();
+        var client = httpClientFactory.CreateClient();
+        bool? present;
+        try
+        {
+            var members = await TempleRoster.FetchNormalizedAsync(client, TempleRoster.GetGroupId(config), ct);
+            present = members.Contains(UsernameRules.NormalizeUsername(review.Player.Username));
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested &&
+            ex is HttpRequestException or OperationCanceledException or InvalidOperationException or JsonException)
+        {
+            present = null;
+        }
+        providers.Temple = providers.Temple.WithMembership(present);
+        if (present is not false) return Conflict(NotApplied(providers, MissingReviewLifecycle.RemovalBlocked));
+
+        await using var tx = await ReviewCases.LockAsync(db, ct, id);
+        var p = await db.Players.FirstOrDefaultAsync(x => x.Id == id, ct);
+        if (p is null || p.Username != review.Player.Username || p.Status != review.Player.Status ||
+            !await MissingReviewLifecycle.IsRemovalCurrentAsync(db, review, ct))
+            return Conflict(NotApplied(providers, ReviewCases.ChangedDuringRequest));
+
         var womGroupId = config.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
         var womVerificationCode = config["WiseOldMan:VerificationCode"] ?? "";
-        var providers = new MissingProviderOutcomes();
         if (womGroupId > 0 && !string.IsNullOrWhiteSpace(womVerificationCode))
         {
-            var client = httpClientFactory.CreateClient();
             providers.Wom = await ChangeWomMembershipAsync(client, p.Username, womGroupId, womVerificationCode, add: false, ct);
             if (providers.Wom.Request != MissingWrite.Accepted && providers.Wom.Membership != MissingMembership.Absent)
                 return ProviderFailure(providers);
         }
         else providers.Wom = new(MissingWrite.SkippedUnconfigured);
 
-        if (!await review.IsCurrentAsync(db, ct)) return Conflict(NotApplied(providers, ReviewCases.ChangedDuringRequest));
+        if (!await MissingReviewLifecycle.IsRemovalCurrentAsync(db, review, ct))
+            return Conflict(NotApplied(providers, ReviewCases.ChangedDuringRequest));
         QueueTempleMissingDiscordUpdate(review, "remove", providers);
 
         // Keep the player row, snapshots, and lifecycle evidence as a tombstone.

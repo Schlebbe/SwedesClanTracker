@@ -223,6 +223,93 @@ public sealed class HttpHostContractTests
             e.EventType == "PROMOTION_DISCORD_ACTION_APPLIED"));
     }
 
+    [PostgresFact]
+    public async Task Authenticated_removal_checks_Temple_before_locking_and_rejects_a_replaced_episode()
+    {
+        await using var cluster = new DisposablePostgres();
+        await cluster.StartAsync();
+        await using var session = await cluster.OpenAsync();
+        await using var admin = await cluster.OpenAsync();
+        var credentials = Credentials();
+        var settings = AuthSettings(credentials);
+        settings["WiseOldMan:GroupId"] = "1";
+        settings["WiseOldMan:VerificationCode"] = "fake";
+        var builder = IsolatedBuilder(settings);
+        var options = new DbContextOptionsBuilder<TrackerDbContext>().UseNpgsql(session.Database.GetDbConnection()).Options;
+        builder.Services.AddScoped(_ => new TrackerDbContext(options));
+        var providers = new ReviewControllerTests.FakeHttp { TempleJson = """["test_player"]""" };
+        builder.Services.RemoveAll<IHttpClientFactory>().AddSingleton<IHttpClientFactory>(providers);
+        await using var app = builder.Build();
+        Program.ConfigureApp(app);
+
+        var player = new Player { Username = "Test Player", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        admin.Add(player);
+        await admin.SaveChangesAsync();
+        LifecycleEvent Signal() => new()
+        {
+            PlayerId = player.Id, EventType = "TEMPLE_MISSING_ACTION_REQUIRED",
+            MetadataJson = JsonUtil.Serialize(new { player.Username }), CreatedAt = DateTimeOffset.UtcNow
+        };
+        var first = Signal();
+        admin.AddRange(first, new PromotionCandidate { PlayerId = player.Id });
+        await admin.SaveChangesAsync();
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await app.StartAsync(timeout.Token);
+        try
+        {
+            var address = new Uri(Assert.Single(app.Urls));
+            Assert.Equal("127.0.0.1", address.Host);
+            using var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
+                { BaseAddress = address, Timeout = TimeSpan.FromSeconds(15) };
+            using var login = await client.PostAsJsonAsync("/api/auth/login", credentials);
+            Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+            async Task<string> RemovalUrl()
+            {
+                var queue = await client.GetFromJsonAsync<JsonElement>("/api/review/queue");
+                var version = Assert.Single(queue.EnumerateArray()).GetProperty("reviewVersion").GetString();
+                return $"/api/review/players/{player.Id}/temple-missing/remove-db?reviewVersion={version}";
+            }
+            var url = await RemovalUrl();
+            using var caughtUp = await client.PostAsync(url, null);
+            Assert.Equal(HttpStatusCode.Conflict, caughtUp.StatusCode);
+            Assert.Empty(providers.WomMethods);
+
+            providers.TempleJson = "[]";
+            providers.DuringRequest = async () =>
+            {
+                // Both records must be writable from another session while the roster is in flight.
+                await using var tx = await admin.Database.BeginTransactionAsync();
+                await admin.Database.ExecuteSqlInterpolatedAsync($"""SELECT "Id" FROM "Players" WHERE "Id" = {player.Id} FOR UPDATE NOWAIT""");
+                await admin.Database.ExecuteSqlInterpolatedAsync($"""SELECT "Id" FROM "LifecycleEvents" WHERE "Id" = {first.Id} FOR UPDATE NOWAIT""");
+                first.Status = "DONE";
+                admin.Add(Signal());
+                await admin.SaveChangesAsync();
+                await tx.CommitAsync();
+            };
+            using var replaced = await client.PostAsync(url, null);
+            Assert.Equal(HttpStatusCode.Conflict, replaced.StatusCode);
+            Assert.Empty(providers.WomMethods);
+            Assert.Equal(PlayerStatus.MISSING_PENDING_REVIEW, (await admin.Players.AsNoTracking().SingleAsync()).Status);
+            Assert.Equal(PromotionStatus.PENDING, (await admin.PromotionCandidates.AsNoTracking().SingleAsync()).Status);
+            Assert.False(await admin.LifecycleEvents.AnyAsync(e => e.EventType.EndsWith("_APPLIED")));
+
+            providers.DuringRequest = null;
+            var fresh = await RemovalUrl();
+            Assert.NotEqual(url, fresh);
+            using var removed = await client.PostAsync(fresh, null);
+            Assert.Equal(HttpStatusCode.OK, removed.StatusCode);
+            Assert.Equal(HttpMethod.Delete, Assert.Single(providers.WomMethods));
+            Assert.Equal(PlayerStatus.REMOVED_CONFIRMED, (await admin.Players.AsNoTracking().SingleAsync()).Status);
+            Assert.Equal(PromotionStatus.DISMISSED, (await admin.PromotionCandidates.AsNoTracking().SingleAsync()).Status);
+        }
+        finally
+        {
+            using var shutdown = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await app.StopAsync(shutdown.Token);
+        }
+    }
+
     private static async Task AssertManualPetsAsync(HttpClient client, TrackerDbContext db, int playerId)
     {
         using var missing = await client.PostAsJsonAsync(ManualPets(int.MaxValue), new { count = 10 });

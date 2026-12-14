@@ -54,13 +54,16 @@ public sealed class RemovalHistoryTests
         db.AddRange(snapshot, original, new PromotionCandidate { PlayerId = id });
         await db.SaveChangesAsync();
 
-        // WOM is not configured in this fixture. No HTTP client or merge service is available.
-        var controller = new ReviewController(db, new ConfigurationBuilder().Build(), null!, null!)
+        // A fresh empty Temple roster confirms the origin, but WOM writes are not configured.
+        var http = new ReviewControllerTests.FakeHttp();
+        var controller = new ReviewController(db, new ConfigurationBuilder().Build(), http, null!)
         {
             ControllerContext = new() { HttpContext = new DefaultHttpContext() }
         };
         var version = (await ReviewCases.ReadAsync(db, default)).Get(id)!.Version;
         Assert.IsType<OkObjectResult>(await controller.RemoveFromDb(id, default, version));
+        Assert.Equal("?id=449", http.TempleReadQuery);
+        Assert.Empty(http.WomMethods);
         await AssertHistoryAsync(PlayerStatus.REMOVED_CONFIRMED);
 
         var removedVersion = (await ReviewCases.ReadAsync(db, default)).Get(id)!.Version;

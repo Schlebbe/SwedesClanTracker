@@ -191,7 +191,8 @@ public sealed partial class DiscordMissingActionBehaviorTests
         });
         await db.SaveChangesAsync();
         var http = new RecordingHttpClientFactory { RosterJson = json };
-        await using var provider = BuildProvider(db, new FakeWiseOldManClient());
+        await using var provider = BuildProvider(db,
+            new FakeWiseOldManClient(new Dictionary<string, string?> { [player.Username] = null }));
         var updates = 0;
         var responses = new List<string>();
         var worker = CreateWorker(
@@ -1087,10 +1088,12 @@ public sealed partial class DiscordMissingActionBehaviorTests
         };
         db.Add(missing);
         await db.SaveChangesAsync();
+        var calls = 0;
         var http = new RecordingHttpClientFactory
         {
             DuringRequest = async () =>
             {
+                if (++calls == 1) return; // The Temple origin read precedes the WOM deletion.
                 await using var other = new TrackerDbContext(options);
                 other.Add(new LifecycleEvent
                 {
@@ -1107,7 +1110,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         });
         await InvokeHandlerAsync(worker, "HandleMissingTempleButtonAsync", CreateComponent(),
             ["missing", "remove", player.Id.ToString(), await VersionAsync(db, player.Id)]);
-        Assert.Equal(1, http.RequestCount);
+        Assert.Equal(new[] { HttpMethod.Get, HttpMethod.Delete }, http.Methods);
         var conflict = Assert.Single(responses);
         Assert.StartsWith(ReviewCases.ChangedDuringRequest, conflict);
         Assert.Contains("Wise Old Man: request accepted; membership not checked", conflict);
@@ -1978,8 +1981,9 @@ public sealed partial class DiscordMissingActionBehaviorTests
     private sealed class RecordingHttpClientFactory : IHttpClientFactory
     {
         private readonly IReadOnlyCollection<string> templeRoster;
-        public string? RosterJson { get; init; }
-        public Func<HttpRequestMessage, HttpStatusCode>? StatusFor { get; init; }
+        public string? RosterJson { get; set; }
+        public List<HttpMethod> Methods { get; } = [];
+        public Func<HttpRequestMessage, HttpStatusCode>? StatusFor { get; set; }
 
         public RecordingHttpClientFactory(IEnumerable<string>? templeRoster = null)
         {
@@ -1996,6 +2000,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
             protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
             {
                 owner.RequestCount++;
+                owner.Methods.Add(request.Method);
                 if (owner.DuringRequest is not null) await owner.DuringRequest();
                 var response = new HttpResponseMessage(owner.StatusFor?.Invoke(request) ?? HttpStatusCode.OK)
                 {
@@ -2028,8 +2033,9 @@ public sealed partial class DiscordMissingActionBehaviorTests
             return roles.TryGetValue(username, out var role) ? role : "member";
         }
 
+        public Func<string, Task<string?>>? FreshRoleRead { get; init; }
         public Task<string?> GetMemberRoleFreshAsync(string username, CancellationToken ct) =>
-            GetMemberRoleAsync(username, ct);
+            FreshRoleRead?.Invoke(username) ?? GetMemberRoleAsync(username, ct);
 
         public Task<IReadOnlyDictionary<string, string>> GetMemberRolesAsync(CancellationToken ct) =>
             Task.FromResult<IReadOnlyDictionary<string, string>>(

@@ -120,6 +120,18 @@ validation and stale-version errors retain their prior responses. Check the
 rosters before retrying: a rejected local decision can follow a successful
 external write. No automatic replay is performed.
 
+A missing-card removal first checks the provider that reported the absence.
+A Temple-missing review (web or Discord) needs a fresh, complete Temple roster
+without the player before deleting from WOM or saving a tombstone. A WOM-missing
+Discord review needs a fresh WOM absence before removing from Temple. An
+unavailable or malformed roster is not an empty one. If the member has returned
+or absence is unconfirmed, no removal is attempted and the review stays open
+(web: **409**, `NOT_APPLIED`). Refresh the review after the next scan. The
+origin check is recorded as membership evidence, not as a write request.
+The worker also rechecks the exact episode under lock before automatically
+reactivating a returned member or repairing a missing card. Neither a newer
+episode nor an intervening operator decision can be resolved by that old check.
+
 The existing rules differ by origin. Web add accepts a Temple 2xx without
 checking its roster, stops on Temple failure, and skips unconfigured WOM writes.
 Discord may attempt WOM even after Temple failure and requires a fresh Temple

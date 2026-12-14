@@ -4,6 +4,18 @@ namespace SwedesClanTracker.Core;
 
 public static class MissingReviewLifecycle
 {
+    public const string RemovalBlocked =
+        "The original absence is not confirmed. No removal was attempted. Check the rosters and refresh the review.";
+
+    // A provider operates on a normalized name, not a local ID. A second owner
+    // of that name does not change the original player's version.
+    public static async Task<bool> IsRemovalCurrentAsync(TrackerDbContext db, ReviewCase review, CancellationToken ct)
+    {
+        var current = await ReviewCases.ReadAsync(db, ct);
+        return review.IsMissing && current.Find(review.Player.Username) == review.Player &&
+            review.Matches(current.Get(review.Player.Id)?.Version) && !current.IsControlled(review.Player);
+    }
+
     private static readonly string[] PairEventTypes =
     [
         "MISSING_IN_ROSTER",

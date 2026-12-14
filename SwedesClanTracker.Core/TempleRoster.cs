@@ -20,6 +20,19 @@ public static class TempleRoster
         return members;
     }
 
+    // One uncached, bounded observation for interactive membership decisions.
+    public static async Task<IReadOnlySet<string>> FetchNormalizedAsync(HttpClient client, int groupId, CancellationToken ct)
+    {
+        if (groupId <= 0) throw new InvalidOperationException("Temple group ID is invalid.");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        using var response = await client.GetAsync($"https://templeosrs.com/api/groupmembers.php?id={groupId}", timeout.Token);
+        if (response.StatusCode != System.Net.HttpStatusCode.OK)
+            throw new HttpRequestException("Temple did not return a complete roster.", null, response.StatusCode);
+        return ParseMembers(await response.Content.ReadAsStringAsync(timeout.Token))
+            .Select(UsernameRules.NormalizeUsername).ToHashSet(StringComparer.OrdinalIgnoreCase);
+    }
+
     public static int GetGroupId(IConfiguration? configuration, bool requireExplicit = false)
     {
         var raw = configuration?["TempleOsrs:GroupId"];
