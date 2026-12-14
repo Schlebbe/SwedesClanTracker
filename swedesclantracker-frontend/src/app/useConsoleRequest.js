@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useReducer, useRef, useState } from "react";
 import { isAbortError } from "../data/apiClient";
 
 const cache = new Map();
@@ -13,43 +13,57 @@ export function clearConsoleCache() {
   cache.clear();
 }
 
-function initialState(key, enabled) {
-  const data = enabled ? getCached(key) : null;
-  return { key, enabled, loading: enabled && !data, data, error: null, stale: false };
+function initialState(key) {
+  const data = getCached(key);
+  return { key, loading: !data, data, error: null, stale: false };
 }
 
-export function useConsoleRequest(key, loader, enabled = true) {
+export function useConsoleRequest(key, loader, { poll = false } = {}) {
   const loaderRef = useRef(loader);
-  const [state, setState] = useState(() => initialState(key, enabled));
+  const [state, setState] = useState(() => initialState(key));
+  const [attempt, retry] = useReducer((n) => n + 1, 0);
 
   useEffect(() => {
     loaderRef.current = loader;
   }, [loader]);
 
   useEffect(() => {
-    const pending = initialState(key, enabled);
+    const pending = initialState(key);
     setState(pending);
-    if (!enabled) return undefined;
-
     const controller = new AbortController();
-    loaderRef.current(controller.signal)
-      .then((data) => {
+    let timer;
+    // Keep the mounted view's last good read across polls, even after the navigation cache expires.
+    let data = pending.data;
+
+    async function load() {
+      try {
+        const result = await loaderRef.current(controller.signal);
         if (controller.signal.aborted) return;
+        data = result;
         cache.set(key, { at: Date.now(), data });
         setState({ ...pending, loading: false, data });
-      })
-      .catch((error) => {
+      } catch (error) {
         if (controller.signal.aborted || isAbortError(error)) return;
         // A missing record is authoritative, not a transient failure to refresh it.
-        const missing = error?.status === 404;
-        if (missing) cache.delete(key);
-        const data = missing ? null : pending.data;
+        if (error?.status === 404) {
+          cache.delete(key);
+          data = null;
+        }
         setState({ ...pending, loading: false, data, error, stale: Boolean(data) });
-      });
+      } finally {
+        if (poll && !controller.signal.aborted) {
+          timer = window.setTimeout(load, document.visibilityState === "hidden" ? 60_000 : 30_000);
+        }
+      }
+    }
 
-    return () => controller.abort();
-  }, [enabled, key]);
+    load();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [attempt, key, poll]);
 
   // A reused surface renders the new route before the previous effect is cleaned up.
-  return state.key === key && state.enabled === enabled ? state : initialState(key, enabled);
+  return { ...(state.key === key ? state : initialState(key)), retry };
 }

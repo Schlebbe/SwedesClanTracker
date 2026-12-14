@@ -1,21 +1,12 @@
 import { IconGlyph } from "../components/osrs/IconGlyph";
 import { ConsoleLink, EmptyState, Metric, Panel, PageFrame, State, StaleNotice, TimeStamp } from "../components/console/Primitives";
 import { formatMetric, humanize } from "../data/viewModels/consoleViewModels";
-import { mapOverviewToViewModel } from "../data/viewModels/consoleViewModels";
-import { useConsoleRequest } from "../app/useConsoleRequest";
-import { fetchConsoleOverview } from "../data/appDataApi";
 
-export function ConsoleOverviewSurface({ data, loading, error, stale, onRetry, onNavigate }) {
-  const request = useConsoleRequest("overview", (signal) => fetchConsoleOverview({ signal }), !data);
-  const requestData = mapOverviewToViewModel(request.data);
-  const hasData = Boolean(data || request.data);
-  const isLoading = loading ?? request.loading;
-  const loadError = error ?? request.error;
-  const isStale = stale || request.stale;
-  if (isLoading && !hasData) return <PageFrame eyebrow="Daily watch" title="Overview" description="Loading the current tracker brief…"><div className="loading-grid"><div /><div /><div /></div></PageFrame>;
-  if (loadError && !hasData) return <PageFrame eyebrow="Daily watch" title="Overview"><div className="surface-error"><strong>Overview unavailable</strong><span>{loadError.message}</span><button type="button" className="text-button" onClick={onRetry ?? (() => window.location.reload())}>Retry</button></div></PageFrame>;
+export function ConsoleOverviewSurface({ request, onNavigate }) {
+  const { data: view, loading, error, stale, retry } = request;
+  if (loading && !view) return <PageFrame eyebrow="Daily watch" title="Overview" description="Loading the current tracker brief…"><div className="loading-grid"><div /><div /><div /></div></PageFrame>;
+  if (error && !view) return <PageFrame eyebrow="Daily watch" title="Overview"><div className="surface-error" role="alert"><strong>Overview unavailable</strong><span>{error.message}</span><button type="button" className="text-button" onClick={retry}>Retry</button></div></PageFrame>;
 
-  const view = data ?? requestData;
   const health = view.health;
   const totalWork = view.lanes.reduce((sum, lane) => sum + (lane.count ?? 0), 0);
   const totalAttention = view.attention.reduce((sum, item) => sum + (item.count ?? 0), 0);
@@ -27,7 +18,7 @@ export function ConsoleOverviewSurface({ data, loading, error, stale, onRetry, o
       description="A factual operating brief for tracker health, open work, and roster attention."
       actions={<ConsoleLink href="/system" onNavigate={onNavigate} className="outline-link"><IconGlyph name="settings" size={15} />System</ConsoleLink>}
     >
-      {isStale ? <StaleNotice /> : null}
+      {stale ? <StaleNotice /> : null}
       <section className="health-brief" aria-label="Tracker health brief">
         <div className="health-brief-main">
           <div className="eyebrow">Tracker posture</div>
