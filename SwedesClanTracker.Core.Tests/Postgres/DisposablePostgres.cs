@@ -1,4 +1,6 @@
+using System.Data.Common;
 using System.Diagnostics;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -154,28 +156,41 @@ internal sealed class DisposablePostgres : IAsyncDisposable
             Pooling = false, Timeout = 5, CommandTimeout = 15, SslMode = SslMode.Disable
         };
         var db = new TrackerDbContext(new DbContextOptionsBuilder<TrackerDbContext>()
-            .UseNpgsql(cs.ConnectionString).Options);
+            .UseNpgsql(cs.ConnectionString).AddInterceptors(new VerifyConnection(this)).Options);
         try
         {
             // Pin and verify each session before allowing EF to run migrations or any writes.
             await db.Database.OpenConnectionAsync();
-            await using var verify = db.Database.GetDbConnection().CreateCommand();
-            verify.CommandText = """
-                SELECT current_setting('data_directory'), current_setting('cluster_name'),
-                       host(inet_server_addr()), inet_server_port(), current_user, current_database()
-                """;
-            await using var row = await verify.ExecuteReaderAsync();
-            if (!await row.ReadAsync() ||
-                !Path.GetFullPath(row.GetString(0)).Equals(Data, StringComparison.OrdinalIgnoreCase) ||
-                row.GetString(1) != instance || row.GetString(2) != "127.0.0.1" || row.GetInt32(3) != port ||
-                row.GetString(4) != instance || row.GetString(5) != "postgres" || server.HasExited)
-                throw new InvalidOperationException("Refusing to use an unverified PostgreSQL instance.");
             return db;
         }
         catch
         {
             await db.DisposeAsync();
             throw;
+        }
+    }
+
+    // Verify independent journal connections as well as the original decision session.
+    private sealed class VerifyConnection(DisposablePostgres cluster) : DbConnectionInterceptor
+    {
+        public override void ConnectionOpened(DbConnection connection, ConnectionEndEventData eventData) =>
+            throw new InvalidOperationException("Use the verified async PostgreSQL connection.");
+
+        public override async Task ConnectionOpenedAsync(
+            DbConnection connection, ConnectionEndEventData eventData, CancellationToken cancellationToken = default)
+        {
+            RequireCleanEnvironment();
+            await using var verify = connection.CreateCommand();
+            verify.CommandText = """
+                SELECT current_setting('data_directory'), current_setting('cluster_name'),
+                       host(inet_server_addr()), inet_server_port(), current_user, current_database()
+                """;
+            await using var row = await verify.ExecuteReaderAsync(cancellationToken);
+            if (!await row.ReadAsync(cancellationToken) ||
+                !Path.GetFullPath(row.GetString(0)).Equals(cluster.Data, StringComparison.OrdinalIgnoreCase) ||
+                row.GetString(1) != cluster.instance || row.GetString(2) != "127.0.0.1" || row.GetInt32(3) != cluster.port ||
+                row.GetString(4) != cluster.instance || row.GetString(5) != "postgres" || cluster.server is not { HasExited: false })
+                throw new InvalidOperationException("Refusing to use an unverified PostgreSQL instance.");
         }
     }
 

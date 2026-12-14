@@ -74,10 +74,11 @@ ID) with the current pet value, without changing that snapshot. An open
 rename review involving the player can block approval.
 
 Approval can update Wise Old Man (WOM) as well as local standing. A stored
-exact match remains a database-only approval with no WOM request. A stored
-observation (`WomRoleAtEvaluation`) is not permission to overwrite a live
-role. Any approval that might write to WOM, including a retry or a candidate
-with an unknown role, first checks a fresh roster.
+exact match remains a database-only approval with no WOM request unless a
+prior write to this target is unresolved. A stored observation
+(`WomRoleAtEvaluation`) is not permission to overwrite a live role. Any
+approval that might write to WOM, including a retry or a candidate with an
+unknown role, first checks a fresh roster.
 
 - A fresh match needs no role write. Only `Member` or a known lower clan
   rank permits a promotion write.
@@ -86,6 +87,25 @@ with an unknown role, first checks a fresh roster.
 - The approval event records the role used for the decision. A fresh check
   and a role write are separate requests, not a conditional update. Neither
   verifies an in-game change or a Discord role.
+
+### Interrupted WOM promotion writes
+
+Before sending a role PUT, the tracker commits a `PROMOTION_WOM_WRITE_ATTEMPT`
+on an independent connection while retaining the decision locks. An ordinary
+success becomes the existing `WOM_ROLE_UPDATE_APPLIED` event when the local
+approval commits. If the approval rolls back, the attempt survives. Its
+`Acknowledged` outcome means WOM returned success, not that the local rank
+changed. `Unknown` covers both a lost response and a stop before dispatch.
+A known non-send or an explicit 4xx rejection (except 408) closes the attempt.
+
+When a write is unresolved, even a replacement card for that target requires
+a fresh check. A lower role is **not** permission to repeat the PUT. Verify
+the member and the intended change in WOM. If necessary, an authorized
+administrator can separately correct the role there. Retry approval only
+after verification, or dismiss an obsolete proposal. A fresh exact match
+can update local standing and records a skipped write; it does not prove
+which request changed WOM. A renamed or transferred original proposal must
+be replaced rather than resumed. There is no background replay.
 
 ## WOM and legacy values
 

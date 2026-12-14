@@ -363,7 +363,10 @@ public sealed class PromotionApprovalServiceTests
         Assert.Equal(1, wom.UpdateMemberRoleCalls);
         Assert.Equal(PromotionStatus.PENDING, candidate.Status);
         Assert.Equal("Brassican", player.CurrentRank);
-        Assert.Empty(await db.LifecycleEvents.ToArrayAsync());
+        var attempt = await db.LifecycleEvents.SingleAsync();
+        Assert.Equal("PROMOTION_WOM_WRITE_ATTEMPT", attempt.EventType);
+        Assert.Equal("OPEN", attempt.Status);
+        Assert.True(LifecycleMetadataMatcher.HasStringProperty(attempt.MetadataJson, "Outcome", "Unknown"));
 
         // The timed-out PUT may have succeeded externally. A retry must not repeat it.
         wom.Role = "Commander";
@@ -374,7 +377,10 @@ public sealed class PromotionApprovalServiceTests
         Assert.Equal(1, wom.UpdateMemberRoleCalls);
         Assert.Equal("Commander", player.CurrentRank);
         Assert.Equal("Member", candidate.WomRoleAtEvaluation);
-        var applied = await db.LifecycleEvents.AsNoTracking().SingleAsync();
+        Assert.Equal("DONE", attempt.Status);
+        Assert.True(LifecycleMetadataMatcher.HasStringProperty(attempt.MetadataJson, "Outcome", "Unknown"));
+        Assert.Null(retry.WomUpdate);
+        var applied = await db.LifecycleEvents.AsNoTracking().SingleAsync(x => x.EventType == "WOM_ROLE_UPDATE_APPLIED");
         Assert.True(LifecycleMetadataMatcher.HasStringProperty(applied.MetadataJson, "PreviousWomRole", "Commander"));
         Assert.Contains("\"Skipped\":true", applied.MetadataJson);
         Assert.DoesNotContain("without a Wise Old Man request", retry.Details);

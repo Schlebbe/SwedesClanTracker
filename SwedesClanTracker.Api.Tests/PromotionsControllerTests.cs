@@ -301,7 +301,9 @@ public sealed class PromotionsControllerTests
         Assert.Equal(["Captain"], wom.Updates);
         Assert.Equal(PromotionStatus.PENDING, higher.Status);
         Assert.Equal("Brassican", player.CurrentRank);
-        Assert.Empty(await db.LifecycleEvents.ToArrayAsync());
+        var attempt = await db.LifecycleEvents.SingleAsync();
+        Assert.Equal("PROMOTION_WOM_WRITE_ATTEMPT", attempt.EventType);
+        Assert.Equal("OPEN", attempt.Status);
     }
 
     [Fact]

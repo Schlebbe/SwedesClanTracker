@@ -34,7 +34,10 @@ public sealed record WomRoleUpdateResult(
     string Details,
     string? UpdatedRole,
     int? WomPlayerId,
-    string? DisplayName);
+    string? DisplayName)
+{
+    internal bool NotSent { get; init; }
+}
 
 public sealed class WiseOldManRateLimitException : Exception
 {
@@ -114,18 +117,18 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
         var normalizedRole = RankRules.NormalizeRankName(role);
         if (string.IsNullOrWhiteSpace(normalizedUsername))
         {
-            return new WomRoleUpdateResult(false, 0, "Username is empty.", null, null, null);
+            return new WomRoleUpdateResult(false, 0, "Username is empty.", null, null, null) { NotSent = true };
         }
         if (string.IsNullOrWhiteSpace(normalizedRole))
         {
-            return new WomRoleUpdateResult(false, 0, "Role is empty.", null, null, null);
+            return new WomRoleUpdateResult(false, 0, "Role is empty.", null, null, null) { NotSent = true };
         }
 
         var groupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
         var verificationCode = configuration["WiseOldMan:VerificationCode"] ?? "";
         if (groupId <= 0 || string.IsNullOrWhiteSpace(verificationCode))
         {
-            return new WomRoleUpdateResult(false, 0, "WiseOldMan settings missing.", null, null, null);
+            return new WomRoleUpdateResult(false, 0, "WiseOldMan settings missing.", null, null, null) { NotSent = true };
         }
 
         var updateBody = System.Text.Json.JsonSerializer.Serialize(new

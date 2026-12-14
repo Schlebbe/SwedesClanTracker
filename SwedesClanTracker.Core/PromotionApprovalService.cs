@@ -149,7 +149,10 @@ public sealed class PromotionApprovalService(
 
         // A stored exact match is a local-only decision. Every path that may
         // change WOM (including retries) must first obtain a current role.
-        var storedMatch = candidateType == PromotionCandidateType.wom_already_at_new_rank;
+        var pending = await PromotionWomAttempt.FindAsync(db, candidate, player, ct);
+        if (pending.Error is not null) return new(false, false, candidateType, pending.Error);
+        var storedMatch = candidateType == PromotionCandidateType.wom_already_at_new_rank && !pending.RequiresVerification;
+        LifecycleEvent? write = null;
         WomRoleUpdateResult? womUpdate = null;
         if (!storedMatch)
         {
@@ -177,7 +180,33 @@ public sealed class PromotionApprovalService(
             if (timeout.IsCancellationRequested) return Unavailable(candidate.CandidateType, "The role check timed out.");
             if (candidateType == PromotionCandidateType.needs_wom_rank_update)
             {
+                if (pending.RequiresVerification)
+                    return new(false, false, candidateType, PromotionWomAttempt.Verify);
+
+                // Commit evidence outside the approval transaction. Never release
+                // the row locks to persist the intent or reuse their connection.
+                await using var journal = db.CreatePromotionJournal();
+                if (db.Database.IsNpgsql())
+                {
+                    if (System.Transactions.Transaction.Current is not null ||
+                        ReferenceEquals(db.Database.GetDbConnection(), journal.Database.GetDbConnection()))
+                        return Unavailable(candidateType, "An independent role-write record is unavailable.");
+                    await journal.Database.OpenConnectionAsync(timeout.Token);
+                }
+                var attempt = new PromotionWomAttempt(candidate.Id, player.Id, player.Username,
+                    candidate.OldRank, candidate.NewRank, womRoleBefore, handledBy, source);
+                write = await attempt.StartAsync(journal, timeout.Token);
+                rejection = await CheckEligibilityAsync(candidate, player, ct);
+                if (rejection is not null || timeout.IsCancellationRequested)
+                {
+                    await attempt.RecordAsync(journal, write, null);
+                    ct.ThrowIfCancellationRequested();
+                    return rejection is null ? Unavailable(candidateType, "The role check timed out.") :
+                        new(false, false, candidateType, rejection);
+                }
+
                 womUpdate = await wiseOldManClient.UpdateMemberRoleAsync(player.Username, candidate.NewRank, timeout.Token);
+                await attempt.RecordAsync(journal, write, womUpdate);
                 if (!womUpdate.Success)
                     return new(false, IsRetryableWomFailure(womUpdate), candidateType,
                         "Wise Old Man did not confirm the role update. The promotion remains pending. Retry to recheck the role.",
@@ -204,29 +233,31 @@ public sealed class PromotionApprovalService(
             ? "Wise Old Man already matched the candidate when it was evaluated; database rank updated without a Wise Old Man request."
             : "A fresh Wise Old Man check matched the target. Database rank updated without a role write.");
 
-        db.LifecycleEvents.Add(new LifecycleEvent
+        // Only a fresh match reaches this point with an unresolved attempt.
+        // Retain its own actor and outcome, separate from this skipped write.
+        foreach (var previous in pending.Matching) previous.Status = "DONE";
+        var applied = write ?? new LifecycleEvent { PlayerId = player.Id };
+        if (write is null) db.Add(applied);
+        else db.Attach(applied);
+        applied.EventType = "WOM_ROLE_UPDATE_APPLIED";
+        applied.Status = "DONE";
+        applied.CreatedAt = DateTimeOffset.UtcNow;
+        applied.MetadataJson = JsonUtil.Serialize(new
         {
-            PlayerId = player.Id,
-            EventType = "WOM_ROLE_UPDATE_APPLIED",
-            MetadataJson = JsonUtil.Serialize(new
-            {
-                CandidateId = candidate.Id,
-                Player = player.Username,
-                RequestedRole = candidate.NewRank,
-                PreviousWomRole = womRoleBefore,
-                UpdatedRole = womUpdate?.UpdatedRole ?? womRoleBefore,
-                Success = true,
-                Skipped = candidateType == PromotionCandidateType.wom_already_at_new_rank,
-                CandidateType = candidateType,
-                HttpStatus = womUpdate?.HttpStatus ?? 0,
-                WiseOldManPlayerId = womUpdate?.WomPlayerId,
-                WiseOldManDisplayName = womUpdate?.DisplayName,
-                Details = details,
-                HandledBy = handledBy,
-                Source = $"promotion-approval-{source}"
-            }),
-            Status = "DONE",
-            CreatedAt = DateTimeOffset.UtcNow
+            CandidateId = candidate.Id,
+            Player = player.Username,
+            RequestedRole = candidate.NewRank,
+            PreviousWomRole = womRoleBefore,
+            UpdatedRole = womUpdate?.UpdatedRole ?? womRoleBefore,
+            Success = true,
+            Skipped = candidateType == PromotionCandidateType.wom_already_at_new_rank,
+            CandidateType = candidateType,
+            HttpStatus = womUpdate?.HttpStatus ?? 0,
+            WiseOldManPlayerId = womUpdate?.WomPlayerId,
+            WiseOldManDisplayName = womUpdate?.DisplayName,
+            Details = details,
+            HandledBy = handledBy,
+            Source = $"promotion-approval-{source}"
         });
 
         candidate.Status = PromotionStatus.APPROVED;
@@ -235,7 +266,7 @@ public sealed class PromotionApprovalService(
             Retryable: false,
             candidateType,
             details,
-            womUpdate ?? new WomRoleUpdateResult(true, 0, details, womRoleBefore, null, null));
+            pending.RequiresVerification ? null : womUpdate ?? new WomRoleUpdateResult(true, 0, details, womRoleBefore, null, null));
     }
 
     private async Task<(string? Role, PromotionApprovalResult? Error)> ReadFreshRoleAsync(
