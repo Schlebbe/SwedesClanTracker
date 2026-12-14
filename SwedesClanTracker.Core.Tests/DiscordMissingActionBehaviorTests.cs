@@ -2005,8 +2005,12 @@ public sealed partial class DiscordMissingActionBehaviorTests
                 : new Dictionary<string, string?>(roles, StringComparer.OrdinalIgnoreCase);
         }
 
-        public Task<string?> GetMemberRoleAsync(string username, CancellationToken ct) =>
-            Task.FromResult(roles.TryGetValue(username, out var role) ? role : "member");
+        public Func<string, Task>? DuringRoleRead { get; set; }
+        public async Task<string?> GetMemberRoleAsync(string username, CancellationToken ct)
+        {
+            if (DuringRoleRead is not null) await DuringRoleRead(username);
+            return roles.TryGetValue(username, out var role) ? role : "member";
+        }
 
         public Task<string?> GetMemberRoleFreshAsync(string username, CancellationToken ct) =>
             GetMemberRoleAsync(username, ct);

@@ -6731,34 +6731,24 @@ public class DiscordPromotionBotWorker(
             var womAdded = await wiseOldManClient.IsMemberForReconciliationAsync(player.Username, ct);
             if (womAdded)
             {
-                // A manual decision or another recovery could have won during
-                // the membership reads. Never revive that deferred check.
-                if (DeferredDiscovery.IsMarker(ev) && !await review.IsCurrentAsync(db, ct)) continue;
-                await CloseOpenLifecycleEventsAsync(db, player.Id, "WOM_MISSING_ACTION_REQUIRED");
-                if (templeAdded is true && player.Status == PlayerStatus.MISSING_PENDING_REVIEW)
+                if (DeferredDiscovery.IsMarker(ev))
                 {
-                    player.Status = PlayerStatus.ACTIVE;
-                    await CloseOpenLifecycleEventsAsync(db, player.Id,
-                        "MISSING_IN_ROSTER",
-                        "TEMPLE_MISSING_ACTION_REQUIRED");
-                    if (review.EventIds.Length == 1)
-                        DeferredDiscovery.Restore(db, player, ev, DateTimeOffset.UtcNow);
+                    // Do not defer this recovery until after later players' I/O,
+                    // or flush unrelated pending work from the posting scope.
+                    await using var recoveryScope = scopeFactory.CreateAsyncScope();
+                    var recoveryDb = recoveryScope.ServiceProvider.GetRequiredService<TrackerDbContext>();
+                    await using var tx = await ReviewCases.LockAsync(recoveryDb, ct, player.Id);
+                    if (!await review.IsCurrentAsync(recoveryDb, ct)) continue;
+                    var current = await recoveryDb.Players.SingleAsync(p => p.Id == player.Id, ct);
+                    var required = await recoveryDb.LifecycleEvents.SingleAsync(e => e.Id == ev.Id, ct);
+                    await ResolveWomLiveCheckAsync(recoveryDb, current, required, review, templeAdded.Value);
+                    await recoveryDb.SaveChangesAsync(ct);
+                    if (tx is not null) await tx.CommitAsync(ct);
                 }
-                ev.Status = "DONE";
-                db.LifecycleEvents.Add(new LifecycleEvent
+                else
                 {
-                    PlayerId = player.Id,
-                    EventType = "WOM_MISSING_SUPPRESSED_BY_LIVE_CHECK",
-                    MetadataJson = JsonUtil.Serialize(new
-                    {
-                        player.Username,
-                        Source = "discord-post-guard",
-                        Temple = templeAdded is true ? "Added" : "Missing",
-                        Wom = "Added"
-                    }),
-                    Status = "DONE",
-                    CreatedAt = DateTimeOffset.UtcNow
-                });
+                    await ResolveWomLiveCheckAsync(db, player, ev, review, templeAdded.Value);
+                }
                 continue;
             }
             var discordGuess = await GuessDiscordMemberForPlayerAsync(db, player.Id, player.Username, ct);
@@ -6881,6 +6871,36 @@ public class DiscordPromotionBotWorker(
         }
 
         await db.SaveChangesAsync(ct);
+    }
+
+    private static async Task ResolveWomLiveCheckAsync(TrackerDbContext db, Player player,
+        LifecycleEvent ev, ReviewCase review, bool templeAdded)
+    {
+        await CloseOpenLifecycleEventsAsync(db, player.Id, "WOM_MISSING_ACTION_REQUIRED");
+        if (templeAdded is true && player.Status == PlayerStatus.MISSING_PENDING_REVIEW)
+        {
+            player.Status = PlayerStatus.ACTIVE;
+            await CloseOpenLifecycleEventsAsync(db, player.Id,
+                "MISSING_IN_ROSTER",
+                "TEMPLE_MISSING_ACTION_REQUIRED");
+            if (review.EventIds.Length == 1)
+                DeferredDiscovery.Restore(db, player, ev, DateTimeOffset.UtcNow);
+        }
+        ev.Status = "DONE";
+        db.LifecycleEvents.Add(new LifecycleEvent
+        {
+            PlayerId = player.Id,
+            EventType = "WOM_MISSING_SUPPRESSED_BY_LIVE_CHECK",
+            MetadataJson = JsonUtil.Serialize(new
+            {
+                player.Username,
+                Source = "discord-post-guard",
+                Temple = templeAdded is true ? "Added" : "Missing",
+                Wom = "Added"
+            }),
+            Status = "DONE",
+            CreatedAt = DateTimeOffset.UtcNow
+        });
     }
 
     private static bool RequiresWomOnlyActionForCleanup(JsonElement root)

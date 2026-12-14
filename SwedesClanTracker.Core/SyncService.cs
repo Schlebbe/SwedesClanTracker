@@ -82,6 +82,7 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
             .Where(x => x.EventType == TempleNameChangeReviewEventTypes.Required && x.Status == "OPEN")
             .ToListAsync(ct);
         var queue = new List<int>();
+        var recoveries = new List<(Player Player, LifecycleEvent Requirement)>();
 
         foreach (var player in existing)
         {
@@ -140,8 +141,9 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
                         "MISSING_IN_ROSTER",
                         "TEMPLE_MISSING_ACTION_REQUIRED",
                         "WOM_MISSING_ACTION_REQUIRED");
-                    if (!previousIdentityIsControlledByMerge && resolved is [var missing])
-                        DeferredDiscovery.Restore(db, player, missing, now);
+                    if (!previousIdentityIsControlledByMerge && resolved is [var missing] &&
+                        DeferredDiscovery.CanRestore(player, missing))
+                        recoveries.Add((player, missing));
                 }
                 if (!missingInWom)
                 {
@@ -207,7 +209,13 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
             womRoles,
             ct);
 
+        // Keep the roster's single final save. Lock only affected discoveries,
+        // in the same order as manual decisions, after every provider read.
+        await using var recovery = recoveries.Count == 0 ? null :
+            await ReviewCases.LockAsync(db, ct, recoveries.Select(x => x.Player.Id).Order().ToArray());
+        if (recoveries.Count > 0) await DeferredDiscovery.RestoreRosterAsync(db, recoveries, now, ct);
         await db.SaveChangesAsync(ct);
+        if (recovery is not null) await recovery.CommitAsync(ct);
         // Only this successful pass can grant a first-discovery queue turn.
         // Existing NEW players may already have attempted a stats fetch.
         newlyDiscovered?.UnionWith(discoveredPlayers.Select(x => x.Id));
@@ -566,6 +574,24 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
             return;
         }
 
+        // Finish network I/O before checking a deferred observation. A manual
+        // review can be selected and aborted even during this last role lookup.
+        var womRole = player.Status == PlayerStatus.REMOVED_CONFIRMED
+            ? null
+            : await wiseOldManClient.GetMemberRoleAsync(player.Username, ct);
+        var deferred = rechecks.Any(DeferredDiscovery.IsMarker);
+        await using var decision = deferred ? await ReviewCases.LockAsync(db, ct, playerId) : null;
+        if (deferred)
+        {
+            var before = (player.Username, player.StoredPetCount, player.ManualPetOverride, player.LastSynced);
+            await db.Entry(player).ReloadAsync(ct);
+            // A transfer, another sync or an override supersedes the whole sample.
+            // A retired marker alone does not: still accept these stats and /update.
+            if (db.Entry(player).State == EntityState.Detached || player.Status != PlayerStatus.ACTIVE ||
+                (player.Username, player.StoredPetCount, player.ManualPetOverride, player.LastSynced) != before)
+                return;
+        }
+
         player.StoredPetCount = candidateStoredPetCount;
         player.ManualPetOverride = updatedManualPetOverride;
         await CloseOpenLifecycleEventsAsync(player.Id, ct, PlayerSnapshotContaminationGuard.EventType);
@@ -652,7 +678,6 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
             return;
         }
 
-        var womRole = await wiseOldManClient.GetMemberRoleAsync(player.Username, ct);
         var hasCurrentPromotion = await PendingPromotionLifecycle.RefreshAsync(
             db, player, syncedAt, "player-sync", dismissReached: true, ct);
         var isRankUpgradeExcludedRole = RankRules.IsSpecialWomRole(womRole ?? "");
@@ -701,6 +726,7 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
         }
 
         await SaveOutcomeAsync();
+        if (decision is not null) await decision.CommitAsync(ct);
 
         async Task SaveOutcomeAsync()
         {
