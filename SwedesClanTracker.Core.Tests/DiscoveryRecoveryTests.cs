@@ -79,6 +79,27 @@ public sealed partial class DiscordMissingActionBehaviorTests
         Assert.False(await admin.LifecycleEvents.AnyAsync(e => e.EventType == RenameReviewEventTypes.RecheckRequested));
     }
 
+    [Fact]
+    public async Task Discovery_flushes_only_the_expected_staged_companion_without_losing_its_repair()
+    {
+        var options = new DbContextOptionsBuilder<TrackerDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new TrackerDbContext(options);
+        var owner = new Player { Username = "Owner", Status = PlayerStatus.MERGE_SUGGESTED };
+        var old = new Player { Username = "Old", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        db.AddRange(owner, old);
+        await db.SaveChangesAsync();
+        var metadata = JsonUtil.Serialize(new { NewPlayer = owner.Username, SuggestedPreviousPlayerId = old.Id });
+        db.Add(new LifecycleEvent { PlayerId = owner.Id, EventType = "MERGE_SUGGESTED", MetadataJson = metadata });
+        var service = new TrackerSyncService(db, new FakeTempleRoster(["Owner", "Discovered"]), new FakeWiseOldManClient());
+        Assert.Contains(owner.Id, await service.SyncRosterAndQueueAsync(default));
+        db.ChangeTracker.Clear();
+        var rows = await db.LifecycleEvents.Where(e => e.PlayerId == owner.Id && e.Status == "OPEN").ToListAsync();
+        Assert.Equal(["MERGE_ACTION_REQUIRED", "MERGE_SUGGESTED"], rows.Select(e => e.EventType).Order());
+        Assert.All(rows, e => Assert.Equal(metadata, e.MetadataJson));
+        Assert.False(await db.LifecycleEvents.AnyAsync(e => e.PlayerId == old.Id));
+    }
+
     [Postgres.PostgresFact]
     public async Task Postgres_busy_deferred_discovery_preserves_requirement_and_allows_unrelated_recovery()
     {

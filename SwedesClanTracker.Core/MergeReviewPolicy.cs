@@ -118,6 +118,14 @@ public static class MergeReviewPolicy
             ResolvePrevious(merges, merge => FindPromotionPost(merge, posts)));
     }
 
+    internal static (OpenMergeReviewReference? Reference, LifecycleEvent? Post) ResolveSyncReference(
+        LifecycleEvent merge, IEnumerable<LifecycleEvent> posts)
+    {
+        LifecycleEvent? used = null;
+        var reference = ResolvePrevious([merge], row => used = FindPromotionPost(row, posts)).SingleOrDefault();
+        return (reference, used);
+    }
+
     private static LifecycleEvent? FindPromotionPost(LifecycleEvent merge, IEnumerable<LifecycleEvent> posts)
     {
         if (merge.EventType != "MERGE_ACTION_REQUIRED") return null;

@@ -224,6 +224,125 @@ public sealed class SlowSyncTests
         Assert.Equal("DONE", (await admin.LifecycleEvents.AsNoTracking().SingleAsync(e => e.Id == request.Id)).Status);
     }
 
+    [PostgresFact]
+    public Task Postgres_incoming_rename_owns_the_previous_player_before_a_late_roster() =>
+        WithDatabaseAsync((admin, sync) => IncomingAsync(admin, sync, "pair", true));
+
+    [PostgresFact]
+    public Task Postgres_incoming_rename_owns_the_previous_player_before_late_stats() =>
+        WithDatabaseAsync((admin, sync) => IncomingAsync(admin, sync, "pair", false));
+
+    [Theory]
+    [InlineData("suggestion", true)]
+    [InlineData("suggestion", false)]
+    [InlineData("posted", true)]
+    [InlineData("posted", false)]
+    [InlineData("temple", true)]
+    [InlineData("temple", false)]
+    public async Task Incoming_reservations_cannot_be_overwritten_by_earlier_provider_results(string kind, bool roster)
+    {
+        var options = new DbContextOptionsBuilder<TrackerDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var admin = new TrackerDbContext(options);
+        await using var sync = new TrackerDbContext(options);
+        await IncomingAsync(admin, sync, kind, roster);
+    }
+
+    private static async Task IncomingAsync(TrackerDbContext admin, TrackerDbContext sync, string kind, bool roster)
+    {
+        var target = new Player { Username = "Original", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        var owner = new Player { Username = "Another", Status = PlayerStatus.ACTIVE };
+        var free = new Player { Username = "Free", Status = PlayerStatus.ACTIVE };
+        admin.AddRange(target, owner, free);
+        await admin.SaveChangesAsync();
+        await MissingReviewLifecycle.EnsureOpenPairAsync(admin, target, "seed", default);
+        var request = new LifecycleEvent { PlayerId = target.Id, EventType = "PRIORITY_UPDATE_REQUEST" };
+        admin.Add(request);
+        await admin.SaveChangesAsync();
+        var version = (await ReviewCases.ReadAsync(admin, default)).Get(target.Id)!.Version;
+        var clients = new Providers(sync) { Names = [target.Username, owner.Username, free.Username], Level = 2250 };
+        async Task ReserveAsync()
+        {
+            await using var tx = await ReviewCases.LockAsync(admin, default, target.Id, owner.Id);
+            void Add(string type, object metadata, string status = "OPEN") =>
+                admin.Add(new LifecycleEvent { PlayerId = owner.Id, EventType = type,
+                    MetadataJson = JsonUtil.Serialize(metadata), Status = status });
+
+            if (kind == "temple")
+                Add(TempleNameChangeReviewEventTypes.Required, new { PreviousUsername = owner.Username, NewUsername = target.Username });
+            else
+            {
+                owner.Status = PlayerStatus.MERGE_SUGGESTED;
+                var pair = new { NewPlayer = owner.Username, SuggestedPreviousPlayerId = target.Id };
+                if (kind == "posted")
+                {
+                    Add("MERGE_ACTION_REQUIRED", new { NewPlayer = owner.Username });
+                    Add("MERGE_DISCORD_POSTED", new { PreviousPlayer = target.Username }, "DONE");
+                }
+                else
+                {
+                    Add("MERGE_SUGGESTED", pair);
+                    if (kind == "pair") Add("MERGE_ACTION_REQUIRED", pair);
+                }
+            }
+            await admin.SaveChangesAsync();
+            if (tx is not null) await tx.CommitAsync();
+        }
+
+        var service = new TrackerSyncService(sync, clients, clients);
+        if (roster)
+        {
+            clients.DuringRoster = ReserveAsync;
+            var queue = await service.SyncRosterAndQueueAsync(default);
+            Assert.Contains(free.Id, queue);
+            Assert.DoesNotContain(target.Id, queue);
+        }
+        else
+        {
+            clients.DuringStats = ReserveAsync;
+            await service.ProcessPlayerAsync(target.Id, default, [request.Id]);
+        }
+        var saved = await admin.Players.AsNoTracking().SingleAsync(p => p.Id == target.Id);
+        Assert.Equal(PlayerStatus.MISSING_PENDING_REVIEW, saved.Status);
+        Assert.Equal(default, saved.LastSeen);
+        Assert.Null(saved.LastSynced);
+        Assert.Equal(version, (await ReviewCases.ReadAsync(admin, default)).Get(target.Id)!.Version);
+        Assert.Equal("OPEN", (await admin.LifecycleEvents.AsNoTracking().SingleAsync(e => e.Id == request.Id)).Status);
+        Assert.False(await admin.PlayerSnapshots.AnyAsync());
+        Assert.False(await admin.PromotionCandidates.AnyAsync());
+    }
+
+    [PostgresFact]
+    public Task Old_recheck_cannot_authorize_manual_reactivation_during_first_missing_fetch() =>
+        WithDatabaseAsync(async (admin, sync) =>
+        {
+            var player = new Player { Username = "Original", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+            admin.Add(player);
+            await admin.SaveChangesAsync();
+            var metadata = JsonUtil.Serialize(new { player.Username, DiscoveredPlayerId = player.Id, Source = "sync-deferred-discovery" });
+            // Deliberately use an identical payload. Only a new marker from this episode is valid.
+            var old = new LifecycleEvent { PlayerId = player.Id, EventType = RenameReviewEventTypes.RecheckRequested, MetadataJson = metadata };
+            var request = new LifecycleEvent { PlayerId = player.Id, EventType = "PRIORITY_UPDATE_REQUEST" };
+            admin.AddRange(old, request);
+            await admin.SaveChangesAsync();
+            admin.Add(new LifecycleEvent { PlayerId = player.Id, EventType = "WOM_MISSING_ACTION_REQUIRED", MetadataJson = metadata });
+            await admin.SaveChangesAsync();
+            var version = (await ReviewCases.ReadAsync(admin, default)).Get(player.Id)!.Version;
+            var clients = new Providers(sync)
+            {
+                Level = 2250,
+                DuringStats = async () => Assert.IsType<OkResult>(await Reviews(admin).SetStatus(
+                    player.Id, new(PlayerStatus.ACTIVE), default, version))
+            };
+            await new TrackerSyncService(sync, clients, clients).ProcessPlayerAsync(player.Id, default, [request.Id]);
+            var saved = await admin.Players.AsNoTracking().SingleAsync();
+            Assert.Equal(PlayerStatus.ACTIVE, saved.Status);
+            Assert.Null(saved.LastSynced);
+            Assert.False(await admin.PlayerSnapshots.AnyAsync());
+            Assert.Equal(2, await admin.LifecycleEvents.CountAsync(e =>
+                (e.Id == old.Id || e.Id == request.Id) && e.Status == "OPEN"));
+        });
+
     private static ReviewController Reviews(TrackerDbContext db) => new(db, new ConfigurationBuilder().Build(), null!, null!)
     {
         ControllerContext = new() { HttpContext = new DefaultHttpContext() }

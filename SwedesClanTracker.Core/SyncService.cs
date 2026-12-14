@@ -60,7 +60,12 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
             await using var discovery = db.Database.IsRelational()
                 ? await db.Database.BeginTransactionAsync(ct)
                 : null;
+            var staged = db.ChangeTracker.Entries<LifecycleEvent>()
+                .Where(e => e.State == EntityState.Added && e.Entity.Status == "OPEN" &&
+                    e.Entity.EventType is "MERGE_SUGGESTED" or "MERGE_ACTION_REQUIRED")
+                .Select(e => e.Entity).ToArray();
             await db.SaveChangesAsync(ct);
+            if (staged.Length > 0) evidence = evidence.IncludingSavedCompanions(staged);
             foreach (var p in discoveredPlayers)
             {
                 db.LifecycleEvents.Add(new LifecycleEvent
@@ -519,7 +524,9 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
         if (observed is null) return;
         IQueryable<LifecycleEvent> OpenRechecks() => db.LifecycleEvents.Where(e => e.PlayerId == playerId &&
             e.EventType == RenameReviewEventTypes.RecheckRequested && e.Status == "OPEN");
-        int[] checks = observed.Status == PlayerStatus.ACTIVE ? await OpenRechecks().Select(e => e.Id).ToArrayAsync(ct) : [];
+        int[] checks = observed.Status == PlayerStatus.ACTIVE ||
+            observed.Status == PlayerStatus.MISSING_PENDING_REVIEW && observed.LastSynced is null
+            ? await OpenRechecks().Select(e => e.Id).ToArrayAsync(ct) : [];
         Task<PlayerSnapshot?> LatestAsync() => db.PlayerSnapshots.AsNoTracking().Where(s => s.PlayerId == playerId)
             .OrderByDescending(s => s.Timestamp).ThenByDescending(s => s.Id).FirstOrDefaultAsync(ct);
         var latestSnapshot = await LatestAsync();
@@ -588,8 +595,8 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
         // recovery to ACTIVE. Do not consume a later manual /update or recheck.
         var recovered = observed.Status == PlayerStatus.MISSING_PENDING_REVIEW &&
             observed.LastSynced is null && latestSnapshot is null && player.Status == PlayerStatus.ACTIVE;
-        if (!recovered && (observed.Status != player.Status ||
-            !evidence.Matches(await SyncEvidence.ReadAsync(db, ct, playerId), playerId))) return;
+        var current = await SyncEvidence.ReadAsync(db, ct, playerId);
+        if (!recovered && (observed.Status != player.Status || !evidence.Matches(current, player))) return;
 
         List<LifecycleEvent> requests = requested.Length == 0 ? [] : await OpenRequests().ToListAsync(ct);
         if (requests.Count != requested.Length) return;
@@ -619,11 +626,16 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
             return;
         }
 
-        List<LifecycleEvent> rechecks = recovered
-            ? (await OpenRechecks().ToListAsync(ct)).Where(DeferredDiscovery.IsMarker).ToList()
-            : checks.Length == 0 ? [] : await OpenRechecks().Where(e => checks.Contains(e.Id)).ToListAsync(ct);
+        List<LifecycleEvent> rechecks = [];
+        if (recovered)
+        {
+            var marker = await evidence.MatchAutomaticRecoveryAsync(db, current, player, checks, ct);
+            if (marker is null) return;
+            rechecks.Add(marker);
+        }
+        else if (player.Status == PlayerStatus.ACTIVE && checks.Length > 0)
+            rechecks = await OpenRechecks().Where(e => checks.Contains(e.Id)).ToListAsync(ct);
 
-        if (recovered && !await DeferredDiscovery.IsPendingAsync(db, player, rechecks, ct)) return;
         player.StoredPetCount = candidateStoredPetCount;
         player.ManualPetOverride = updatedManualPetOverride;
         await CloseOpenLifecycleEventsAsync(player.Id, ct, PlayerSnapshotContaminationGuard.EventType);

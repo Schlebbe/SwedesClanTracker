@@ -85,7 +85,7 @@ public sealed class ReviewCases
 {
     public const string Stale = "This review changed or is no longer actionable. Refresh the queue or use the latest Discord card after the next scan. If no current review appears, check for conflicting evidence.";
     public const string ChangedDuringRequest = "The review changed during a provider request. No decision was saved. Check provider membership and reopen the review.";
-    private static readonly string[] DecisionTypes =
+    internal static readonly string[] DecisionTypes =
     [
         "NEW_PLAYER", "DISCORD_MARK_RENAME_SUSPECT", "MISSING_IN_ROSTER", "TEMPLE_MISSING_ACTION_REQUIRED",
         "WOM_MISSING_ACTION_REQUIRED", "MERGE_SUGGESTED", "MERGE_ACTION_REQUIRED",
