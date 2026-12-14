@@ -276,6 +276,19 @@ public sealed class HttpHostContractTests
             Assert.Empty(providers.WomMethods);
 
             providers.TempleJson = "[]";
+            foreach (var lockPlayer in new[] { true, false })
+            {
+                await using var busy = await admin.Database.BeginTransactionAsync();
+                if (lockPlayer)
+                    await admin.Database.ExecuteSqlInterpolatedAsync($"""SELECT "Id" FROM "Players" WHERE "Id" = {player.Id} FOR UPDATE""");
+                else
+                    await admin.Database.ExecuteSqlInterpolatedAsync($"""SELECT "Id" FROM "LifecycleEvents" WHERE "Id" = {first.Id} FOR UPDATE""");
+
+                using var blocked = await client.PostAsync(url, null);
+                Assert.Equal(HttpStatusCode.Conflict, blocked.StatusCode);
+                Assert.Contains(MissingReviewLifecycle.Busy, await blocked.Content.ReadAsStringAsync());
+                Assert.Empty(providers.WomMethods);
+            }
             providers.DuringRequest = async () =>
             {
                 // Both records must be writable from another session while the roster is in flight.

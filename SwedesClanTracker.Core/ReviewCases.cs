@@ -340,4 +340,29 @@ public sealed class ReviewCases
             throw;
         }
     }
+
+    // Do not queue an already observed absence or recovery behind an operator's
+    // provider write. The operator might succeed remotely and roll back locally.
+    public static async Task<(bool Acquired, IDbContextTransaction? Transaction)> LockMissingAsync(
+        TrackerDbContext db, int id, CancellationToken ct, bool wait = false)
+    {
+        if (wait || !db.Database.IsNpgsql()) return (true, await LockAsync(db, ct, id));
+        var tx = await db.Database.BeginTransactionAsync(ct);
+        try
+        {
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                SELECT "Id" FROM "Players" WHERE "Id" = {id} FOR UPDATE NOWAIT;
+                SELECT "Id" FROM "LifecycleEvents" WHERE "PlayerId" = {id}
+                    AND "Status" = 'OPEN' AND "EventType" = ANY ({DecisionTypes}) ORDER BY "Id" FOR UPDATE NOWAIT
+                """, ct);
+            return (true, tx);
+        }
+        catch (Exception ex)
+        {
+            await tx.DisposeAsync();
+            if (ex is Npgsql.PostgresException { SqlState: Npgsql.PostgresErrorCodes.LockNotAvailable })
+                return (false, null);
+            throw;
+        }
+    }
 }

@@ -2033,9 +2033,11 @@ public sealed partial class DiscordMissingActionBehaviorTests
             return roles.TryGetValue(username, out var role) ? role : "member";
         }
 
-        public Func<string, Task<string?>>? FreshRoleRead { get; init; }
+        public Func<Task<IReadOnlyDictionary<string, string>>>? FreshRolesRead { get; set; }
+        public Task<IReadOnlyDictionary<string, string>> GetMemberRolesFreshAsync(CancellationToken ct) =>
+            FreshRolesRead?.Invoke() ?? GetMemberRolesAsync(ct);
         public Task<string?> GetMemberRoleFreshAsync(string username, CancellationToken ct) =>
-            FreshRoleRead?.Invoke(username) ?? GetMemberRoleAsync(username, ct);
+            GetMemberRoleAsync(username, ct);
 
         public Task<IReadOnlyDictionary<string, string>> GetMemberRolesAsync(CancellationToken ct) =>
             Task.FromResult<IReadOnlyDictionary<string, string>>(

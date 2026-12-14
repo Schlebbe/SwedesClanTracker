@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using SwedesClanTracker.Core;
 using SwedesClanTracker.Worker;
 
@@ -56,10 +57,118 @@ public sealed partial class DiscordMissingActionBehaviorTests
         await InvokePrivateAsync(worker, temple ? "PostTempleMissingActionMessages" : "PostWomMissingActionMessages",
             CancellationToken.None);
 
-        Assert.Equal(1, http.RequestCount);
+        Assert.Equal(2, http.RequestCount); // A cached hint and fresh verification.
         var type = temple ? "TEMPLE_MISSING_ACTION_REQUIRED" : "WOM_MISSING_ACTION_REQUIRED";
         Assert.Equal(removedDuringLookup ? 0 : 1, await admin.LifecycleEvents.CountAsync(e => e.EventType == type && e.Status == "OPEN"));
         Assert.Equal(removedDuringLookup ? 0 : 1, card.SendCalls);
+    }
+
+    [Theory]
+    [InlineData("new-episode")]
+    [InlineData("duplicate")]
+    [InlineData("cached-temple")]
+    [InlineData("cached-wom")]
+    [InlineData("control")]
+    public async Task WOM_scan_uses_one_fresh_batch_for_only_the_original_unambiguous_episodes(string scenario)
+    {
+        var options = new DbContextOptionsBuilder<TrackerDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var admin = new TrackerDbContext(options);
+        var first = new Player { Username = "Test Player", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        var next = new Player { Username = "Second", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        admin.AddRange(first, next);
+        await admin.SaveChangesAsync();
+        LifecycleEvent Signal(Player player) => new()
+        {
+            PlayerId = player.Id, EventType = "WOM_MISSING_ACTION_REQUIRED", MetadataJson = JsonUtil.Serialize(new { player.Username })
+        };
+        var original = Signal(first);
+        admin.AddRange(original, Signal(next));
+        await admin.SaveChangesAsync();
+
+        var wom = new FakeWiseOldManClient(new Dictionary<string, string?>
+        {
+            [first.Username] = "member", [next.Username] = "member"
+        });
+        var lookups = 0;
+        wom.DuringRoleRead = async name =>
+        {
+            if (name != first.Username || ++lookups != 1) return;
+            if (scenario == "new-episode")
+            {
+                original.Status = "DONE";
+                admin.Add(Signal(first));
+            }
+            if (scenario == "duplicate") admin.Add(new Player { Username = "TEST-PLAYER", Status = PlayerStatus.ACTIVE });
+            await admin.SaveChangesAsync();
+        };
+        var freshReads = 0;
+        wom.FreshRolesRead = async () =>
+        {
+            freshReads++;
+            return scenario == "cached-wom" ? new Dictionary<string, string> { [next.Username] = "member" }
+                : await wom.GetMemberRolesAsync(default);
+        };
+        var http = new RecordingHttpClientFactory([first.Username, next.Username]);
+        var channel = CreateFakeMessageChannel(new FakeMessageState(), 321UL, 900UL);
+        var contexts = 0;
+        await using var provider = new ServiceCollection()
+            .AddScoped(_ => { contexts++; return new TrackerDbContext(options); })
+            .AddSingleton<IWiseOldManClient>(wom).BuildServiceProvider();
+        using var worker = CreateWorker(provider, http, new DiscordPromotionBotWorkerTestHooks
+        {
+            ResolveMessageChannelAsync = _ => Task.FromResult<object?>(channel)
+        });
+        SetWorkerDiscordState(worker, 321UL);
+        await InvokePrivateAsync(worker, "IsPlayerInTempleGroupAsync", first.Username, 449, CancellationToken.None, false);
+        if (scenario == "cached-temple") http.RosterJson = """["Second"]""";
+        await InvokePrivateAsync(worker, "PostWomMissingActionMessages", CancellationToken.None);
+
+        Assert.Equal(PlayerStatus.ACTIVE, (await admin.Players.AsNoTracking().SingleAsync(p => p.Id == next.Id)).Status);
+        Assert.Equal(scenario == "control" ? PlayerStatus.ACTIVE : PlayerStatus.MISSING_PENDING_REVIEW,
+            (await admin.Players.AsNoTracking().SingleAsync(p => p.Id == first.Id)).Status);
+        var stillOpen = await admin.LifecycleEvents.AsNoTracking().SingleOrDefaultAsync(e =>
+            e.PlayerId == first.Id && e.EventType == original.EventType && e.Status == "OPEN");
+        if (scenario is "new-episode" or "duplicate" or "cached-wom") Assert.NotNull(stillOpen);
+        if (scenario == "new-episode") Assert.NotEqual(original.Id, stillOpen!.Id);
+        Assert.True(contexts >= 2); // Posting and at least one independent recovery.
+        Assert.Equal(1, freshReads);
+        Assert.Equal(2, http.RequestCount); // One warm-up, one fresh batch.
+    }
+
+    [Theory]
+    [InlineData(true, "new-sighting")]
+    [InlineData(true, "duplicate")]
+    [InlineData(false, "duplicate")]
+    public async Task Self_heal_rejects_a_newer_sighting_or_ambiguous_owner(bool temple, string scenario)
+    {
+        var options = new DbContextOptionsBuilder<TrackerDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var admin = new TrackerDbContext(options);
+        await using var bot = new TrackerDbContext(options);
+        var player = new Player { Username = "Test Player", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        admin.Add(player);
+        await admin.SaveChangesAsync();
+        var http = new RecordingHttpClientFactory(temple ? [] : [player.Username])
+        {
+            DuringRequest = async () =>
+            {
+                if (scenario == "new-sighting") player.LastSeen = DateTimeOffset.UtcNow;
+                else if (await admin.Players.CountAsync() == 1) admin.Add(new Player { Username = "TEST-PLAYER" });
+                await admin.SaveChangesAsync();
+            }
+        };
+        var wom = new FakeWiseOldManClient(new Dictionary<string, string?> { [player.Username] = null });
+        var card = new FakeMessageState();
+        var channel = CreateFakeMessageChannel(card, 321UL, 900UL);
+        await using var provider = BuildProvider(bot, wom);
+        using var worker = CreateWorker(provider, http, new DiscordPromotionBotWorkerTestHooks
+        {
+            ResolveMessageChannelAsync = _ => Task.FromResult<object?>(channel)
+        });
+        SetWorkerDiscordState(worker, 321UL);
+        await InvokePrivateAsync(worker, temple ? "PostTempleMissingActionMessages" : "PostWomMissingActionMessages",
+            CancellationToken.None);
+        Assert.False(await admin.LifecycleEvents.AnyAsync(e => e.EventType.EndsWith("_MISSING_ACTION_REQUIRED")));
+        Assert.Equal(0, card.SendCalls);
     }
 
     [Postgres.PostgresFact]

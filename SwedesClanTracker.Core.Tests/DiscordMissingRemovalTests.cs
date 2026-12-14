@@ -8,6 +8,45 @@ namespace SwedesClanTracker.Core.Tests;
 public sealed partial class DiscordMissingActionBehaviorTests
 {
     [Theory]
+    [InlineData("TEST-PLAYER", false)]
+    [InlineData("test\u00a0player", false)]
+    [InlineData("TEST-PLAYER", true)]
+    public async Task Missing_WOM_alias_is_not_absence_on_either_removal_path(string alias, bool templeOrigin)
+    {
+        await using var db = CreateDbContext();
+        var player = new Player { Username = "Test Player", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        db.Add(player);
+        await db.SaveChangesAsync();
+        var required = new LifecycleEvent
+        {
+            PlayerId = player.Id,
+            EventType = templeOrigin ? "TEMPLE_MISSING_ACTION_REQUIRED" : "WOM_MISSING_ACTION_REQUIRED",
+            MetadataJson = JsonUtil.Serialize(new { player.Username })
+        };
+        db.Add(required);
+        await db.SaveChangesAsync();
+        var wom = new FakeWiseOldManClient(new Dictionary<string, string?> { [player.Username] = null, [alias] = "member" });
+        var http = new RecordingHttpClientFactory
+        {
+            StatusFor = req => req.Method == HttpMethod.Delete ? HttpStatusCode.BadRequest : HttpStatusCode.OK
+        };
+        var replies = new List<string>();
+        await using var provider = BuildProvider(db, wom);
+        using var worker = CreateWorker(provider, http, new DiscordPromotionBotWorkerTestHooks
+        {
+            RespondToComponentAsync = (_, text, _) => { replies.Add(text); return Task.CompletedTask; },
+            UpdateComponentMessageAsync = (_, _) => Task.CompletedTask
+        });
+        await InvokeHandlerAsync(worker, "ProcessButtonActionAsync", CreateComponent(),
+            [templeOrigin ? "missing" : "wommissing", "remove", player.Id.ToString(), await VersionAsync(db, player.Id)]);
+        Assert.Equal(templeOrigin ? new[] { HttpMethod.Get, HttpMethod.Delete } : [], http.Methods);
+        Assert.Contains("roster confirms membership", Assert.Single(replies));
+        Assert.Equal(PlayerStatus.MISSING_PENDING_REVIEW, player.Status);
+        Assert.Equal("OPEN", required.Status);
+    }
+
+    [Theory]
+    [InlineData(false, "sighting")]
     [InlineData(false, "returned")]
     [InlineData(false, "invalid")]
     [InlineData(false, "partial")]
@@ -15,6 +54,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
     [InlineData(false, "ambiguous")]
     [InlineData(true, "returned")]
     [InlineData(true, "invalid")]
+    [InlineData(true, "conflict")]
     [InlineData(true, "unavailable")]
     [InlineData(true, "replaced")]
     [InlineData(true, "ambiguous")]
@@ -44,7 +84,8 @@ public sealed partial class DiscordMissingActionBehaviorTests
                 (await other.LifecycleEvents.SingleAsync()).Status = "DONE";
                 other.Add(new LifecycleEvent { PlayerId = player.Id, EventType = required.EventType, MetadataJson = required.MetadataJson });
             }
-            if (scenario == "ambiguous") other.Add(new Player { Username = "TEST_PLAYER", Status = PlayerStatus.ACTIVE });
+            if (scenario == "sighting") (await other.Players.SingleAsync()).LastSeen = DateTimeOffset.UtcNow;
+            if (scenario == "ambiguous") other.Add(new Player { Username = "TEST-PLAYER", Status = PlayerStatus.ACTIVE });
             await other.SaveChangesAsync();
         }
 
@@ -52,17 +93,17 @@ public sealed partial class DiscordMissingActionBehaviorTests
         var freshReads = 0;
         var wom = new FakeWiseOldManClient(new Dictionary<string, string?> { [player.Username] = null })
         {
-            FreshRoleRead = async name =>
+            FreshRolesRead = async () =>
             {
-                Assert.Equal(player.Username, name);
                 freshReads++;
                 await DuringOriginRead();
                 return scenario switch
                 {
-                    "returned" => "member",
-                    "invalid" => " ",
+                    "returned" => new Dictionary<string, string> { [player.Username] = "member" },
+                    "invalid" => new Dictionary<string, string> { [player.Username] = " " },
+                    "conflict" => new Dictionary<string, string> { ["Test-Player"] = "member", ["TEST_PLAYER"] = "Imp" },
                     "unavailable" => throw new HttpRequestException("private-response"),
-                    _ => null
+                    _ => new Dictionary<string, string>()
                 };
             }
         };
@@ -95,7 +136,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         Assert.Equal(0, updates);
         var conflict = Assert.Single(responses);
         Assert.DoesNotContain("private-response", conflict);
-        if (scenario is "replaced" or "ambiguous") Assert.StartsWith(ReviewCases.ChangedDuringRequest, conflict);
+        if (scenario is "replaced" or "ambiguous" or "sighting") Assert.StartsWith(ReviewCases.ChangedDuringRequest, conflict);
         else Assert.Contains(scenario == "returned" ? "roster confirms membership" : "membership could not be verified", conflict);
         db.ChangeTracker.Clear();
         Assert.Equal(PlayerStatus.MISSING_PENDING_REVIEW, (await db.Players.SingleAsync(p => p.Id == player.Id)).Status);

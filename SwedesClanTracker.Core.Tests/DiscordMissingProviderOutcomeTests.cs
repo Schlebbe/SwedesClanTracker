@@ -125,11 +125,17 @@ public sealed partial class DiscordMissingActionBehaviorTests
             [player.Username] = scenario is "wom-absent" or "temple-remove" ? null : "member"
         });
         var freshReads = 0;
-        wom.DuringRoleRead = _ =>
+        wom.FreshRolesRead = async () =>
         {
             freshReads++;
             if (scenario == "wom-unavailable") throw new HttpRequestException("private-response");
-            return Task.CompletedTask;
+            if (scenario == "temple-remove")
+            {
+                // A Temple sighting does not supersede evidence of WOM absence.
+                player.LastSeen = player.LastSeen.AddMinutes(1);
+                await db.SaveChangesAsync();
+            }
+            return await wom.GetMemberRolesAsync(default);
         };
         var http = new RecordingHttpClientFactory([player.Username])
         {

@@ -203,9 +203,9 @@ public class DiscordPromotionBotWorker(
 
     private async Task<bool> IsMissingReviewCurrentAsync(
         TrackerDbContext db, ReviewCase review, SocketMessageComponent component, MissingProviderOutcomes providers,
-        bool removing = false)
+        bool removing = false, DateTimeOffset? templeSighting = null)
     {
-        if (removing ? await MissingReviewLifecycle.IsRemovalCurrentAsync(db, review, CancellationToken.None)
+        if (removing ? await MissingReviewLifecycle.IsObservationCurrentAsync(db, review, CancellationToken.None, templeSighting)
                      : await review.IsCurrentAsync(db, CancellationToken.None)) return true;
         await RespondToComponentAsync(component, $"{ReviewCases.ChangedDuringRequest} {providers.Describe()}", ephemeral: true);
         return false;
@@ -233,7 +233,8 @@ public class DiscordPromotionBotWorker(
         try
         {
             var groupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
-            return await IsPlayerInWiseOldManGroupAsync(client, username, groupId, ct, requireFresh: true);
+            if (groupId <= 0) return null;
+            return MissingReviewLifecycle.WomMembership(await client.GetMemberRolesFreshAsync(ct), username);
         }
         catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or WiseOldManRateLimitException
             or InvalidOperationException or NotSupportedException)
@@ -2151,8 +2152,7 @@ public class DiscordPromotionBotWorker(
         var cases = await ReviewCases.ReadAsync(db, CancellationToken.None);
         var review = cases.Get(playerId);
         if (review is null || parts.Length != 4 || !review.Matches(parts[3]) || !review.IsMissing ||
-            (womOrigin ? review.WomRequiredId : review.TempleRequiredId) is null ||
-            (parts[1] == "remove" && cases.IsAmbiguous(review.Player.Username)))
+            (womOrigin ? review.WomRequiredId : review.TempleRequiredId) is null)
         {
             await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
             return null;
@@ -2165,6 +2165,11 @@ public class DiscordPromotionBotWorker(
             return null;
         }
         if (parts[1] != "remove") return review;
+        if (!MissingReviewLifecycle.HasSingleOwner(cases, review))
+        {
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
+            return null;
+        }
 
         // Verify the originating roster before locking or touching the other
         // provider. A stale card or passive cache is never evidence of absence.
@@ -2189,11 +2194,12 @@ public class DiscordPromotionBotWorker(
     }
 
     private async Task<Player?> ReadLockedMissingPlayerAsync(
-        TrackerDbContext db, ReviewCase review, SocketMessageComponent component, MissingProviderOutcomes providers, bool removing)
+        TrackerDbContext db, ReviewCase review, SocketMessageComponent component, MissingProviderOutcomes providers,
+        bool removing, DateTimeOffset? templeSighting = null)
     {
         var player = await db.Players.SingleOrDefaultAsync(p => p.Id == review.Player.Id);
         if (player is not null && player.Status == review.Player.Status && player.Username == review.Player.Username &&
-            (removing ? await MissingReviewLifecycle.IsRemovalCurrentAsync(db, review, CancellationToken.None)
+            (removing ? await MissingReviewLifecycle.IsObservationCurrentAsync(db, review, CancellationToken.None, templeSighting)
                       : await review.IsCurrentAsync(db, CancellationToken.None))) return player;
 
         await RespondToComponentAsync(component,
@@ -2209,10 +2215,18 @@ public class DiscordPromotionBotWorker(
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
         var wiseOldManClient = scope.ServiceProvider.GetRequiredService<IWiseOldManClient>();
         var providers = new MissingProviderOutcomes();
+        DateTimeOffset? sighting = action == "remove"
+            ? await MissingReviewLifecycle.LastSightingAsync(db, playerId, CancellationToken.None) : null;
         var review = await PrepareMissingActionAsync(db, component, parts, playerId, wiseOldManClient, providers, womOrigin: false);
         if (review is null) return;
-        await using var tx = await ReviewCases.LockAsync(db, CancellationToken.None, playerId);
-        var player = await ReadLockedMissingPlayerAsync(db, review, component, providers, action == "remove");
+        var gate = await ReviewCases.LockMissingAsync(db, playerId, CancellationToken.None, wait: action != "remove");
+        if (!gate.Acquired)
+        {
+            await RespondToComponentAsync(component, MissingReviewLifecycle.Busy, ephemeral: true);
+            return;
+        }
+        await using var tx = gate.Transaction;
+        var player = await ReadLockedMissingPlayerAsync(db, review, component, providers, action == "remove", sighting);
         if (player is null) return;
         var renameDetection = await TryPrepareRenameReviewBeforeSensitiveActionAsync(
             db,
@@ -2273,7 +2287,7 @@ public class DiscordPromotionBotWorker(
                 await ReportUnresolvedMissingAsync(component, providers);
                 return;
             }
-            if (!await IsMissingReviewCurrentAsync(db, review, component, providers, removing: true)) return;
+            if (!await IsMissingReviewCurrentAsync(db, review, component, providers, removing: true, templeSighting: sighting)) return;
             player.Status = PlayerStatus.REMOVED_CONFIRMED;
             await CloseReviewedEventsAsync(db, review, CancellationToken.None);
             await CloseOpenWomOnlyRequiredEventsAsync(db, NormalizeUsername(player.Username), womOnlyIds);
@@ -2337,7 +2351,13 @@ public class DiscordPromotionBotWorker(
         var providers = new MissingProviderOutcomes();
         var review = await PrepareMissingActionAsync(db, component, parts, playerId, wiseOldManClient, providers, womOrigin: true);
         if (review is null) return;
-        await using var tx = await ReviewCases.LockAsync(db, CancellationToken.None, playerId);
+        var gate = await ReviewCases.LockMissingAsync(db, playerId, CancellationToken.None, wait: action != "remove");
+        if (!gate.Acquired)
+        {
+            await RespondToComponentAsync(component, MissingReviewLifecycle.Busy, ephemeral: true);
+            return;
+        }
+        await using var tx = gate.Transaction;
         var player = await ReadLockedMissingPlayerAsync(db, review, component, providers, action == "remove");
         if (player is null) return;
 
@@ -6446,10 +6466,11 @@ public class DiscordPromotionBotWorker(
         // Self-heal: ensure every missing player has an actionable lifecycle event.
         var missingPlayers = await db.Players
             .Where(x => x.Status == PlayerStatus.MISSING_PENDING_REVIEW)
-            .Select(x => new { x.Id, x.Username })
+            .Select(x => new { x.Id, x.Username, x.LastSeen })
             .ToListAsync(ct);
         var templeGroupIdForSelfHeal = TempleRoster.GetGroupId(configuration);
         var observed = missingPlayers.Count == 0 ? null : await ReviewCases.ReadAsync(db, ct);
+        TempleRosterLookupResult? freshTemple = null;
         foreach (var mp in missingPlayers)
         {
             if (ReviewCases.AwaitingTempleHandoff(openTempleNameChanges, mp.Id, mp.Username)) continue;
@@ -6460,11 +6481,13 @@ public class DiscordPromotionBotWorker(
                 // requirements on the next tracker sync.
                 continue;
             }
-            var templeMembership = await IsPlayerInTempleGroupAsync(mp.Username, templeGroupIdForSelfHeal, ct);
-            if (templeMembership is not false) continue;
+            if (observed?.Get(mp.Id) is not { TempleRequiredId: null } review || review.Player.Username != mp.Username ||
+                !MissingReviewLifecycle.HasSingleOwner(observed, review)) continue;
+            if (await IsPlayerInTempleGroupAsync(mp.Username, templeGroupIdForSelfHeal, ct) is not false) continue;
 
-            if (observed?.Get(mp.Id) is { TempleRequiredId: null } review && review.Player.Username == mp.Username)
-                await RepairMissingRequirementAsync(db, review, "TEMPLE_MISSING_ACTION_REQUIRED", ct);
+            freshTemple ??= await FetchTempleGroupUsernamesAsync(templeGroupIdForSelfHeal, ct);
+            if (freshTemple.Succeeded && !freshTemple.Usernames.Contains(NormalizeUsername(mp.Username)))
+                await RepairMissingRequirementAsync(db, review, "TEMPLE_MISSING_ACTION_REQUIRED", ct, mp.LastSeen);
         }
 
         var pending = await db.LifecycleEvents
@@ -6657,6 +6680,33 @@ public class DiscordPromotionBotWorker(
             .Select(x => new { x.Id, x.Username })
             .ToListAsync(ct);
         var observed = missingPlayers.Count == 0 ? null : await ReviewCases.ReadAsync(db, ct);
+        // Cached reads can nominate a repair/recovery, never authorize one.
+        // All subjects and versions above predate this scan's first provider
+        // read. Refresh each provider at most once for the whole decision batch.
+        TempleRosterLookupResult? freshTemple = null;
+        IReadOnlyDictionary<string, string>? freshWom = null;
+        async Task<(bool? Temple, bool? Wom)> ConfirmAsync(string username)
+        {
+            if (freshTemple is null)
+            {
+                freshTemple = await FetchTempleGroupUsernamesAsync(templeGroupIdForSelfHeal, ct);
+                if (freshTemple.Succeeded)
+                {
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    timeout.CancelAfter(TimeSpan.FromSeconds(10));
+                    try { freshWom = await wiseOldManClient.GetMemberRolesFreshAsync(timeout.Token); }
+                    catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or
+                        OperationCanceledException or WiseOldManRateLimitException or InvalidOperationException or NotSupportedException)
+                    {
+                        logger.LogDebug("Fresh WOM roster unavailable. Missing-member decisions deferred.");
+                    }
+                }
+            }
+            if (!freshTemple.Succeeded || freshWom is null) return (null, null);
+            return (freshTemple.Usernames.Contains(NormalizeUsername(username)),
+                MissingReviewLifecycle.WomMembership(freshWom, username));
+        }
+
         foreach (var mp in missingPlayers)
         {
             if (ReviewCases.AwaitingTempleHandoff(openTempleNameChanges, mp.Id, mp.Username)) continue;
@@ -6670,7 +6720,8 @@ public class DiscordPromotionBotWorker(
             var inWom = await wiseOldManClient.IsMemberForReconciliationAsync(mp.Username, ct);
             if (inWom) continue;
 
-            if (observed?.Get(mp.Id) is { WomRequiredId: null } review && review.Player.Username == mp.Username)
+            if (observed?.Get(mp.Id) is { WomRequiredId: null } review && review.Player.Username == mp.Username &&
+                MissingReviewLifecycle.HasSingleOwner(observed, review) && await ConfirmAsync(mp.Username) is (true, false))
                 await RepairMissingRequirementAsync(db, review, "WOM_MISSING_ACTION_REQUIRED", ct);
         }
 
@@ -6718,7 +6769,13 @@ public class DiscordPromotionBotWorker(
             var womAdded = await wiseOldManClient.IsMemberForReconciliationAsync(player.Username, ct);
             if (womAdded)
             {
-                await ResolveWomLiveCheckAsync(review, templeAdded.Value, ct);
+                // The reload can see a later episode that did not exist during
+                // self-heal. Never apply this batch's observations to that row.
+                var original = observed?.Get(player.Id);
+                if (original is null || !original.Matches(review.Version) ||
+                    !MissingReviewLifecycle.HasSingleOwner(observed!, original)) continue;
+                if (await ConfirmAsync(player.Username) is (bool presentInTemple, true))
+                    await ResolveWomLiveCheckAsync(original, presentInTemple, ct);
                 continue;
             }
             var discordGuess = await GuessDiscordMemberForPlayerAsync(db, player.Id, player.Username, ct);
@@ -6846,11 +6903,12 @@ public class DiscordPromotionBotWorker(
 
     // Never recreate an episode an admin resolved during the provider lookup.
     private static async Task RepairMissingRequirementAsync(
-        TrackerDbContext db, ReviewCase observed, string eventType, CancellationToken ct)
+        TrackerDbContext db, ReviewCase observed, string eventType, CancellationToken ct, DateTimeOffset? templeSighting = null)
     {
-        if (observed.Player.Status != PlayerStatus.MISSING_PENDING_REVIEW) return;
-        await using var tx = await ReviewCases.LockAsync(db, ct, observed.Player.Id);
-        if (!await observed.IsCurrentAsync(db, ct)) return;
+        var gate = await ReviewCases.LockMissingAsync(db, observed.Player.Id, ct);
+        if (!gate.Acquired) return;
+        await using var tx = gate.Transaction;
+        if (!await MissingReviewLifecycle.IsObservationCurrentAsync(db, observed, ct, templeSighting)) return;
         var now = DateTimeOffset.UtcNow;
         db.LifecycleEvents.Add(new LifecycleEvent
         {
@@ -6871,13 +6929,15 @@ public class DiscordPromotionBotWorker(
         if (!review.IsMissing || review.WomRequiredId is not int requiredId) return;
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-        await using var tx = await ReviewCases.LockAsync(db, ct, review.Player.Id);
+        var gate = await ReviewCases.LockMissingAsync(db, review.Player.Id, ct);
+        if (!gate.Acquired) return;
+        await using var tx = gate.Transaction;
         var player = await db.Players.SingleOrDefaultAsync(p => p.Id == review.Player.Id, ct);
         if (player?.Status != PlayerStatus.MISSING_PENDING_REVIEW || player.Username != review.Player.Username) return;
         var events = await db.LifecycleEvents.Where(e => e.PlayerId == player.Id && e.Status == "OPEN" &&
             review.EventIds.Contains(e.Id)).ToListAsync(ct);
         var required = events.SingleOrDefault(e => e.Id == requiredId && e.EventType == "WOM_MISSING_ACTION_REQUIRED");
-        if (required is null || !await review.IsCurrentAsync(db, ct)) return;
+        if (required is null || !await MissingReviewLifecycle.IsObservationCurrentAsync(db, review, ct)) return;
 
         required.Status = "DONE";
         if (templeAdded)
@@ -12815,19 +12875,10 @@ Shows all currently ignored players in:
         member switch { true => "Added", false => "Missing", null => "Unknown" };
 
     private static async Task<bool?> IsPlayerInWiseOldManGroupAsync(
-        IWiseOldManClient wiseOldManClient,
-        string username,
-        int groupId,
-        CancellationToken ct,
-        bool requireFresh = false)
+        IWiseOldManClient wiseOldManClient, string username, int groupId, CancellationToken ct)
     {
         if (groupId <= 0) return null;
-        var role = requireFresh
-            ? await wiseOldManClient.GetMemberRoleFreshAsync(username, ct)
-            : await wiseOldManClient.GetMemberRoleAsync(username, ct);
-        // A successful fresh lookup returns null only for an absent player.
-        if (requireFresh && role is not null && string.IsNullOrWhiteSpace(role)) return null;
-        return !string.IsNullOrWhiteSpace(role);
+        return !string.IsNullOrWhiteSpace(await wiseOldManClient.GetMemberRoleAsync(username, ct));
     }
 
     private static Embed BuildTempleResultEmbed(string title, bool success, int groupId, List<string> players, string details)

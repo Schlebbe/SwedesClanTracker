@@ -276,6 +276,49 @@ public sealed class ReviewControllerTests
     }
 
     [Theory]
+    [InlineData("dash-before")]
+    [InlineData("dash-during")]
+    [InlineData("sighting")]
+    [InlineData("failed-delete")]
+    public async Task Removal_respects_WOM_aliases_and_newer_Temple_sightings(string scenario)
+    {
+        var options = new DbContextOptionsBuilder<TrackerDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
+        await using var db = new TrackerDbContext(options);
+        await using var other = new TrackerDbContext(options);
+        var (controller, http, player, required, pending, version) = await SeedMissingAsync(db, username: "Test Player");
+        var alias = new Player { Username = "TEST-PLAYER", Status = PlayerStatus.ACTIVE };
+        if (scenario == "dash-before")
+        {
+            other.Add(alias);
+            await other.SaveChangesAsync();
+        }
+        if (scenario == "failed-delete") http.WomCsv = "Player,Role\nTest-Player,Commander";
+        http.DuringRequest = async () =>
+        {
+            if (http.Calls != 1) return;
+            if (scenario == "dash-during") other.Add(alias);
+            if (scenario == "sighting") (await other.Players.SingleAsync()).LastSeen = DateTimeOffset.UtcNow;
+            await other.SaveChangesAsync();
+        };
+        var result = await controller.RemoveFromDb(player.Id, default, version);
+        if (scenario == "failed-delete")
+        {
+            Assert.IsType<BadRequestObjectResult>(result);
+            Assert.Equal(HttpMethod.Delete, Assert.Single(http.WomMethods));
+        }
+        else
+        {
+            Assert.IsType<ConflictObjectResult>(result);
+            Assert.Empty(http.WomMethods);
+            Assert.Equal(scenario == "dash-before" ? 0 : 1, http.Calls);
+        }
+        Assert.Equal(PlayerStatus.MISSING_PENDING_REVIEW, player.Status);
+        Assert.Equal("OPEN", required.Status);
+        Assert.Equal(PromotionStatus.PENDING, pending.Status);
+        Assert.False(await db.LifecycleEvents.AnyAsync(e => e.EventType.EndsWith("_APPLIED")));
+    }
+
+    [Theory]
     [InlineData("0")]
     [InlineData("bad-id")]
     [InlineData("987")]
@@ -398,9 +441,9 @@ public sealed class ReviewControllerTests
     }
 
     private static async Task<(ReviewController, FakeHttp, Player, LifecycleEvent, PromotionCandidate, string?)>
-        SeedMissingAsync(TrackerDbContext db, IConfiguration? configuration = null)
+        SeedMissingAsync(TrackerDbContext db, IConfiguration? configuration = null, string username = "Missing")
     {
-        var player = new Player { Username = "Missing", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        var player = new Player { Username = username, Status = PlayerStatus.MISSING_PENDING_REVIEW };
         db.Add(player);
         await db.SaveChangesAsync();
         var required = new LifecycleEvent

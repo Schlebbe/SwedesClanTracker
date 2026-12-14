@@ -128,6 +128,11 @@ unavailable or malformed roster is not an empty one. If the member has returned
 or absence is unconfirmed, no removal is attempted and the review stays open
 (web: **409**, `NOT_APPLIED`). Refresh the review after the next scan. The
 origin check is recorded as membership evidence, not as a write request.
+An ambiguous WOM identity (including dash, underscore or whitespace aliases),
+a busy decision lock, or a new Temple sighting during a Temple absence check
+also blocks removal. The roster check and external write are separate requests:
+database locks cannot prevent an upstream change between them.
+
 The worker also rechecks the exact episode under lock before automatically
 reactivating a returned member or repairing a missing card. Neither a newer
 episode nor an intervening operator decision can be resolved by that old check.

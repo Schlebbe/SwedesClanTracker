@@ -15,6 +15,10 @@ public interface IWiseOldManClient
     /// </summary>
     Task<string?> GetMemberRoleFreshAsync(string username, CancellationToken ct) =>
         throw new NotSupportedException("Fresh Wise Old Man role observations are not supported by this client.");
+    // Missing-member decisions must examine every equivalent roster key, not
+    // inherit an exact-key miss or a cached snapshot as proof of absence.
+    Task<IReadOnlyDictionary<string, string>> GetMemberRolesFreshAsync(CancellationToken ct) =>
+        throw new NotSupportedException("Fresh Wise Old Man roster observations are not supported by this client.");
     Task<IReadOnlyDictionary<string, string>> GetMemberRolesAsync(CancellationToken ct);
     // Reconciliation may reuse a valid snapshot but not an expired snapshot on failure.
     // Implementations with stale fallback must override these defaults.
@@ -127,6 +131,9 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
         var normalized = NormalizeUsername(username);
         return roles.TryGetValue(normalized, out var role) ? role : null;
     }
+
+    public async Task<IReadOnlyDictionary<string, string>> GetMemberRolesFreshAsync(CancellationToken ct) =>
+        new Dictionary<string, string>(await GetRolesAsync(ct, RosterRead.Fresh), StringComparer.OrdinalIgnoreCase);
 
     public async Task<IReadOnlyDictionary<string, string>> GetMemberRolesForReconciliationAsync(CancellationToken ct)
     {
@@ -315,8 +322,8 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
             // A failed DELETE can only be treated as idempotent success after a
             // successful fresh roster observation. A cached/stale absence is not
             // enough because the snapshot may predate the failed mutation.
-            var roleAfter = await GetMemberRoleFreshAsync(normalizedUsername, ct);
-            if (string.IsNullOrWhiteSpace(roleAfter))
+            var roster = await GetMemberRolesFreshAsync(ct);
+            if (MissingReviewLifecycle.WomMembership(roster, normalizedUsername) is false)
             {
                 return (true, $"WOM remove returned {(int)response.StatusCode}, but member is not present.");
             }

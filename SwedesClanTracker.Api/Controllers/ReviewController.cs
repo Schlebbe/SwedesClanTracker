@@ -193,12 +193,13 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
         var cases = await ReviewCases.ReadAsync(db, ct);
         var review = cases.Get(id);
         if (review is null && !await db.Players.AnyAsync(x => x.Id == id, ct)) return NotFound();
-        if (review is null || !review.Matches(reviewVersion) || cases.IsControlled(review.Player) ||
-            cases.IsAmbiguous(review.Player.Username) || !review.IsMissing || !review.TempleRequiredId.HasValue)
+        if (review is null || !review.Matches(reviewVersion) || !MissingReviewLifecycle.HasSingleOwner(cases, review) ||
+            !review.IsMissing || !review.TempleRequiredId.HasValue)
             return Conflict(ReviewCases.Stale);
 
         // A pending card is not evidence that Temple still omits this member.
         // Do the read before locking, even when WOM writes are disabled.
+        var sighting = await MissingReviewLifecycle.LastSightingAsync(db, id, ct);
         var providers = new MissingProviderOutcomes();
         var client = httpClientFactory.CreateClient();
         bool? present;
@@ -215,10 +216,12 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
         providers.Temple = providers.Temple.WithMembership(present);
         if (present is not false) return Conflict(NotApplied(providers, MissingReviewLifecycle.RemovalBlocked));
 
-        await using var tx = await ReviewCases.LockAsync(db, ct, id);
+        var gate = await ReviewCases.LockMissingAsync(db, id, ct);
+        if (!gate.Acquired) return Conflict(NotApplied(providers, MissingReviewLifecycle.Busy));
+        await using var tx = gate.Transaction;
         var p = await db.Players.FirstOrDefaultAsync(x => x.Id == id, ct);
         if (p is null || p.Username != review.Player.Username || p.Status != review.Player.Status ||
-            !await MissingReviewLifecycle.IsRemovalCurrentAsync(db, review, ct))
+            !await MissingReviewLifecycle.IsObservationCurrentAsync(db, review, ct, sighting))
             return Conflict(NotApplied(providers, ReviewCases.ChangedDuringRequest));
 
         var womGroupId = config.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
@@ -231,7 +234,7 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
         }
         else providers.Wom = new(MissingWrite.SkippedUnconfigured);
 
-        if (!await MissingReviewLifecycle.IsRemovalCurrentAsync(db, review, ct))
+        if (!await MissingReviewLifecycle.IsObservationCurrentAsync(db, review, ct, sighting))
             return Conflict(NotApplied(providers, ReviewCases.ChangedDuringRequest));
         QueueTempleMissingDiscordUpdate(review, "remove", providers);
 
@@ -370,7 +373,7 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
             using var response = await client.GetAsync($"https://api.wiseoldman.net/v2/groups/{groupId}/csv", ct);
             if (response.StatusCode != System.Net.HttpStatusCode.OK) return null;
             var csv = await response.Content.ReadAsStringAsync(ct);
-            return WiseOldManClient.ParseRoles(csv).ContainsKey(UsernameRules.NormalizeUsername(username));
+            return MissingReviewLifecycle.WomMembership(WiseOldManClient.ParseRoles(csv), username);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
