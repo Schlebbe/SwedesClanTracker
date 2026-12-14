@@ -547,9 +547,9 @@ public class DiscordPromotionBotWorker(
 
             // A merge can move a still-pending candidate, including while Discord
             // is accepting the card. Do not relabel an old render as the new owner's.
-            async Task<(int? PlayerId, bool Current)> ReadDeliveryAsync(CancellationToken token)
+            async Task<(int? PlayerId, bool Current)> ReadDeliveryAsync(TrackerDbContext store, CancellationToken token)
             {
-                var live = await db.PromotionCandidates.AsNoTracking().Where(x => x.Id == c.Id)
+                var live = await store.PromotionCandidates.AsNoTracking().Where(x => x.Id == c.Id)
                     .Select(x => new
                     {
                         x.PlayerId,
@@ -559,8 +559,8 @@ public class DiscordPromotionBotWorker(
                             x.CandidateType == c.CandidateType && x.WomRoleAtEvaluation == c.WomRoleAtEvaluation
                     }).SingleOrDefaultAsync(token);
                 return (live?.PlayerId, live?.Matches == true &&
-                    !await MergeReviewPolicy.BlocksPromotionAsync(db, c.PlayerId, c.PlayerName, token) &&
-                    await PromotionPostSlotAvailableAsync(db, c.PlayerId, c.Id, postedEvent, token));
+                    !await MergeReviewPolicy.BlocksPromotionAsync(store, c.PlayerId, c.PlayerName, token) &&
+                    await PromotionPostSlotAvailableAsync(store, c.PlayerId, c.Id, postedEvent, token));
             }
 
             // A retry can outlive the lease. A definite denial is terminal: the
@@ -579,49 +579,90 @@ public class DiscordPromotionBotWorker(
             var sent = false;
             try
             {
-                if (!(await ReadDeliveryAsync(ct)).Current) continue;
+                if (!(await ReadDeliveryAsync(db, ct)).Current) continue;
                 var msg = await channel.SendMessageAsync(embed: embed, components: builder);
                 sent = true;
+                if (msg.Id == 0 || msg.Channel.Id != channel.Id)
+                    throw new InvalidOperationException("Discord acknowledged an unexpected promotion message.");
 
                 // Discord acknowledged the send. Keep its coordinates through a
                 // shutdown request, with a separate bounded local finalization.
                 // Match the decision lock order; never hold locks over Discord.
                 using var finish = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                await using var tx = await ReviewCases.LockAsync(db, finish.Token, c.PlayerId);
-                if (tx is not null)
-                    await db.Database.ExecuteSqlAsync(
-                        $"""SELECT 1 FROM "PromotionCandidates" WHERE "Id" = {c.Id} FOR UPDATE""", finish.Token);
-                var delivery = await ReadDeliveryAsync(finish.Token);
-                if (delivery.Current)
+                async Task<bool> SaveReceiptAsync(TrackerDbContext store, bool retry)
                 {
-                    db.LifecycleEvents.Add(new LifecycleEvent
+                    await using var tx = await ReviewCases.LockAsync(store, finish.Token, c.PlayerId);
+                    if (tx is not null)
+                        await store.Database.ExecuteSqlAsync(
+                            $"""SELECT 1 FROM "PromotionCandidates" WHERE "Id" = {c.Id} FOR UPDATE""", finish.Token);
+                    var receiptLease = lease;
+                    if (retry)
                     {
-                        PlayerId = c.PlayerId,
-                        EventType = "PROMOTION_DISCORD_POSTED",
-                        MetadataJson = BuildPromotionPostedMetadata(
-                            c.Id,
-                            c.PlayerName,
-                            msg.Id,
-                            channel.Id,
-                            renderFingerprint,
-                            discordGuess),
-                        Status = "DONE",
-                        CreatedAt = DateTimeOffset.UtcNow
-                    });
+                        receiptLease = await store.LifecycleEvents
+                            .FromSqlInterpolated($"""SELECT * FROM "LifecycleEvents" WHERE "Id" = {lease.Id} FOR UPDATE""")
+                            .SingleAsync(finish.Token);
+                        if (receiptLease.EventType != "DISCORD_POST_LEASE" || receiptLease.Status != "OPEN" ||
+                            receiptLease.MetadataJson != lease.MetadataJson ||
+                            PickLifecycleDateTimeOffset(ReadLifecycleMetadata(receiptLease.MetadataJson), "LeaseUntilUtc")
+                                is not { } until || until <= DateTimeOffset.UtcNow)
+                            throw new InvalidOperationException("Promotion delivery no longer owns its post lease.");
+                    }
+                    var delivery = await ReadDeliveryAsync(store, finish.Token);
+                    if (retry && delivery.PlayerId.HasValue && receiptLease.PlayerId != delivery.PlayerId)
+                        throw new InvalidOperationException("Promotion delivery lease belongs to a different player.");
+                    if (delivery.Current)
+                    {
+                        store.LifecycleEvents.Add(new LifecycleEvent
+                        {
+                            PlayerId = c.PlayerId,
+                            EventType = "PROMOTION_DISCORD_POSTED",
+                            MetadataJson = BuildPromotionPostedMetadata(
+                                c.Id,
+                                c.PlayerName,
+                                msg.Id,
+                                channel.Id,
+                                renderFingerprint,
+                                discordGuess),
+                            Status = "DONE",
+                            CreatedAt = DateTimeOffset.UtcNow
+                        });
+                    }
+                    else
+                    {
+                        // A merge also transfers the lease. It identifies the original
+                        // history even if sync has since removed the candidate entirely.
+                        var ownerId = delivery.PlayerId ?? await store.LifecycleEvents.AsNoTracking()
+                            .Where(x => x.Id == receiptLease.Id).Select(x => x.PlayerId).SingleAsync(finish.Token);
+                        ScheduleChannelMessageDelete(store, ownerId, channel.Id, msg.Id, "PROMOTION_DISCORD_DELETE_SCHEDULED",
+                            new { CandidateId = c.Id, Reason = StalePromotionDelivery }, _cleanupClock.GetUtcNow());
+                    }
+                    receiptLease.Status = "DONE";
+                    await store.SaveChangesAsync(finish.Token);
+                    if (tx is not null) await tx.CommitAsync(finish.Token);
+                    return delivery.Current;
                 }
-                else
+
+                bool registered;
+                try
                 {
-                    // A merge also transfers the lease. It identifies the original
-                    // history even if sync has since removed the candidate entirely.
-                    var ownerId = delivery.PlayerId ?? await db.LifecycleEvents.AsNoTracking()
-                        .Where(x => x.Id == lease.Id).Select(x => x.PlayerId).SingleAsync(finish.Token);
-                    ScheduleChannelMessageDelete(db, ownerId, channel.Id, msg.Id, "PROMOTION_DISCORD_DELETE_SCHEDULED",
-                        new { CandidateId = c.Id, Reason = StalePromotionDelivery }, _cleanupClock.GetUtcNow());
+                    registered = await SaveReceiptAsync(db, retry: false);
                 }
-                lease.Status = "DONE";
-                await db.SaveChangesAsync(finish.Token);
-                if (tx is not null) await tx.CommitAsync(finish.Token);
-                if (delivery.Current) RecordMessagePatched(msg.Id, renderFingerprint);
+                catch (Exception ex) when (!finish.IsCancellationRequested &&
+                    ex.GetBaseException() is Npgsql.PostgresException
+                    {
+                        SqlState: Npgsql.PostgresErrorCodes.SerializationFailure or Npgsql.PostgresErrorCodes.DeadlockDetected
+                    })
+                {
+                    // PostgreSQL explicitly aborted this transaction. Never replay a
+                    // send, an uncertain commit or a failed retry. Start clean and
+                    // take the same locks before reassessing this exact delivery.
+                    db.ChangeTracker.Clear();
+                    logger.LogWarning("Retrying aborted promotion receipt for candidate {CandidateId}, message {MessageId}.",
+                        c.Id, msg.Id);
+                    await using var retryScope = scopeFactory.CreateAsyncScope();
+                    registered = await SaveReceiptAsync(retryScope.ServiceProvider.GetRequiredService<TrackerDbContext>(), retry: true);
+                }
+                if (registered) RecordMessagePatched(msg.Id, renderFingerprint);
                 ct.ThrowIfCancellationRequested();
             }
             finally
