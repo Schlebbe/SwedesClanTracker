@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
 using SwedesClanTracker.Core;
 using SwedesClanTracker.Worker;
 
@@ -765,6 +766,112 @@ public class TrackerSyncServiceTests
 
         Assert.Contains(events, x => x.EventType == "WOM_RANK_MISMATCH_REQUIRED" && x.Status == "DONE");
         Assert.DoesNotContain(events, x => x.EventType == "WOM_ONLY_ACTION_REQUIRED" && x.Status == "OPEN");
+    }
+
+    [Theory]
+    [InlineData("""{"error":"Player not found"}""")]
+    [InlineData("""{"data":{"Overall_level":2200,"Ehb":null,"Ehp":0}}""")]
+    [InlineData("""{"data":{"Overall_level":0,"Ehb":0,"Ehp":0,"Collections":0}}""")]
+    [InlineData("""{"error":"Player not found","data":{"Overall_level":2200,"Ehb":0,"Ehp":0,"Collections":0}}""")]
+    public async Task Stale_Temple_name_with_unusable_stats_preserves_history_and_pending_reviews(string response)
+    {
+        await using var db = CreateDbContext();
+        var lastGood = DateTimeOffset.UtcNow.AddDays(-1);
+        var previous = new Player
+        {
+            Username = "OldName", Status = PlayerStatus.ACTIVE, CurrentRank = "Commander",
+            EligibleRank = "Captain", LastSeen = lastGood, LastSynced = lastGood,
+            StoredPetCount = 3, ManualPetOverride = 5
+        };
+        // A retained level and small EHB/EHP drops can pass the numeric contamination guard.
+        var snapshot = new PlayerSnapshot
+        {
+            Player = previous, Timestamp = lastGood, TotalLevel = 2200,
+            Ehb = 80, Ehp = 120, Collections = 800, PetCount = 5
+        };
+        var promotion = new PromotionCandidate
+        {
+            Player = previous, OldRank = "Commander", NewRank = "Captain", CreatedAt = lastGood
+        };
+        db.AddRange(snapshot, promotion);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        // WOM changed first. Temple still lists the old name until a manual rename.
+        using var handler = new OldNameHandler(response);
+        using var http = new HttpClient(handler);
+        var sync = new TrackerSyncService(db, new TempleClient(http, NullLogger<TempleClient>.Instance),
+            new FakeWiseOldManClient(new Dictionary<string, string> { ["NewName"] = "Commander" }));
+        var queue = new PlayerUpdateQueue();
+        await TrackerWorker.QueueRosterAsync(sync, db, queue, default);
+        Assert.True(queue.TryDequeue(out var id));
+        Assert.Equal(previous.Id, id);
+        await sync.ProcessPlayerAsync(id, default);
+        db.ChangeTracker.Clear();
+
+        var player = await db.Players.SingleAsync();
+        Assert.True(handler.RequestedStats);
+        Assert.Equal("OldName", player.Username);
+        Assert.Equal(PlayerStatus.MISSING_PENDING_REVIEW, player.Status);
+        Assert.Equal(lastGood, player.LastSynced);
+        Assert.Equal("Commander", player.CurrentRank);
+        Assert.Equal("Captain", player.EligibleRank);
+        Assert.Equal(3, player.StoredPetCount);
+        Assert.Equal(5, player.ManualPetOverride);
+        var retained = await db.PlayerSnapshots.SingleAsync();
+        Assert.Equal(snapshot.Id, retained.Id);
+        Assert.True(snapshot.HasSameStats(retained));
+        var pending = await db.PromotionCandidates.SingleAsync();
+        Assert.Equal(promotion.Id, pending.Id);
+        Assert.Equal(PromotionStatus.PENDING, pending.Status);
+        Assert.Equal("Captain", pending.NewRank);
+        var reviews = await db.LifecycleEvents.Where(e => e.Status == "OPEN").ToListAsync();
+        Assert.Contains(reviews, e => e.EventType == "WOM_MISSING_ACTION_REQUIRED" && e.PlayerId == id);
+        Assert.Contains(reviews, e => e.EventType == "WOM_ONLY_ACTION_REQUIRED" &&
+            LifecycleMetadataMatcher.HasStringProperty(e.MetadataJson, "Username", "NewName"));
+    }
+
+    [Fact]
+    public async Task Accepts_explicit_zero_metrics_in_a_successful_Temple_sample()
+    {
+        await using var db = CreateDbContext();
+        using var http = new HttpClient(new OldNameHandler(
+            """{"data":{"Overall_level":2200,"Ehb":0,"Ehp":0,"Collections":0}}"""));
+        var sync = new TrackerSyncService(db, new TempleClient(http, NullLogger<TempleClient>.Instance),
+            new FakeWiseOldManClient(new Dictionary<string, string> { ["OldName"] = "Brassican" }));
+        var queue = new PlayerUpdateQueue();
+        await TrackerWorker.QueueRosterAsync(sync, db, queue, default);
+        Assert.True(queue.TryDequeue(out var id));
+        await sync.ProcessPlayerAsync(id, default);
+        db.ChangeTracker.Clear();
+
+        var snapshot = await db.PlayerSnapshots.SingleAsync();
+        Assert.Equal(2200, snapshot.TotalLevel);
+        Assert.Equal(0, snapshot.Ehb);
+        Assert.Equal(0, snapshot.Ehp);
+        Assert.Equal(0, snapshot.Collections);
+        Assert.Equal(7, snapshot.PetCount);
+        var player = await db.Players.SingleAsync();
+        Assert.Equal(snapshot.Timestamp, player.LastSynced);
+        Assert.Equal("Commander", player.EligibleRank);
+    }
+
+    private sealed class OldNameHandler(string stats) : HttpMessageHandler
+    {
+        public bool RequestedStats { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/player_stats.php") RequestedStats = true;
+            var json = request.RequestUri.AbsolutePath switch
+            {
+                "/api/groupmembers.php" => """["OldName"]""",
+                "/api/player_stats.php" when request.RequestUri.Query.Contains("player=OldName&") => stats,
+                "/api/collection-log/player_collection_log.php" => """{"data":{"total_collections_in_response":7}}""",
+                _ => throw new InvalidOperationException("Unexpected Temple request.")
+            };
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(json) });
+        }
     }
 
     [Fact]

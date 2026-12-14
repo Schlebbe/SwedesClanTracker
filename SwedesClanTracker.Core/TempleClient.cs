@@ -41,6 +41,10 @@ public class TempleClient(HttpClient httpClient, ILogger<TempleClient> logger, I
     {
         var raw = await GetStringWithRetryAsync($"https://templeosrs.com/api/player_stats.php?player={Uri.EscapeDataString(username)}&bosses=1", ct);
         using var doc = JsonDocument.Parse(raw);
+        // A failed lookup can still carry parseable placeholder stats. Zeroes alone are valid.
+        if (doc.RootElement.TryGetProperty("error", out var error) &&
+            error.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(error.GetString()))
+            return null;
         if (!doc.RootElement.TryGetProperty("data", out var data)) return null;
         int lvl = data.GetProperty("Overall_level").GetInt32();
         var ehb = ResolvePrimaryEhb(data);
