@@ -22,8 +22,10 @@ public class DiscordPromotionBotWorker(
     IPlayerUpdateQueue queue,
     AppStatusReporter statusReporter,
     ILogger<DiscordPromotionBotWorker> logger,
-    DiscordPromotionBotWorkerTestHooks? testHooks = null) : BackgroundService
+    DiscordPromotionBotWorkerTestHooks? testHooks = null,
+    TimeProvider? cleanupClock = null) : BackgroundService
 {
+    private readonly TimeProvider _cleanupClock = cleanupClock ?? TimeProvider.System;
     private DiscordSocketClient? _client;
     private DiscordBotOptions _options = new();
     private int _discordDeleteDelayMinutes = 5;
@@ -3950,7 +3952,7 @@ public class DiscordPromotionBotWorker(
             if (hasAnyDeleteForCandidate) return;
         }
 
-        var now = DateTimeOffset.UtcNow;
+        var now = _cleanupClock.GetUtcNow();
         var deleteAfter = now.AddMinutes(_discordDeleteDelayMinutes);
         var hardDeleteAfter = now.AddMinutes(_discordDeleteHardCapMinutes);
         ScheduleChannelMessageDelete(
@@ -3982,10 +3984,10 @@ public class DiscordPromotionBotWorker(
         bool dedupeCompletedSchedules = true,
         bool extendExistingSchedule = false)
     {
-        var now = DateTimeOffset.UtcNow;
+        var now = _cleanupClock.GetUtcNow();
         var deleteAfter = deleteAfterUtc ?? now.AddMinutes(Math.Min(_discordDeleteDelayMinutes, _discordDeleteHardCapMinutes));
         var hardDeleteAfter = hardDeleteAfterUtc ?? now.AddMinutes(_discordDeleteHardCapMinutes);
-        if (hardDeleteAfter < deleteAfter) hardDeleteAfter = deleteAfter;
+        if (hardDeleteAfter < deleteAfter) deleteAfter = hardDeleteAfter;
 
         if (messageId.HasValue)
         {
@@ -4043,7 +4045,7 @@ public class DiscordPromotionBotWorker(
         var hardDeleteAfterUtc = existingHardDeleteAfterUtc.HasValue && existingHardDeleteAfterUtc.Value > requestedHardDeleteAfterUtc
             ? existingHardDeleteAfterUtc.Value
             : requestedHardDeleteAfterUtc;
-        if (hardDeleteAfterUtc < deleteAfterUtc) hardDeleteAfterUtc = deleteAfterUtc;
+        if (hardDeleteAfterUtc < deleteAfterUtc) deleteAfterUtc = hardDeleteAfterUtc;
 
         var metadata = ParseLifecycleMetadataObject(scheduledDelete.MetadataJson);
         metadata["DeleteAfterUtc"] = deleteAfterUtc;
@@ -4392,9 +4394,18 @@ public class DiscordPromotionBotWorker(
              x.EventType == "TEMPLE_MISSING_DISCORD_DELETE_SCHEDULED" ||
              x.EventType == "WOM_MISSING_DISCORD_DELETE_SCHEDULED" ||
              x.EventType == "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED") &&
-            (x.Status == "OPEN" || x.Status == "DONE") &&
+            (x.Status == "OPEN" || x.Status == "DONE" || x.Status == "FAILED") &&
             x.MetadataJson.Contains(messageIdText))
             .ToListAsync(ct);
+        // Reconciliation must not bypass a terminal failure or restart a retry
+        // loop on every maintenance pass. A failure is not proof of deletion.
+        if (deleteRows.Any(x => x.Status == "FAILED" &&
+            MetadataUlongEquals(x.MetadataJson, "DiscordMessageId", messageId) &&
+            (MetadataStringEquals(x.MetadataJson, "DeletionOutcome", "REJECTED") ||
+             MetadataStringEquals(x.MetadataJson, "DeletionOutcome", "EXPIRED") ||
+             MetadataStringEquals(x.MetadataJson, "DeletionOutcome", "WOM_ACTION_MISSING"))))
+            return;
+
         var matchingDeleteRows = deleteRows.Where(x =>
             DiscordDeleteScheduleMatcher.MatchesOpenOrCompletedSchedule(x, messageId));
         var hasScheduledDelete = matchingDeleteRows.Any();
@@ -4421,39 +4432,31 @@ public class DiscordPromotionBotWorker(
             return;
         }
 
-        var now = DateTimeOffset.UtcNow;
+        var now = _cleanupClock.GetUtcNow();
         var preferredDeleteAt = messageCreatedAt.AddMinutes(_discordDeleteDelayMinutes);
         var hardDeleteAt = messageCreatedAt.AddMinutes(_discordDeleteHardCapMinutes);
         var dueAt = preferredDeleteAt <= hardDeleteAt ? preferredDeleteAt : hardDeleteAt;
 
         if (dueAt <= now)
         {
+            // An existing job owns the channel retry window and may have
+            // been extended by a more recent operator action.
+            if (hasScheduledDelete) return;
+
             var channel = await ResolveMessageChannelAsync(channelId);
             if (channel is not null)
             {
                 try
                 {
                     await channel.DeleteMessageAsync(messageId);
-                    await RecordCompletedMessageDeleteAsync(
-                        db,
-                        preferredPlayerId,
-                        channelId,
-                        messageId,
-                        eventType,
-                        extraMetadata,
-                        ct);
+                    await RecordMessageDeleteResultAsync(
+                        db, preferredPlayerId, channelId, messageId, eventType, extraMetadata, "DELETED", ct);
                     return;
                 }
                 catch (Discord.Net.HttpException ex) when (IsDiscordMessageMissingOrInaccessible(ex))
                 {
-                    await RecordCompletedMessageDeleteAsync(
-                        db,
-                        preferredPlayerId,
-                        channelId,
-                        messageId,
-                        eventType,
-                        extraMetadata,
-                        ct);
+                    await RecordMessageDeleteResultAsync(
+                        db, preferredPlayerId, channelId, messageId, eventType, extraMetadata, ChannelDeleteFailure(ex), ct);
                     return;
                 }
                 catch (Exception ex)
@@ -4494,26 +4497,27 @@ public class DiscordPromotionBotWorker(
             extendExistingSchedule: extendExistingSchedule);
     }
 
-    private async Task RecordCompletedMessageDeleteAsync(
+    private async Task RecordMessageDeleteResultAsync(
         TrackerDbContext db,
         int preferredPlayerId,
         ulong channelId,
         ulong messageId,
         string eventType,
         object extraMetadata,
+        string outcome,
         CancellationToken ct)
     {
         var ownerId = await ResolveLifecycleOwnerPlayerIdAsync(db, preferredPlayerId, ct);
         if (!ownerId.HasValue)
         {
             logger.LogWarning(
-                "Unable to record completed Discord delete for message {MessageId}; no valid player row exists for lifecycle ownership.",
+                "Unable to record Discord delete result for message {MessageId}; no valid player row exists for lifecycle ownership.",
                 messageId);
             return;
         }
 
-        var now = DateTimeOffset.UtcNow;
-        db.LifecycleEvents.Add(new LifecycleEvent
+        var now = _cleanupClock.GetUtcNow();
+        var row = new LifecycleEvent
         {
             PlayerId = ownerId.Value,
             EventType = eventType,
@@ -4525,9 +4529,10 @@ public class DiscordPromotionBotWorker(
                 HardDeleteAfterUtc = now,
                 Extra = extraMetadata
             }),
-            Status = "DONE",
             CreatedAt = now
-        });
+        };
+        FinishDelete(row, outcome);
+        db.LifecycleEvents.Add(row);
         await db.SaveChangesAsync(ct);
     }
 
@@ -4607,13 +4612,13 @@ public class DiscordPromotionBotWorker(
             logger.LogWarning("Unable to schedule interaction-response delete for command {CommandName}; no valid player row exists for lifecycle ownership.", command.CommandName);
             return;
         }
-        var now = DateTimeOffset.UtcNow;
+        var now = _cleanupClock.GetUtcNow();
         var deleteAfter = now.AddMinutes(Math.Min(_discordDeleteDelayMinutes, _discordDeleteHardCapMinutes));
         var hardDeleteAfter = now.AddMinutes(_discordDeleteHardCapMinutes);
         db.LifecycleEvents.Add(new LifecycleEvent
         {
             PlayerId = ownerId.Value,
-            EventType = "DISCORD_INTERACTION_RESPONSE_DELETE_SCHEDULED",
+            EventType = DiscordScheduledDelete.Original,
             MetadataJson = JsonUtil.Serialize(new
             {
                 InteractionId = command.Id,
@@ -4640,14 +4645,14 @@ public class DiscordPromotionBotWorker(
         var ownerId = await ResolveLifecycleOwnerPlayerIdAsync(db, 0, CancellationToken.None);
         if (!ownerId.HasValue) return;
 
-        var now = DateTimeOffset.UtcNow;
+        var now = _cleanupClock.GetUtcNow();
         var deleteAfter = now.AddMinutes(Math.Min(_discordDeleteDelayMinutes, _discordDeleteHardCapMinutes));
         var hardDeleteAfter = now.AddMinutes(_discordDeleteHardCapMinutes);
 
         db.LifecycleEvents.Add(new LifecycleEvent
         {
             PlayerId = ownerId.Value,
-            EventType = "DISCORD_INTERACTION_FOLLOWUP_DELETE_SCHEDULED",
+            EventType = DiscordScheduledDelete.Followup,
             MetadataJson = JsonUtil.Serialize(new
             {
                 InteractionId = component.Id,
@@ -4718,180 +4723,184 @@ public class DiscordPromotionBotWorker(
         if (_client is null) return;
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-        var now = DateTimeOffset.UtcNow;
-
         var scheduled = await db.LifecycleEvents
             .Where(x =>
                 (x.EventType == "PROMOTION_DISCORD_DELETE_SCHEDULED" ||
                  x.EventType == "TEMPLE_MISSING_DISCORD_DELETE_SCHEDULED" ||
                  x.EventType == "WOM_MISSING_DISCORD_DELETE_SCHEDULED" ||
                  x.EventType == "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED" ||
-                 x.EventType == "DISCORD_INTERACTION_RESPONSE_DELETE_SCHEDULED" ||
-                 x.EventType == "DISCORD_INTERACTION_FOLLOWUP_DELETE_SCHEDULED") &&
+                 x.EventType == DiscordScheduledDelete.Original ||
+                 x.EventType == DiscordScheduledDelete.Followup) &&
                 x.Status == "OPEN")
             .ToListAsync(ct);
-        if (scheduled.Count == 0) return;
-
-        foreach (var s in scheduled)
+        foreach (var row in scheduled)
         {
-            using var sd = JsonDocument.Parse(s.MetadataJson);
-            if (!TryReadDateTimeOffset(sd.RootElement, "DeleteAfterUtc", out var due))
+            ct.ThrowIfCancellationRequested();
+            var job = DiscordScheduledDelete.Read(row);
+            var now = _cleanupClock.GetUtcNow();
+            if (job is null)
             {
-                due = DateTimeOffset.MinValue;
+                FinishDelete(row, "INVALID");
             }
-            if (TryReadDateTimeOffset(sd.RootElement, "HardDeleteAfterUtc", out var hardCap) && hardCap < due)
+            else if (job is DiscordScheduledDelete.Interaction && now >= job.RetryUntil)
             {
-                due = hardCap;
+                FinishDelete(row, "EXPIRED");
             }
-            if (due > now) continue;
-
-            if (s.EventType == "DISCORD_INTERACTION_RESPONSE_DELETE_SCHEDULED")
+            else if (job.DueAt > now)
             {
-                if (!TryReadUlong(sd.RootElement, "ApplicationId", out var appId) ||
-                    !sd.RootElement.TryGetProperty("InteractionToken", out var tokenProp))
-                {
-                    s.Status = "DONE";
-                    continue;
-                }
-
-                var token = tokenProp.GetString();
-                if (string.IsNullOrWhiteSpace(token))
-                {
-                    s.Status = "DONE";
-                    continue;
-                }
-
-                try
-                {
-                    var client = httpClientFactory.CreateClient();
-                    var url = $"https://discord.com/api/v10/webhooks/{appId}/{token}/messages/@original";
-                    using var req = new HttpRequestMessage(HttpMethod.Delete, url);
-                    using var resp = await client.SendAsync(req, ct);
-                    if (resp.IsSuccessStatusCode ||
-                        resp.StatusCode == System.Net.HttpStatusCode.NotFound ||
-                        resp.StatusCode == System.Net.HttpStatusCode.Unauthorized ||
-                        resp.StatusCode == System.Net.HttpStatusCode.Forbidden)
-                    {
-                        s.Status = "DONE";
-                    }
-                }
-                catch
-                {
-                    logger.LogWarning(
-                        "Scheduled Discord interaction delete {LifecycleEventId} is due but failed; it will be retried.",
-                        s.Id);
-                    // keep OPEN for retry on transient network failures
-                }
                 continue;
             }
-
-            if (!TryReadUlong(sd.RootElement, "ChannelId", out var channelId) ||
-                !TryReadUlong(sd.RootElement, "DiscordMessageId", out var messageId))
+            else if (job is DiscordScheduledDelete.Interaction interaction)
             {
-                s.Status = "DONE";
-                continue;
+                await DeleteInteractionAsync(row, interaction, ct);
             }
-            if (s.EventType == "DISCORD_INTERACTION_FOLLOWUP_DELETE_SCHEDULED")
+            else if (job is DiscordScheduledDelete.Channel channel)
             {
-                if (!TryReadUlong(sd.RootElement, "ApplicationId", out var appId) ||
-                    !sd.RootElement.TryGetProperty("InteractionToken", out var tokenProp) ||
-                    !TryReadUlong(sd.RootElement, "FollowupMessageId", out var followupMessageId))
+                await DeleteChannelMessageAsync(db, row, channel, ct);
+            }
+
+            // Don't lose a successful result if the next job is interrupted.
+            if (db.Entry(row).State == EntityState.Modified) await db.SaveChangesAsync(ct);
+        }
+    }
+
+    private async Task DeleteInteractionAsync(
+        LifecycleEvent row, DiscordScheduledDelete.Interaction job, CancellationToken ct)
+    {
+        try
+        {
+            using var client = httpClientFactory.CreateClient(DiscordInteractionCleanupClient.Name);
+            using var request = job.CreateRequest();
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            var code = (int)response.StatusCode;
+            if (response.IsSuccessStatusCode)
+            {
+                FinishDelete(row, "DELETED");
+            }
+            else if (code == 404)
+            {
+                FinishDelete(row, "NOT_FOUND");
+            }
+            else if (code is 408 or 429 or >= 500)
+            {
+                var retry = response.Headers.RetryAfter;
+                var now = _cleanupClock.GetUtcNow();
+                var retryAt = retry?.Delta is { } delay && delay < job.RetryUntil - now
+                    ? now + delay
+                    : retry?.Date ?? job.RetryUntil;
+                if (retry is not null && retryAt > now)
                 {
-                    s.Status = "DONE";
-                    continue;
+                    var data = ParseLifecycleMetadataObject(row.MetadataJson);
+                    data["RetryAfterUtc"] = retryAt;
+                    row.MetadataJson = data.ToJsonString();
                 }
-
-                var token = tokenProp.GetString();
-                if (string.IsNullOrWhiteSpace(token))
-                {
-                    s.Status = "DONE";
-                    continue;
-                }
-
-                try
-                {
-                    var client = httpClientFactory.CreateClient();
-                    var url = $"https://discord.com/api/v10/webhooks/{appId}/{token}/messages/{followupMessageId}";
-                    using var req = new HttpRequestMessage(HttpMethod.Delete, url);
-                    using var resp = await client.SendAsync(req, ct);
-                    if (resp.IsSuccessStatusCode ||
-                        resp.StatusCode == System.Net.HttpStatusCode.NotFound ||
-                        resp.StatusCode == System.Net.HttpStatusCode.Unauthorized ||
-                        resp.StatusCode == System.Net.HttpStatusCode.Forbidden)
-                    {
-                        s.Status = "DONE";
-                    }
-                }
-                catch
-                {
-                    logger.LogWarning("Scheduled Discord followup delete {LifecycleEventId} is due but failed; retrying.", s.Id);
-                }
-                continue;
+                RetryOrExpire(row, job, code);
             }
-
-            if (DiscordMergeCardRules.IsMissingCardDeleteSchedule(s.EventType) &&
-                await ShouldCancelMissingCardDeleteAsync(db, s, ct))
+            else
             {
-                // An abort or reassignment can release the original missing
-                // identity after the card was marked handled. Keep the same
-                // Discord message and let the normal posting pass restore its
-                // current buttons instead of deleting it.
-                DiscordDeleteScheduleMatcher.MarkCancelled(
-                    s,
-                    "missing-card-restored",
-                    DateTimeOffset.UtcNow);
-                s.Status = "DONE";
-                var scheduledMessageId = ExtractUlong(s.MetadataJson, "DiscordMessageId");
-                if (scheduledMessageId.HasValue) InvalidateMessagePatchFingerprint(scheduledMessageId.Value);
-                continue;
-            }
-
-            if (s.EventType == "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED" &&
-                RequiresWomOnlyActionForCleanup(sd.RootElement) &&
-                !await HasWomOnlyActionForScheduledDeleteAsync(db, s, ct))
-            {
-                logger.LogWarning(
-                    "Skipping WOM-only delete schedule {LifecycleEventId} for message {MessageId} because no WOM_ONLY_ACTION_APPLIED event was found.",
-                    s.Id,
-                    messageId);
-                s.Status = "DONE";
-                continue;
-            }
-
-            var channel = await ResolveMessageChannelAsync(channelId);
-            if (channel is null)
-            {
-                logger.LogWarning(
-                    "Scheduled Discord delete {LifecycleEventId} for message {MessageId} in channel {ChannelId} is due but the channel could not be resolved.",
-                    s.Id,
-                    messageId,
-                    channelId);
-                // keep OPEN so a later cycle can retry if cache/rest resolution failed transiently
-                continue;
-            }
-
-            try
-            {
-                await channel.DeleteMessageAsync(messageId);
-                s.Status = "DONE";
-            }
-            catch (Discord.Net.HttpException ex) when (IsDiscordMessageMissingOrInaccessible(ex))
-            {
-                // Already gone or inaccessible: treat as complete.
-                s.Status = "DONE";
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(
-                    ex,
-                    "Scheduled Discord delete {LifecycleEventId} for message {MessageId} in channel {ChannelId} failed; it will be retried.",
-                    s.Id,
-                    messageId,
-                    channelId);
-                // keep OPEN for retry on transient failures
+                FinishDelete(row, "REJECTED", code);
             }
         }
-        await db.SaveChangesAsync(ct);
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            // HTTP exceptions can embed the entire credential-bearing URI.
+            RetryOrExpire(row, job);
+        }
+    }
+
+    private async Task DeleteChannelMessageAsync(
+        TrackerDbContext db, LifecycleEvent row, DiscordScheduledDelete.Channel job, CancellationToken ct)
+    {
+        if (DiscordDeleteScheduleMatcher.IsCancelled(row))
+        {
+            row.Status = "DONE";
+            return;
+        }
+
+        if (DiscordMergeCardRules.IsMissingCardDeleteSchedule(row.EventType) &&
+            await ShouldCancelMissingCardDeleteAsync(db, row, ct))
+        {
+            // An abort or reassignment can release the original missing identity.
+            // Keep the message so the posting pass can restore its buttons.
+            DiscordDeleteScheduleMatcher.MarkCancelled(row, "missing-card-restored", _cleanupClock.GetUtcNow());
+            row.Status = "DONE";
+            InvalidateMessagePatchFingerprint(job.MessageId);
+            return;
+        }
+
+        if (job.RequiresWomAction && !await HasWomOnlyActionForScheduledDeleteAsync(db, row, ct))
+        {
+            FinishDelete(row, "WOM_ACTION_MISSING");
+            return;
+        }
+
+        try
+        {
+            var channel = await ResolveMessageChannelAsync(job.ChannelId);
+            if (channel is null)
+            {
+                RetryOrExpire(row, job);
+                return;
+            }
+
+            await channel.DeleteMessageAsync(job.MessageId, new RequestOptions { CancelToken = ct });
+            FinishDelete(row, "DELETED");
+        }
+        catch (Discord.Net.HttpException ex) when (IsDiscordMessageMissingOrInaccessible(ex))
+        {
+            FinishDelete(row, ChannelDeleteFailure(ex), (int)ex.HttpCode);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            RetryOrExpire(row, job);
+        }
+    }
+
+    private static string ChannelDeleteFailure(Discord.Net.HttpException ex) =>
+        ex.HttpCode == System.Net.HttpStatusCode.NotFound ||
+        ex.DiscordCode is DiscordErrorCode.UnknownMessage or DiscordErrorCode.UnknownChannel
+            ? "NOT_FOUND" : "REJECTED";
+
+    private void RetryOrExpire(LifecycleEvent row, DiscordScheduledDelete job, int? httpStatus = null)
+    {
+        // At most once per maintenance cycle. Channels get a first attempt even
+        // after a restart past the hard cap, but not unbounded retries.
+        if (_cleanupClock.GetUtcNow() >= job.RetryUntil)
+        {
+            FinishDelete(row, "EXPIRED", httpStatus);
+            return;
+        }
+        logger.LogWarning(
+            "Discord cleanup {LifecycleEventId} failed (HTTP {HttpStatus}); retrying until {Deadline}.",
+            row.Id, httpStatus, job.RetryUntil);
+    }
+
+    private void FinishDelete(LifecycleEvent row, string outcome, int? httpStatus = null)
+    {
+        row.Status = outcome is "DELETED" or "NOT_FOUND" ? "DONE" : "FAILED";
+        // Never retain webhook credentials, response text or unparseable input
+        // as terminal evidence. Channel coordinates still drive reconciliation.
+        var metadata = row.EventType is DiscordScheduledDelete.Original or DiscordScheduledDelete.Followup ||
+                       outcome == "INVALID"
+            ? new JsonObject()
+            : ParseLifecycleMetadataObject(row.MetadataJson);
+        metadata["DeletionOutcome"] = outcome;
+        if (httpStatus.HasValue) metadata["HttpStatus"] = httpStatus.Value;
+        row.MetadataJson = metadata.ToJsonString();
+        if (row.Status == "FAILED")
+        {
+            logger.LogWarning(
+                "Discord cleanup {LifecycleEventId} ended with {Outcome} (HTTP {HttpStatus}).",
+                row.Id, outcome, httpStatus);
+        }
     }
 
     private async Task<bool> ShouldCancelMissingCardDeleteAsync(
@@ -6876,22 +6885,6 @@ public class DiscordPromotionBotWorker(
         }
 
         await db.SaveChangesAsync(ct);
-    }
-
-    private static bool RequiresWomOnlyActionForCleanup(JsonElement root)
-    {
-        if (!root.TryGetProperty("Extra", out var extra) || extra.ValueKind != JsonValueKind.Object)
-        {
-            return false;
-        }
-
-        if (!extra.TryGetProperty("Reason", out var reasonProperty) || reasonProperty.ValueKind != JsonValueKind.String)
-        {
-            return false;
-        }
-
-        var reason = reasonProperty.GetString() ?? "";
-        return string.Equals(reason, "wom-only-action-handled", StringComparison.OrdinalIgnoreCase);
     }
 
     private static async Task<bool> HasWomOnlyActionForScheduledDeleteAsync(
