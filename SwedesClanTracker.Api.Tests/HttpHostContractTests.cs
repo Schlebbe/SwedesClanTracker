@@ -280,16 +280,19 @@ public sealed class HttpHostContractTests
         db.PlayerSnapshots.Add(new PlayerSnapshot { PlayerId = playerId, TotalLevel = 2200, Timestamp = DateTimeOffset.UtcNow });
         await db.SaveChangesAsync();
 
-        wom.FreshRole = "Member";
+        wom.FreshRole = "iMp";
         using var single = await client.PostAsync($"/api/promotions/{proposal.Id}/approve", null);
         Assert.Equal(HttpStatusCode.Conflict, single.StatusCode);
         Assert.Contains("protected", await single.Content.ReadAsStringAsync());
-        wom.FreshRole = "iMp";
+        wom.FreshRole = "Member";
         using var bulk = await client.PostAsync("/api/promotions/approve-all", null);
         Assert.Equal(HttpStatusCode.OK, bulk.StatusCode);
         var summary = await bulk.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal(0, summary.GetProperty("approved").GetInt32());
-        Assert.False(Assert.Single(summary.GetProperty("womUpdates").EnumerateArray()).GetProperty("success").GetBoolean());
+        var skipped = Assert.Single(summary.GetProperty("womUpdates").EnumerateArray());
+        Assert.False(skipped.GetProperty("success").GetBoolean());
+        Assert.False(skipped.GetProperty("retryable").GetBoolean());
+        Assert.Contains("individually", skipped.GetProperty("details").GetString());
         Assert.Equal(PromotionStatus.PENDING, (await db.PromotionCandidates.AsNoTracking().SingleAsync()).Status);
         Assert.Equal("Brassican", (await db.Players.AsNoTracking().SingleAsync(p => p.Id == playerId)).CurrentRank);
         Assert.False(await db.LifecycleEvents.AnyAsync(e =>

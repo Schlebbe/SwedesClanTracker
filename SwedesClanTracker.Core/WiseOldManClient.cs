@@ -192,6 +192,9 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
         try
         {
             var check = await CheckRoleForUpdateAsync(username, ct, invalidateCache);
+            // Legacy batch callers do not represent individual operator decisions.
+            if (RankRules.IsWomMember(check.Role))
+                return WomRoleUpdateResult.Blocked("Member requires an individual role action. No update was sent.");
             return await check.UpdateAsync(role, ct);
         }
         catch (Exception ex) when (ex is HttpRequestException or WiseOldManRateLimitException or

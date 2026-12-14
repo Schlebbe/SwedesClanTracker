@@ -82,9 +82,15 @@ stale proposal before requesting a new one. A stored observation
 approval that might write to WOM, including a retry or a candidate with an
 unknown role, first checks a fresh roster.
 
-- A fresh match needs no role write. Only a known lower clan rank permits
-  a promotion write. A prior `Member` classification on a historical proposal
-  is not permission to change a current `Member` role.
+- A fresh match needs no role write. A known lower clan rank allows a
+  promotion write. If the fresh role is `Member`, review the player and
+  approve **individually** on the Discord card or through the single
+  web approval endpoint. `approve-all` skips this player, leaves the proposal
+  pending and reports a non-retryable item without sending a PUT.
+- The fresh role controls this restriction, not the role on the proposal.
+  For example, a proposal created for `Member` can proceed in bulk if WOM
+  now shows a lower clan rank. The reverse requires individual approval.
+  Neither action bypasses an unresolved write or a verified rank floor.
 - An unavailable roster, absent member, higher rank, or protected role leaves
   the promotion pending. Ignoring a mismatch does not authorize a downgrade.
 - The approval event records the role used for the decision. A fresh check
@@ -177,8 +183,12 @@ identify Brassican. Use `IsKnownClanRank` for admission and
 
 The following distinctions are intentional:
 
-- `Member` is a Wise Old Man role, not an exact `Brassican` role and not an
-  alias for any clan rank. It is protected from promotion and role writes.
+- `Member` is a Wise Old Man role, not an alias for `Brassican` or any other
+  clan rank. It can be the **source** of an individual update, never a
+  target or a rank to import into the tracker. If eligibility exceeds the
+  current clan standing, sync can create a promotion for a WOM `Member`.
+  Sync does not send the role update. The archived batch migration's
+  direct role-update method still refuses to replace `Member`.
 - Legacy WOM `Recruit` remains a protected/special role. It must not be
   treated as ordinary Brassican.
 - Other nonblank, unrecognized WOM labels are special and excluded from
@@ -186,7 +196,9 @@ The following distinctions are intentional:
   role: a candidate may be created with `unknown_wom_role`, which must be
   resolved before approval.
 - `Brassican` itself is not special. A Brassican player with a WOM `Member`
-  role has a real mismatch that remains visible for review.
+  role has a real mismatch unless the operator has ignored the alert.
+  Ignoring a mismatch suppresses that alert, not the separate evaluation
+  of earned promotions.
 
 The normal role vocabulary and configuration keys contain only the canonical
 assignable ranks. Historical `Recruit`, `Officer`, and `Astral` values may
@@ -196,14 +208,17 @@ for those records must remain narrow and must never make a retired value
 assignable again.
 
 The [Discord bot](../SwedesClanTracker.Worker/DiscordPromotionBotWorker.cs)
-offers `Imp` as a **target** in the explicit `/wom-role-update` command only.
-Neither that command, a promotion (single, bulk, Discord or recovery), nor
-**Set WOM to (rank)** may overwrite a current `Member`, `Imp`, special or
-unknown role. A write requires a fresh, unique roster entry with a known
-clan rank and no ambiguous tracker identity. A failed or cached read cannot
-authorize a write. A contradictory role in a 2xx reply does not confirm the
-update; a promotion attempt stays unresolved. The check and PUT are separate
-requests, so changes outside the tracker or delayed WOM data can still race.
+allows an admin to replace a current `Member` with a clan rank using
+**Set WOM to (rank)** on the current mismatch card or the explicit
+`/wom-role-update` command. The command also offers `Imp` as a **target**
+from an existing clan rank only, never from `Member`. No role update can
+overwrite a current `Imp`, other special role or unknown role.
+
+Every write requires a fresh, unique roster entry and no ambiguous tracker
+identity. A failed or cached read cannot authorize a write. A contradictory
+role in a 2xx reply does not confirm the update; a promotion attempt stays
+unresolved. The check and PUT are separate requests, so changes outside the
+tracker or delayed WOM data can still race.
 
 Both mismatch directions require the current version of the active review
 and posted message. **Set WOM to (rank)** also checks the observed role still

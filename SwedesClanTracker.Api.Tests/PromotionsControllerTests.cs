@@ -306,8 +306,34 @@ public sealed class PromotionsControllerTests
         Assert.Equal("OPEN", attempt.Status);
     }
 
+    [Fact]
+    public async Task Bulk_skips_a_new_Member_role_and_the_individual_endpoint_can_approve_it()
+    {
+        await using var db = CreateDbContext();
+        var (controller, player, lower, higher, wom) = await SeedCompetingPromotionsAsync(db, higherFirst: true);
+        higher.WomRoleAtEvaluation = "Brassican";
+        await db.SaveChangesAsync();
+        wom.Role = " mEmber ";
+
+        var bulk = Assert.IsType<OkObjectResult>(await controller.ApproveAll(default));
+        var summary = JsonSerializer.SerializeToElement(bulk.Value);
+        Assert.Equal(0, summary.GetProperty("approved").GetInt32());
+        var item = summary.GetProperty("womUpdates").EnumerateArray().Single(x => x.GetProperty("Id").GetInt32() == higher.Id);
+        Assert.False(item.GetProperty("Success").GetBoolean());
+        Assert.False(item.GetProperty("Retryable").GetBoolean());
+        Assert.Contains("individually", item.GetProperty("Details").GetString());
+        Assert.Empty(wom.Updates);
+        Assert.Empty(await db.LifecycleEvents.ToArrayAsync());
+        Assert.Equal(PromotionStatus.PENDING, higher.Status);
+        Assert.Equal("Brassican", player.CurrentRank);
+
+        Assert.IsType<OkObjectResult>(await controller.Approve(higher.Id, default));
+        Assert.Equal(2, wom.Reads);
+        Assert.Equal(["Captain"], wom.Updates);
+        await AssertOnlyHigherApprovedAsync(db, player.Id, lower.Id, higher.Id);
+    }
+
     [Theory]
-    [InlineData(" mEmber ")]
     [InlineData("Imp")]
     [InlineData("short_green_guy")]
     public async Task Protected_role_blocks_single_and_bulk_approval_on_an_existing_card(string current)

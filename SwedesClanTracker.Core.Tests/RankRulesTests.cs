@@ -261,9 +261,12 @@ public class RankRulesTests
     }
 
     [Fact]
-    public void Legacy_Member_classification_is_recognized_but_excluded_from_promotions()
+    public void Member_is_a_promotable_source_but_not_a_clan_rank()
     {
-        Assert.True(RankRules.IsExcludedFromWomPromotion("Member"));
+        Assert.True(RankRules.IsWomMember(" mEmBeR "));
+        Assert.False(RankRules.IsExcludedFromWomPromotion("Member"));
+        Assert.False(RankRules.IsKnownClanRank("Member"));
+        Assert.False(RankRules.IsExactKnownClanRankMatch("Member", "Member"));
         Assert.Equal(
             PromotionCandidateType.needs_wom_rank_update,
             RankRules.ClassifyPromotionCandidate("Brassican", "Member"));

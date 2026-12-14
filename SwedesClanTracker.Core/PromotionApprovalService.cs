@@ -195,9 +195,16 @@ public sealed class PromotionApprovalService(
                     "The current Wise Old Man role is missing or protected. Check the roster before approving.");
             // Only individual decisions may replace Member. Use the fresh
             // observation, not the role stored when the proposal was created.
-            if (RankRules.IsWomMember(womRoleBefore) && source is not ("web" or "discord"))
-                return new(false, false, candidate.CandidateType,
-                    "Wise Old Man shows Member. Review this player and approve the promotion individually.");
+            if (RankRules.IsWomMember(womRoleBefore))
+            {
+                if (source is not ("web" or "discord"))
+                    return new(false, false, candidate.CandidateType,
+                        "Wise Old Man shows Member. Review this player and approve the promotion individually.");
+                // Member cannot verify even a Brassican floor, despite both sorting at zero.
+                if (pending.RequiresVerification)
+                    return new(false, false, candidate.CandidateType,
+                        "Member does not verify a previously recorded clan rank. Check the Wise Old Man roster first.");
+            }
             if (pending.ObservedFloor is int floor && RankRules.RankOrder(womRoleBefore!) < floor)
                 return new(false, false, candidate.CandidateType,
                     "Wise Old Man shows a lower role than the admin verified. Check the roster before using a separate role action.");

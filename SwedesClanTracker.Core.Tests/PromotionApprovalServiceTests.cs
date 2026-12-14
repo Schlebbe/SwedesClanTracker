@@ -213,11 +213,77 @@ public sealed class PromotionApprovalServiceTests
     }
 
     [Theory]
+    [InlineData("web", "Brassican")]
+    [InlineData("discord", "Member")]
+    [InlineData("discord", null)]
+    public async Task Fresh_Member_requires_individual_approval_regardless_of_the_original_observation(
+        string individual, string? stored)
+    {
+        await using var db = CreateDbContext();
+        var (player, candidate) = AddPromotion(db, RankRules.ClassifyPromotionCandidate("Commander", stored), stored);
+        var wom = new FakeWiseOldManClient { Role = " mEmBeR " };
+        var service = new PromotionApprovalService(db, wom);
+
+        var bulk = await service.ApproveAsync(candidate, player, "tester", "web-approve-all", default,
+            _ => Assert.Fail("Bulk approval cannot handle a Member card."));
+
+        Assert.False(bulk.Approved);
+        Assert.False(bulk.Retryable);
+        Assert.Contains("individually", bulk.Details);
+        Assert.Equal(1, wom.GetMemberRoleCalls);
+        Assert.Equal(0, wom.UpdateMemberRoleCalls);
+        Assert.Equal(PromotionStatus.PENDING, candidate.Status);
+        Assert.Equal("Brassican", player.CurrentRank);
+        Assert.Empty(await db.LifecycleEvents.ToArrayAsync());
+        Assert.False(db.ChangeTracker.HasChanges());
+
+        var result = await service.ApproveAsync(candidate, player, "tester", individual, default);
+
+        Assert.True(result.Approved);
+        Assert.Equal(2, wom.GetMemberRoleCalls);
+        Assert.Equal(1, wom.UpdateMemberRoleCalls);
+        Assert.Equal(PromotionStatus.APPROVED, candidate.Status);
+        Assert.Equal("Commander", player.CurrentRank);
+        var applied = await db.LifecycleEvents.AsNoTracking().SingleAsync();
+        Assert.Equal("WOM_ROLE_UPDATE_APPLIED", applied.EventType);
+        Assert.True(LifecycleMetadataMatcher.HasStringProperty(applied.MetadataJson, "PreviousWomRole", "mEmBeR"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Member_cannot_verify_even_a_legacy_Brassican_hold(bool reconciled)
+    {
+        await using var db = CreateDbContext();
+        var (player, candidate) = AddPromotion(db, PromotionCandidateType.needs_wom_rank_update, "Member");
+        db.Add(new LifecycleEvent
+        {
+            PlayerId = player.Id,
+            EventType = reconciled ? PromotionWomRecovery.ReconciledEvent : "PROMOTION_WOM_WRITE_ATTEMPT",
+            MetadataJson = JsonUtil.Serialize(new
+            {
+                CandidateId = candidate.Id + 1, PlayerId = player.Id, Player = player.Username,
+                OldRank = "Commander", RequestedRole = "Brassican", ObservedRole = "Brassican"
+            })
+        });
+        await db.SaveChangesAsync();
+        var wom = new FakeWiseOldManClient { Role = "Member" };
+
+        var result = await new PromotionApprovalService(db, wom).ApproveAsync(candidate, player, "tester", "web", default);
+
+        Assert.False(result.Approved);
+        Assert.False(result.Retryable);
+        Assert.Equal(1, wom.GetMemberRoleCalls);
+        Assert.Equal(0, wom.UpdateMemberRoleCalls);
+        Assert.Equal(PromotionStatus.PENDING, candidate.Status);
+        Assert.Equal("OPEN", (await db.LifecycleEvents.AsNoTracking().SingleAsync()).Status);
+    }
+
+    [Theory]
     [InlineData("Captain", false)]
     [InlineData("Captain", true)]
     [InlineData("Recruit", false)]
-    [InlineData(" mEmBer ", false)]
-    [InlineData("member", true)]
+    [InlineData("Imp", true)]
     [InlineData("Imp", false)]
     [InlineData("unrecognized", false)]
     [InlineData(" ", false)]

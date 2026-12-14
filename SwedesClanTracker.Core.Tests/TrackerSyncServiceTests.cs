@@ -996,7 +996,8 @@ public class TrackerSyncServiceTests
 
     [Theory]
     [InlineData("goblin", false)]
-    [InlineData(" mEmBeR ", false)]
+    [InlineData(" mEmBeR ", true)]
+    [InlineData("Unrecognised", false)]
     [InlineData("iMp", false)]
     [InlineData("Brassican", true)]
     public async Task ProcessPlayerAsync_gates_qualified_commander_promotion_by_wom_role(string womRole, bool expectPromotion)
@@ -1037,6 +1038,7 @@ public class TrackerSyncServiceTests
         Assert.Equal("Brassican", candidate.OldRank);
         Assert.Equal("Commander", candidate.NewRank);
         Assert.Equal(PromotionCandidateType.needs_wom_rank_update, candidate.CandidateType);
+        Assert.Equal(womRole.Trim(), candidate.WomRoleAtEvaluation);
     }
 
     [Fact]
@@ -1109,8 +1111,10 @@ public class TrackerSyncServiceTests
         Assert.Equal("Commander", candidate.WomRoleAtEvaluation);
     }
 
-    [Fact]
-    public async Task SyncRosterAndQueueAsync_creates_rank_mismatch_after_database_only_rank_is_applied()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SyncRosterAndQueueAsync_reports_a_Member_mismatch_unless_ignored(bool ignored)
     {
         await using var db = CreateDbContext();
         var player = new Player
@@ -1132,11 +1136,17 @@ public class TrackerSyncServiceTests
                 ["Gynofobi"] = "Member"
             }));
 
+        if (ignored)
+        {
+            db.LifecycleEvents.Add(new LifecycleEvent { PlayerId = player.Id, EventType = "WOM_RANK_MISMATCH_IGNORED" });
+            await db.SaveChangesAsync();
+        }
         await service.SyncRosterAndQueueAsync(CancellationToken.None);
 
-        Assert.Contains(
-            await db.LifecycleEvents.ToListAsync(),
-            x => x.EventType == "WOM_RANK_MISMATCH_REQUIRED" && x.Status == "OPEN");
+        Assert.Equal(!ignored, await db.LifecycleEvents.AnyAsync(
+            x => x.EventType == "WOM_RANK_MISMATCH_REQUIRED" && x.Status == "OPEN"));
+        Assert.Equal(ignored, await db.LifecycleEvents.AnyAsync(
+            x => x.EventType == "WOM_RANK_MISMATCH_IGNORED" && x.Status == "OPEN"));
     }
 
     [Fact]

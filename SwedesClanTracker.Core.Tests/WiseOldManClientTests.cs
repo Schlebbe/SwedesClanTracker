@@ -12,6 +12,7 @@ public sealed class WiseOldManClientTests
 
     [Theory]
     [InlineData("Test Player, mEmbeR ")]
+    [InlineData("Test Player,Member\ntest-player,Member")]
     [InlineData("Test Player,Imp")]
     [InlineData("Test Player,Kitten")]
     [InlineData("Test Player,Deputy_Owner")]
@@ -23,7 +24,7 @@ public sealed class WiseOldManClientTests
     [InlineData("Test Player,")]
     [InlineData("Other,Brassican")]
     [InlineData(null)]
-    public async Task Role_put_requires_a_unique_current_clan_rank_even_when_cache_is_warm(string? row)
+    public async Task Direct_batch_role_put_requires_a_unique_current_clan_rank_even_when_cache_is_warm(string? row)
     {
         var handler = new RoleWriteHandler(row);
         using var http = new HttpClient(handler);
@@ -36,6 +37,31 @@ public sealed class WiseOldManClientTests
         Assert.False(result.Success);
         Assert.Null(result.UpdatedRole);
         Assert.Equal(0, handler.Puts);
+        Assert.Equal(2, handler.Reads);
+    }
+
+    [Theory]
+    [InlineData(" mEmbeR ", "Brassican", true)]
+    [InlineData("Member", "Captain", true)]
+    [InlineData("Member", "Imp", false)]
+    [InlineData("Member", "Member", false)]
+    [InlineData("General", "Member", false)]
+    [InlineData("General", "imp", true)]
+    public async Task Checked_role_write_allows_Member_only_as_a_source_for_a_clan_rank(
+        string current, string target, bool permitted)
+    {
+        var handler = new RoleWriteHandler($"Test Player,{current}");
+        using var http = new HttpClient(handler);
+        var wom = new WiseOldManClient(http, CreateConfiguration(Interlocked.Increment(ref nextWriteGroup).ToString(), true));
+        Assert.Equal("Brassican", await wom.GetMemberRoleFreshAsync("Test Player", default));
+
+        var check = await wom.CheckRoleForUpdateAsync(" Test_Player ", default);
+        Assert.True(check.CanWrite);
+        Assert.Equal(permitted, check.CanWriteTo(target));
+        var result = await check.UpdateAsync(target, default);
+
+        Assert.Equal(permitted, result.Success);
+        Assert.Equal(permitted ? 1 : 0, handler.Puts);
         Assert.Equal(2, handler.Reads);
     }
 
