@@ -327,6 +327,30 @@ sudo -u postgres createdb -h /var/run/postgresql -p 5432 -O swedes swedesclantra
 ```
 
 ## Discord Bot
+The checked-in settings keep Discord **off** and contain no destinations. Before
+upgrading a Worker that relied on those defaults, explicitly configure the bot
+and its destinations in the intended environment, then restart it. Token and
+admin role alone no longer enable it.
+
+- The Worker launch profile uses Development. Outside Production, configure only
+  `TemporaryDiscordBot:Enabled=true`, `:Token`, a positive `:GuildId` and
+  `:ChannelId` for a dedicated test bot and guild. Use an isolated development
+  database too: older Discord messages can still be referenced by stored events.
+  The Worker never fills in missing temporary settings from `DiscordBot`.
+- Production uses `DiscordBot` as before. The Pi env template and both Pi profile
+  scripts already set explicit activation and destinations when configured.
+  For Windows services, set these in the Worker service environment, not just
+  the installer’s token/admin arguments. Reapply them after uninstall/recreate.
+- Within the selected section, environment variables (use `__` in place of `:`)
+  override JSON and Development user secrets; command-line settings take
+  precedence. Do not pass tokens on the command line. Without a launch profile
+  or explicit environment, .NET defaults to Production. Check the environment
+  and overrides before running the Worker locally.
+- A positive primary channel is required. Omit or set the admin role or pet
+  channel to `0` to deny admin actions or disable hiscores respectively. Production
+  also accepts `GuildId=0` for channel-only posting without guild commands.
+  These startup checks do not prove bot access or channel ownership.
+
 The worker can post actionable embeds for:
 - Promotion candidates (`Approve`, `Dismiss`, `Mark Rename Suspect`)
 - Temple/WiseOldMan review cards

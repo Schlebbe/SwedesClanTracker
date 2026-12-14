@@ -23,7 +23,8 @@ public class DiscordPromotionBotWorker(
     AppStatusReporter statusReporter,
     ILogger<DiscordPromotionBotWorker> logger,
     DiscordPromotionBotWorkerTestHooks? testHooks = null,
-    TimeProvider? cleanupClock = null) : BackgroundService
+    TimeProvider? cleanupClock = null,
+    IHostEnvironment? environment = null) : BackgroundService
 {
     private readonly TimeProvider _cleanupClock = cleanupClock ?? TimeProvider.System;
     private DiscordSocketClient? _client;
@@ -110,21 +111,19 @@ public class DiscordPromotionBotWorker(
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        _options = configuration.GetSection("DiscordBot").Get<DiscordBotOptions>() ?? new DiscordBotOptions();
+        if (!DiscordBotOptions.TryLoad(configuration, environment?.IsProduction() == true, out _options, out var error))
+        {
+            if (error is null)
+                logger.LogInformation("Discord bot disabled.");
+            else
+                logger.LogWarning("Discord bot not started: {ConfigurationError}", error);
+
+            await statusReporter.ReportAsync("Discord", error is null ? "Disabled" : "Misconfigured",
+                error ?? "Discord bot is disabled.", stoppingToken);
+            return;
+        }
         _discordDeleteDelayMinutes = Math.Max(1, configuration.GetValue<int?>("Tracker:DiscordDeleteDelayMinutes") ?? 5);
         _discordDeleteHardCapMinutes = Math.Max(1, configuration.GetValue<int?>("Tracker:DiscordDeleteHardCapMinutes") ?? 10);
-        if (!_options.Enabled)
-        {
-            await statusReporter.ReportAsync("Discord", "Disabled", "Discord bot is disabled.", stoppingToken);
-            logger.LogInformation("Discord bot disabled.");
-            return;
-        }
-        if (string.IsNullOrWhiteSpace(_options.Token) || _options.ChannelId <= 0)
-        {
-            await statusReporter.ReportAsync("Discord", "Misconfigured", "Discord bot token or channel id is missing.", stoppingToken);
-            logger.LogWarning("Discord bot enabled but Token/ChannelId missing.");
-            return;
-        }
 
         await statusReporter.ReportAsync("Discord", "Starting", "Discord worker is logging in.", stoppingToken);
         _client = new DiscordSocketClient(new DiscordSocketConfig
@@ -13138,17 +13137,6 @@ Shows all currently ignored players in:
         return false;
     }
 
-}
-
-public class DiscordBotOptions
-{
-    public bool Enabled { get; set; }
-    public string Token { get; set; } = "";
-    public ulong GuildId { get; set; }
-    public ulong ChannelId { get; set; }
-    public ulong PetHiscoresChannelId { get; set; }
-    public ulong AdminRoleId { get; set; }
-    public Dictionary<string, string> RankRoleIds { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 public sealed record DiscordRankAuditPlayer(
