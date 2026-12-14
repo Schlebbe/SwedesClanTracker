@@ -33,35 +33,41 @@ internal sealed record PromotionWomAttempt(
         var matching = new List<LifecycleEvent>();
         int? highestTarget = null, observedFloor = null;
         var approving = candidate is not null;
-        // A transferred candidate may no longer be under its original owner.
-        // Open attempts are exceptional; read only those, not applied history.
-        var attempts = await db.LifecycleEvents.Where(e => e.Status == "OPEN" &&
-            (e.EventType == EventType ||
-             (approving && e.EventType == PromotionWomRecovery.ReconciledEvent && e.PlayerId == playerId))).ToListAsync(ct);
+        // A candidate can move with or without its original owner. Filter
+        // exceptional closed intents by the numeric ID as a coarse hint only;
+        // the parsed CandidateId below, never a substring, proves provenance.
+        var candidateDigits = candidate?.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "";
+        var attempts = await db.LifecycleEvents.Where(e =>
+            (e.EventType == EventType && (e.Status == "OPEN" ||
+                (approving && e.Status == "DONE" && e.MetadataJson.Contains(candidateDigits)))) ||
+            (approving && e.EventType == PromotionWomRecovery.ReconciledEvent &&
+                e.Status == "OPEN" && e.PlayerId == playerId)).ToListAsync(ct);
         foreach (var row in attempts)
         {
             if (row.EventType == PromotionWomRecovery.ReconciledEvent)
             {
-                // A verified observation is not an unresolved write. It protects
-                // ordinary proposals (including replacements) against a later
-                // lagging read, but never blocks a separate admin role command.
-                if (!PromotionWomRecovery.IsSubject(row, username)) continue;
+                // The canonical tracker owner retains this restriction across
+                // a rename. The old name is neither authority for a write nor
+                // a reason to penalize a different player who later reuses it.
                 if (!LifecycleMetadataMatcher.TryGetStringProperty(row.MetadataJson, "ObservedRole", out var role) ||
                     !RankRules.IsKnownClanRank(role))
                     return new(null, [], "The previous role observation is incomplete. Verify the roster.");
-                if (candidate is not null && LifecycleMetadataMatcher.HasIntProperty(row.MetadataJson, "CandidateId", candidate.Id) &&
-                    (!LifecycleMetadataMatcher.HasIntProperty(row.MetadataJson, "OriginalPlayerId", candidate.PlayerId) ||
-                     !LifecycleMetadataMatcher.HasStringProperty(row.MetadataJson, "Player", username, StringComparison.Ordinal)))
-                    return new(null, [], "The original proposal changed owners or names. Dismiss it and request a new one.");
                 observedFloor = Math.Max(observedFloor ?? 0, RankRules.RankOrder(role));
                 matching.Add(row);
                 continue;
             }
             var previous = Read(row);
+            // Closing a hold or retiring an observation does not change which
+            // exact player, name and transition the original card concerned.
+            var sameOwner = row.PlayerId == playerId && previous?.PlayerId == playerId && previous?.Player == username;
+            if (candidate is not null && (previous?.CandidateId == candidate.Id ||
+                    (previous is null && LifecycleMetadataMatcher.HasIntProperty(row.MetadataJson, "CandidateId", candidate.Id))) &&
+                (!sameOwner || previous is null || previous.OldRank != candidate.OldRank || previous.RequestedRole != candidate.NewRank))
+                return new(null, [], "The promotion changed after a Wise Old Man attempt. Verify the player and replace the stale proposal.");
+            if (row.Status != "OPEN") continue;
             var sameName = previous is not null && UsernameRules.SameWomRoleSubject(previous.Player, username);
-            var sameCandidate = candidate is not null && previous?.CandidateId == candidate.Id;
             var samePlayer = playerId is not null && (row.PlayerId == playerId || previous?.PlayerId == playerId);
-            if (!samePlayer && !sameName && !sameCandidate) continue;
+            if (!samePlayer && !sameName) continue;
             if (previous is null || previous.CandidateId <= 0 || previous.PlayerId <= 0 ||
                 string.IsNullOrWhiteSpace(previous.Player) || !RankRules.IsKnownClanRank(previous.OldRank) ||
                 !RankRules.IsKnownClanRank(previous.RequestedRole))
@@ -69,11 +75,7 @@ internal sealed record PromotionWomAttempt(
 
             // Merge transfers both candidates and events. Never resume the
             // original request with a different owner, name or transition.
-            var sameOwner = row.PlayerId == playerId && previous.PlayerId == playerId && previous.Player == username;
             if (candidate is not null && !sameOwner) return new(null, [], Verify);
-            if (sameCandidate && candidate is not null &&
-                (previous.OldRank != candidate.OldRank || previous.RequestedRole != candidate.NewRank))
-                return new(null, [], "The promotion changed after a Wise Old Man attempt. Verify the player and replace the stale proposal.");
 
             // Changing eligibility or replacing a card must not turn a lagging
             // read into a downgrade. Require a fresh role at least as high as

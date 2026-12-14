@@ -157,8 +157,14 @@ and logs the verifier and observed rank separately. It sends **no PUT**
 and changes neither standing nor proposal. Other open attempts still apply.
 If standing trails the observation, the new reconciliation record stays
 `OPEN` for ordinary promotions only: even replacement cards cannot act on
-a later lower read. It becomes `DONE` when standing catches up through
-approval or import, or a separate authorized WOM role write succeeds.
+a later lower read. This restriction follows the canonical tracker owner
+through a rename, not the name if another player later uses it. Each new
+proposal still needs its own fresh check of the current identity. The
+observation becomes `DONE` when standing catches up through approval or
+import, or a separate authorized WOM role write succeeds. Normal fresh-read
+rules then resume. Even after retirement the original candidate ID remains
+bound to its exact original player, name, starting rank and target; dismiss
+and replace a proposal whose identity or transition changed.
 **Set WOM to (rank)** and `/wom-role-update` still require their own fresh
 role checks; the observation is not authorization for those actions.
 

@@ -8,6 +8,123 @@ namespace SwedesClanTracker.Api.Tests;
 
 public sealed partial class PromotionWomRecoveryTests
 {
+    [PostgresFact]
+    public async Task Reconciled_floor_survives_a_canonical_rename_and_blocks_old_and_replacement_bulk_replays()
+    {
+        await using var cluster = new DisposablePostgres();
+        await cluster.StartAsync();
+        await using var db = await cluster.OpenAsync();
+        await db.Database.MigrateAsync();
+        var (wom, review) = await OpenHoldAsync(db);
+        wom.Role = "Captain";
+        Assert.True((await new PromotionWomRecovery(db, wom).ReconcileAsync(
+            review.AttemptId, review.ReviewVersion!, "operator", default)).Reconciled);
+        var incoming = new Player { Username = "Different", Status = PlayerStatus.ACTIVE };
+        db.Add(incoming);
+        await db.SaveChangesAsync();
+        var version = (await ReviewCases.ReadAsync(db, default)).Get(incoming.Id)!.Version;
+        var merge = await new MergeReviewService(db, wom).ManualReassignAsync(
+            incoming.Id, review.AttemptedName!, "operator", "web-manual", default, version);
+        Assert.True(merge.Success, merge.Message);
+
+        await using var next = await cluster.OpenAsync();
+        var owner = await next.Players.SingleAsync();
+        Assert.Equal(review.OwnerId, owner.Id);
+        Assert.Equal("Different", owner.Username);
+        var web = Web(next, wom);
+        wom.Role = "Brassican";
+        wom.OnRead = name => { Assert.Equal("Different", name); return Task.CompletedTask; };
+        async Task AssertBlocked(int id)
+        {
+            Assert.Equal(409, Assert.IsAssignableFrom<ObjectResult>(await web.Approve(id, default)).StatusCode);
+            var bulk = Assert.IsType<OkObjectResult>(await web.ApproveAll(default));
+            Assert.Equal(0, System.Text.Json.JsonSerializer.SerializeToElement(bulk.Value).GetProperty("approved").GetInt32());
+            Assert.Equal(1, wom.Writes); // Only the original lost-response PUT.
+            Assert.Equal("Brassican", owner.CurrentRank);
+        }
+        await AssertBlocked(review.CandidateId!.Value);
+        Assert.IsType<OkResult>(await web.Dismiss(review.CandidateId.Value, default));
+        var replacement = new PromotionCandidate
+        {
+            PlayerId = owner.Id, OldRank = "Brassican", NewRank = "Commander",
+            CandidateType = PromotionCandidateType.needs_wom_rank_update, WomRoleAtEvaluation = "Brassican"
+        };
+        next.Add(replacement);
+        await next.SaveChangesAsync();
+        await AssertBlocked(replacement.Id);
+
+        owner.ManualPetOverride = 10;
+        owner.EligibleRank = "Captain";
+        var earned = new PromotionCandidate
+        {
+            PlayerId = owner.Id, OldRank = "Brassican", NewRank = "Captain",
+            CandidateType = PromotionCandidateType.needs_wom_rank_update, WomRoleAtEvaluation = "Brassican"
+        };
+        next.Add(earned);
+        await next.SaveChangesAsync();
+        await AssertBlocked(earned.Id);
+        wom.Role = "Captain";
+        Assert.IsType<OkObjectResult>(await web.Approve(earned.Id, default));
+        Assert.Equal("Captain", owner.CurrentRank);
+        Assert.Equal(1, wom.Writes);
+        Assert.Equal("DONE", (await next.LifecycleEvents.AsNoTracking().SingleAsync(e =>
+            e.EventType == PromotionWomRecovery.ReconciledEvent)).Status);
+    }
+
+    [Theory]
+    [InlineData("transfer")]
+    [InlineData("name")]
+    [InlineData("target")]
+    [InlineData("start")]
+    public async Task Closed_intent_still_binds_the_original_proposal_after_manual_retirement(string change)
+    {
+        await using var db = Memory();
+        var (wom, review) = await OpenHoldAsync(db, captain: change == "start");
+        wom.Role = "Captain";
+        Assert.True((await new PromotionWomRecovery(db, wom).ReconcileAsync(
+            review.AttemptId, review.ReviewVersion!, "operator", default)).Reconciled);
+        if (change == "transfer")
+        {
+            var previous = new Player { Username = "Previous", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+            db.Add(previous);
+            await db.SaveChangesAsync();
+            var version = (await ReviewCases.ReadAsync(db, default)).Get(review.OwnerId)!.Version;
+            var moved = await new MergeReviewService(db, wom).ManualReassignAsync(
+                review.OwnerId, previous.Username, "operator", "web-manual", default, version);
+            Assert.True(moved.Success, moved.Message);
+        }
+        var owner = await db.Players.SingleAsync();
+        var card = await db.PromotionCandidates.SingleAsync();
+        if (change == "name") owner.Username = "Different";
+        if (change == "start") owner.CurrentRank = card.OldRank = "Commander";
+        if (change == "target")
+        {
+            owner.ManualPetOverride = 10;
+            owner.EligibleRank = card.NewRank = "Captain";
+        }
+        await db.SaveChangesAsync();
+        Assert.True(await PromotionWomRecovery.RetireObservationsAsync(db, owner.Id, owner.Username, null, default));
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        wom.Role = "Brassican";
+        var before = wom.Reads;
+        Assert.Equal(409, Assert.IsAssignableFrom<ObjectResult>(await Web(db, wom).Approve(card.Id, default)).StatusCode);
+        Assert.Equal(before, wom.Reads);
+        Assert.Equal(1, wom.Writes);
+
+        // Retired proof is specific to the old candidate, not a name blacklist.
+        Assert.IsType<OkResult>(await Web(db, wom).Dismiss(card.Id, default));
+        var replacement = new PromotionCandidate
+        {
+            PlayerId = owner.Id, OldRank = owner.CurrentRank, NewRank = owner.EligibleRank,
+            CandidateType = PromotionCandidateType.needs_wom_rank_update, WomRoleAtEvaluation = "Brassican"
+        };
+        db.Add(replacement);
+        await db.SaveChangesAsync();
+        Assert.IsType<OkObjectResult>(await Web(db, wom).Approve(replacement.Id, default));
+        Assert.Equal(2, wom.Writes);
+    }
+
     [Theory]
     [InlineData("Commander")]
     [InlineData("Captain")]
@@ -259,9 +376,16 @@ public sealed partial class PromotionWomRecoveryTests
         Assert.Equal(1, await observer.LifecycleEvents.CountAsync(e => e.EventType == PromotionWomRecovery.ReconciledEvent));
     }
 
-    private static async Task<(Wom, WomAttemptReview)> OpenHoldAsync(TrackerDbContext db)
+    private static async Task<(Wom, WomAttemptReview)> OpenHoldAsync(TrackerDbContext db, bool captain = false)
     {
         var id = await SeedAsync(db, "Test_Player");
+        if (captain)
+        {
+            var player = await db.Players.SingleAsync();
+            player.ManualPetOverride = 10;
+            player.EligibleRank = (await db.PromotionCandidates.SingleAsync()).NewRank = "Captain";
+            await db.SaveChangesAsync();
+        }
         var wom = new Wom { Timeout = true };
         Assert.Equal(503, Assert.IsAssignableFrom<ObjectResult>(await Web(db, wom).Approve(id, default)).StatusCode);
         wom.Timeout = false;

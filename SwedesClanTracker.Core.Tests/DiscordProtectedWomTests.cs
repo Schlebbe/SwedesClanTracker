@@ -9,6 +9,75 @@ namespace SwedesClanTracker.Core.Tests;
 public sealed partial class DiscordMissingActionBehaviorTests
 {
     [Fact]
+    public async Task Verified_Temple_rename_cannot_erase_a_reconciled_floor_or_attach_it_to_a_reused_name()
+    {
+        await using var db = CreateDbContext();
+        var player = new Player { Username = "Old", Status = PlayerStatus.ACTIVE, EligibleRank = "Commander" };
+        player.Snapshots.Add(new PlayerSnapshot { TotalLevel = 2200, Timestamp = DateTimeOffset.UtcNow });
+        var original = new PromotionCandidate
+        {
+            Player = player, OldRank = "Brassican", NewRank = "Commander",
+            CandidateType = PromotionCandidateType.needs_wom_rank_update, WomRoleAtEvaluation = "Brassican"
+        };
+        db.Add(original);
+        await db.SaveChangesAsync();
+        db.Add(new LifecycleEvent
+        {
+            PlayerId = player.Id, EventType = LifecycleActionHistory.PromotionWriteAttempt,
+            MetadataJson = JsonUtil.Serialize(new
+            {
+                CandidateId = original.Id, PlayerId = player.Id, Player = player.Username,
+                OldRank = "Brassican", RequestedRole = "Commander", Outcome = "Unknown"
+            })
+        });
+        await db.SaveChangesAsync();
+        var wom = new FakeWiseOldManClient(new Dictionary<string, string?> { ["Old"] = "Captain", ["New"] = "Brassican" });
+        var recovery = new PromotionWomRecovery(db, wom);
+        var review = Assert.Single(await recovery.ListAsync(default));
+        Assert.True((await recovery.ReconcileAsync(review.AttemptId, review.ReviewVersion!, "operator", default)).Reconciled);
+        player.Status = PlayerStatus.MISSING_PENDING_REVIEW;
+        db.Add(new LifecycleEvent
+        {
+            PlayerId = player.Id, EventType = TempleNameChangeReviewEventTypes.Required,
+            MetadataJson = JsonUtil.Serialize(new
+            {
+                PreviousUsername = "Old", PreviousPlayerId = player.Id, NewUsername = "New",
+                Rank = player.CurrentRank, ConfirmedAt = DateTimeOffset.UtcNow.AddMinutes(-10)
+            })
+        });
+        await db.SaveChangesAsync();
+        await using var provider = BuildProvider(db, wom);
+        using var worker = CreateWorker(provider, new RecordingHttpClientFactory(["New"]), new());
+        await InvokePrivateAsync(worker, "ReconcileConfirmedTempleNameChangesAsync", db, CancellationToken.None);
+        Assert.Equal("New", player.Username);
+        var service = new PromotionApprovalService(db, wom);
+        Assert.False((await service.ApproveAsync(original, player, "operator", "discord", default)).Approved);
+        Assert.True(await service.DismissAsync(original, () => { }, default));
+        var replacement = new PromotionCandidate
+        {
+            Player = player, OldRank = "Brassican", NewRank = "Commander",
+            CandidateType = PromotionCandidateType.needs_wom_rank_update, WomRoleAtEvaluation = "Brassican"
+        };
+        db.Add(replacement);
+        await db.SaveChangesAsync();
+        Assert.False((await service.ApproveAsync(replacement, player, "operator", "discord", default)).Approved);
+        Assert.Equal(0, wom.Writes);
+
+        var reused = new Player { Username = "Old", Status = PlayerStatus.ACTIVE, EligibleRank = "Commander" };
+        reused.Snapshots.Add(new PlayerSnapshot { TotalLevel = 2200, Timestamp = DateTimeOffset.UtcNow });
+        var different = new PromotionCandidate
+        {
+            Player = reused, OldRank = "Brassican", NewRank = "Commander",
+            CandidateType = PromotionCandidateType.needs_wom_rank_update, WomRoleAtEvaluation = "Brassican"
+        };
+        db.Add(different);
+        await db.SaveChangesAsync();
+        var fresh = new FakeWiseOldManClient(new Dictionary<string, string?> { ["Old"] = "Brassican" });
+        Assert.True((await new PromotionApprovalService(db, fresh).ApproveAsync(different, reused, "operator", "discord", default)).Approved);
+        Assert.Equal(1, fresh.Writes);
+    }
+
+    [Fact]
     public async Task Discord_approval_reports_a_journal_deadline_without_handling_the_card()
     {
         await using var db = new TrackerDbContext(new DbContextOptionsBuilder<TrackerDbContext>()

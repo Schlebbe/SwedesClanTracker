@@ -90,10 +90,6 @@ public sealed class PromotionWomRecovery(TrackerDbContext db, IWiseOldManClient 
         return new(true, false, "Observed the requested role or higher. This hold closed. No rank or promotion changed.", role);
     }
 
-    internal static bool IsSubject(LifecycleEvent row, string username) =>
-        LifecycleMetadataMatcher.TryGetStringProperty(row.MetadataJson, "Player", out var name) &&
-        UsernameRules.SameWomRoleSubject(name, username);
-
     // Stage under the same player lock as a successful explicit WOM command
     // (null rank) or an import that caught up with the observed role. A failed
     // command, mere dismissal, new candidate or elapsed time retires nothing.
@@ -102,10 +98,13 @@ public sealed class PromotionWomRecovery(TrackerDbContext db, IWiseOldManClient 
     {
         var rows = await db.LifecycleEvents.Where(e => e.PlayerId == ownerId &&
             e.EventType == ReconciledEvent && e.Status == "OPEN").ToArrayAsync(ct);
+        // A verified rename preserves the canonical owner, not the display
+        // name in the old audit. Retire only for that owner's current name.
+        if (rows.Length == 0 || !await db.Players.AnyAsync(p => p.Id == ownerId && p.Username == username, ct))
+            return false;
         var changed = false;
         foreach (var row in rows)
         {
-            if (!IsSubject(row, username)) continue;
             if (importedRank is not null &&
                 (!LifecycleMetadataMatcher.TryGetStringProperty(row.MetadataJson, "ObservedRole", out var role) ||
                  !RankRules.IsKnownClanRank(role) || !RankRules.IsKnownClanRank(importedRank) ||
