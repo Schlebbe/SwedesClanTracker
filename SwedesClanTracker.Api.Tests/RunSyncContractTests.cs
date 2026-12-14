@@ -47,7 +47,7 @@ public sealed class RunSyncContractTests
         .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
 
     // Reject unexpected per-player fetches or provider mutations.
-    private sealed class Rosters(bool unavailable = false) : ITempleClient, IWiseOldManClient
+    internal sealed class Rosters(bool unavailable = false) : ITempleClient, IWiseOldManClient
     {
         public Task<IReadOnlyList<string>> GetRosterAsync(CancellationToken ct) =>
             Task.FromResult<IReadOnlyList<string>>(["Existing", "Discovered"]);

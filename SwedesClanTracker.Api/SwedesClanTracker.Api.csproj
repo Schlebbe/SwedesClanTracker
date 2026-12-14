@@ -6,6 +6,7 @@
     <UserSecretsId>SwedesClanTracker-Api</UserSecretsId>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="SwedesClanTracker.Api.Tests" />
     <ProjectReference Include="..\SwedesClanTracker.Core\SwedesClanTracker.Core.csproj" />
   </ItemGroup>
   <ItemGroup>
