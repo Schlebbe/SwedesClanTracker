@@ -241,48 +241,19 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
         string source,
         CancellationToken ct)
     {
-        if (previousPlayer.Status == PlayerStatus.REMOVED_CONFIRMED ||
-            previousPlayer.Status != PlayerStatus.MISSING_PENDING_REVIEW)
-        {
-            return;
-        }
+        if (previousPlayer.Status != PlayerStatus.MISSING_PENDING_REVIEW) return;
 
         var cases = await ReviewCases.ReadAsync(db, ct);
-        var identity = new ReviewIdentity(previousPlayer.Id, previousPlayer.Username, previousPlayer.Status);
-        if (cases.IsControlled(identity, excludingMergePlayerId))
-        {
+        var previous = cases.Get(previousPlayer.Id);
+        if (previous is null || previous.Player != new ReviewIdentity(previousPlayer.Id, previousPlayer.Username, previousPlayer.Status) ||
+            cases.IsControlled(previous.Player, excludingMergePlayerId))
             return;
-        }
 
-        var now = DateTimeOffset.UtcNow;
-        await EnsureOpenEventAsync(previousPlayer.Id, "MISSING_IN_ROSTER", new
-        {
-            Username = previousPlayer.Username,
-            Source = source,
-            MissingAt = now
-        }, ct);
-        await EnsureOpenEventAsync(previousPlayer.Id, "TEMPLE_MISSING_ACTION_REQUIRED", new
-        {
-            Username = previousPlayer.Username,
-            Source = source,
-            MissingAt = now
-        }, ct);
-    }
-
-    private async Task EnsureOpenEventAsync(int playerId, string eventType, object metadata, CancellationToken ct)
-    {
-        var exists = await db.LifecycleEvents.AnyAsync(x => x.PlayerId == playerId && x.EventType == eventType && x.Status == "OPEN", ct);
-        if (!exists)
-        {
-            db.LifecycleEvents.Add(new LifecycleEvent
-            {
-                PlayerId = playerId,
-                EventType = eventType,
-                MetadataJson = JsonUtil.Serialize(metadata),
-                Status = "OPEN",
-                CreatedAt = DateTimeOffset.UtcNow
-            });
-        }
+        // A WOM-only absence is already actionable. Releasing a rename is not
+        // evidence that Temple lost this name. Repair real Temple pairs, including
+        // a lone MISSING_IN_ROSTER; keep the legacy suppressed/no-row fallback.
+        if (previous.WomRequiredId.HasValue && !cases.HasTempleMissingEvidence(previousPlayer.Id)) return;
+        await MissingReviewLifecycle.EnsureOpenPairAsync(db, previousPlayer, source, ct);
     }
 
     private async Task CloseOpenLifecycleEventsAsync(ReviewCase review, CancellationToken ct, params string[] eventTypes)

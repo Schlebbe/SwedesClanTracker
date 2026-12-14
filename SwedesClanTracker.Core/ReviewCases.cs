@@ -147,6 +147,9 @@ public sealed class ReviewCases
     public bool IsControlledByMerge(ReviewIdentity player, int? exceptMergeId = null) =>
         MergeReviewPolicy.ControlsPreviousIdentity(references, player.Id, player.Username, exceptMergeId);
 
+    internal bool HasTempleMissingEvidence(int playerId) =>
+        events[playerId].Any(e => e.EventType is "MISSING_IN_ROSTER" or "TEMPLE_MISSING_ACTION_REQUIRED");
+
     internal static bool IsOpenDecision(LifecycleEvent row) =>
         row.Status == "OPEN" && DecisionTypes.Contains(row.EventType);
 
