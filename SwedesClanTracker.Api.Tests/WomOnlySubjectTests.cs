@@ -124,6 +124,107 @@ public sealed class WomOnlySubjectTests
     }
 
     [Fact]
+    public async Task Role_history_uses_the_command_target_and_not_the_fallback_owner_on_every_surface()
+    {
+        await using var db = Database(
+            Row(1, "WOM_ROLE_UPDATE_APPLIED", """{"Player":"cArRiEr","RequestedRole":"Captain","Success":true}"""),
+            Row(2, "WOM_ROLE_UPDATE_APPLIED", """{"Player":false}"""),
+            Row(3, "WOM_RANK_MISMATCH_ACTION_APPLIED", """{"Player":"Other","Stale":true}"""),
+            Row(4, "WOM_ROLE_UPDATE_APPLIED", """{"Player":"Visitor","RequestedRole":"Captain","Source":"discord-slash-wom-role-update"}"""));
+        var service = new ReadOnlyConsoleQueryService(db, config);
+        var all = await service.GetActivityAsync(null, null, null, null, null, null, null, 20, default);
+        Assert.Equal(["Visitor", "Other", null, "cArRiEr"], all.Items.Select(x => x.PlayerName));
+        Assert.Equal([null, null, null, 32], all.Items.Select(x => x.PlayerId));
+        Assert.Contains("Visitor", all.Items.First().Evidence.Single(x => x.Label == "Observation").Value);
+        var overview = await service.GetOverviewAsync(default);
+        Assert.Equal("Visitor", overview.RecentChanges.First().PlayerName);
+        Assert.Null(overview.RecentChanges.First().PlayerId);
+        Assert.Equal("1", Assert.Single((await service.GetProfileAsync(32, null, default))!.LifecycleEvents).EventId);
+
+        var app = new AppController(db, config);
+        var home = Assert.IsType<HomeResponseDto>(Assert.IsType<OkObjectResult>(await app.GetHome(default)).Value);
+        Assert.Contains("Visitor", home.MeaningfulChanges.First().Title);
+        var log = Assert.IsType<ClanLogResponseDto>(Assert.IsType<OkObjectResult>(await app.GetClanLog(default)).Value);
+        Assert.Contains(log.Routine.Concat(log.Important.Select(x => x.Detail)), detail => detail.Contains("Visitor"));
+        var profile = Assert.IsType<PlayerProfileResponseDto>(Assert.IsType<OkObjectResult>(await app.GetPlayerProfile(32, default)).Value);
+        Assert.Equal(1, Assert.Single(profile.RecentEvents).Id);
+        var status = Assert.IsType<OkObjectResult>(await new StatusController(db).Get(default));
+        var live = Assert.IsType<LiveStatusResponse>(status.Value);
+        Assert.Equal("Visitor", live.Components.Single(x => x.Component == "Recent Event").CurrentPlayer);
+        var legacy = await LegacyAsync(db);
+        Assert.All(legacy, item => Assert.Equal(32, item.PlayerId));
+        Assert.Equal(all.Items.Select(x => x.PlayerName), legacy.Select(x => x.Player));
+        Assert.Equal(all.Items.Select(x => x.PlayerId), legacy.Select(x => x.SubjectPlayerId));
+    }
+
+    [Fact]
+    public async Task Ambiguous_guard_cleanup_and_global_bookkeeping_do_not_link_the_first_player()
+    {
+        await using var db = Database(
+            Row(1, "NEW_PLAYER", "{}"),
+            Row(2, "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED", """{"Extra":{"Reason":"rename-candidate-guarded-action"}}"""),
+            Row(3, "DISCORD_INTERACTION_RESPONSE_DELETE_SCHEDULED", "{}"),
+            Row(4, "DISCORD_INTERACTION_FOLLOWUP_DELETE_SCHEDULED", "{}"),
+            Row(5, "DISCORD_SLASH_COMMAND_USED", """{"Command":"history"}"""),
+            Row(6, "PET_HISCORES_DISCORD_POSTED", """{"Page":1}"""),
+            Row(7, "PET_HISCORES_BANNER_POSTED", "{}"));
+        var service = new ReadOnlyConsoleQueryService(db, config);
+        var history = await service.GetActivityAsync(null, null, null, null, null, null, null, 20, default);
+        Assert.Equal(7, history.Items.Count);
+        Assert.All(history.Items.Take(6), item => { Assert.Null(item.PlayerName); Assert.Null(item.PlayerId); });
+        Assert.Equal("1", Assert.Single((await service.GetProfileAsync(32, null, default))!.LifecycleEvents).EventId);
+        var legacy = await LegacyAsync(db);
+        Assert.Equal(7, legacy.Count);
+        Assert.All(legacy.Take(6), item => { Assert.Null(item.Player); Assert.Null(item.SubjectPlayerId); });
+        Assert.Equal(32, legacy.Last().SubjectPlayerId);
+    }
+
+    [Fact]
+    public async Task Historic_promotion_posts_link_the_candidate_owner_or_nobody_when_evidence_is_missing()
+    {
+        await using var db = Database(
+            Row(1, "PROMOTION_DISCORD_POSTED", """{"CandidateId":7}"""),
+            Row(2, "PROMOTION_DISCORD_POSTED", """{"CandidateId":777}"""),
+            Row(3, "PROMOTION_DISCORD_POSTED", """{"Other":{"CandidateId":7}}"""),
+            Row(4, "PROMOTION_DISCORD_POSTED", "{"),
+            Row(5, "PROMOTION_DISCORD_POSTED", """{"CandidateId":"8"}"""));
+        db.Players.Add(new Player { Id = 41, Username = "Actual", Status = PlayerStatus.ACTIVE, LastSeen = now });
+        db.PromotionCandidates.AddRange(
+            new PromotionCandidate { Id = 7, PlayerId = 32, CreatedAt = now, Status = PromotionStatus.APPROVED },
+            new PromotionCandidate { Id = 8, PlayerId = 41, CreatedAt = now, Status = PromotionStatus.APPROVED });
+        await db.SaveChangesAsync();
+
+        var service = new ReadOnlyConsoleQueryService(db, config);
+        var all = await service.GetActivityAsync(null, null, null, null, null, null, null, 20, default);
+        Assert.Equal(["Actual", null, null, null, "Carrier"], all.Items.Select(x => x.PlayerName));
+        Assert.Equal([41, null, null, null, 32], all.Items.Select(x => x.PlayerId));
+        var overview = await service.GetOverviewAsync(default);
+        Assert.Equal("41", overview.RecentChanges.First().PlayerId);
+        Assert.Equal("Actual", overview.RecentChanges.First().PlayerName);
+        Assert.Equal("1", Assert.Single((await service.GetProfileAsync(32, null, default))!.LifecycleEvents).EventId);
+        var status = Assert.IsType<OkObjectResult>(await new StatusController(db).Get(default));
+        var live = Assert.IsType<LiveStatusResponse>(status.Value);
+        Assert.Equal("Actual", live.Components.Single(x => x.Component == "Recent Event").CurrentPlayer);
+        var app = new AppController(db, config);
+        var home = Assert.IsType<HomeResponseDto>(Assert.IsType<OkObjectResult>(await app.GetHome(default)).Value);
+        Assert.Contains("Actual", home.MeaningfulChanges.First().Title);
+        var profile = Assert.IsType<PlayerProfileResponseDto>(Assert.IsType<OkObjectResult>(await app.GetPlayerProfile(32, default)).Value);
+        Assert.Equal(1, Assert.Single(profile.RecentEvents).Id);
+        var legacy = await LegacyAsync(db);
+        Assert.All(legacy, item => Assert.Equal(32, item.PlayerId));
+        Assert.Equal(all.Items.Select(x => x.PlayerName), legacy.Select(x => x.Player));
+        Assert.Equal(all.Items.Select(x => x.PlayerId), legacy.Select(x => x.SubjectPlayerId));
+        Assert.Contains("Actual", legacy.First().Description);
+        Assert.False(db.ChangeTracker.HasChanges());
+    }
+
+    private static async Task<IReadOnlyList<ActivityEventDto>> LegacyAsync(TrackerDbContext db)
+    {
+        var result = Assert.IsType<OkObjectResult>(await new ActivityController(db).Get(null, true, default));
+        return Assert.IsAssignableFrom<IEnumerable<ActivityEventDto>>(result.Value).ToList();
+    }
+
+    [Fact]
     public async Task Wom_only_posts_and_related_discord_bookkeeping_do_not_describe_the_carrier_review()
     {
         await using var db = Database(

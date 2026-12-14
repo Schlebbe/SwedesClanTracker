@@ -50,59 +50,24 @@ public class ActivityController(TrackerDbContext db) : ControllerBase
             .ToListAsync(ct);
 
         var metadataByEventId = rows.ToDictionary(x => x.Id, x => ReadMetadata(x.MetadataJson));
-        var candidateIds = metadataByEventId.Values
-            .Select(GetCandidateId)
-            .Where(x => x.HasValue)
-            .Select(x => x!.Value)
-            .Distinct()
-            .ToList();
-        var candidates = candidateIds.Count == 0
-            ? new Dictionary<int, PromotionActivityInfo>()
-            : await db.PromotionCandidates
-                .Where(x => candidateIds.Contains(x.Id))
-                .Select(x => new PromotionActivityInfo(
-                    x.Id,
-                    x.PlayerId,
-                    x.Player.Username,
-                    x.OldRank,
-                    x.NewRank,
-                    x.Reason,
-                    x.Status.ToString()))
-                .ToDictionaryAsync(x => x.Id, ct);
+        var subjects = await ActivitySubject.ResolveAsync(db, rows.Select(x =>
+            new ActivitySource(x.Id, x.PlayerId, x.EventType, x.MetadataJson, x.Player)), ct);
 
-        return Ok(rows.Select(x =>
-        {
-            var metadata = metadataByEventId[x.Id];
-            var candidate = GetCandidateId(metadata) is { } candidateId && candidates.TryGetValue(candidateId, out var found)
-                ? found
-                : null;
-
-            var womOnly = WomOnlySubject.TryRead(x.EventType, x.MetadataJson, out var subject);
-            return ToActivityEvent(
-                x.Id,
-                x.PlayerId,
-                womOnly,
-                womOnly ? subject : x.Player,
-                x.EventType,
-                metadata,
-                candidate,
-                x.Status,
-                x.CreatedAt);
-        }));
+        return Ok(rows.Select(x => ToActivityEvent(
+            x.Id, x.PlayerId, subjects[x.Id], x.EventType, metadataByEventId[x.Id], x.Status, x.CreatedAt)));
     }
 
     private static ActivityEventDto ToActivityEvent(
         int id,
         int playerId,
-        bool womOnly,
-        string? player,
+        ActivitySubject subject,
         string eventType,
         Dictionary<string, string> metadata,
-        PromotionActivityInfo? candidate,
         string status,
         DateTimeOffset createdAt)
     {
-        var displayName = womOnly ? player : candidate?.Player ?? player ?? Pick(metadata, "Username", "Player", "NewPlayer");
+        var candidate = subject.Candidate;
+        var displayName = subject.Name;
         var playerName = displayName ?? "Player";
         var title = HumanizeEventType(eventType);
         var description = displayName is null
@@ -379,7 +344,7 @@ public class ActivityController(TrackerDbContext db) : ControllerBase
             actor,
             BuildDetails(metadata, candidate, eventType))
         {
-            SubjectPlayerId = womOnly ? null : playerId
+            SubjectPlayerId = subject.PlayerId
         };
     }
 
@@ -558,12 +523,6 @@ public class ActivityController(TrackerDbContext db) : ControllerBase
         return null;
     }
 
-    private static int? GetCandidateId(Dictionary<string, string> metadata)
-    {
-        var raw = Pick(metadata, "CandidateId");
-        return int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var id) ? id : null;
-    }
-
     private static void AddDetailIfMissing(List<ActivityDetailDto> details, string label, string? value)
     {
         if (string.IsNullOrWhiteSpace(value)) return;
@@ -641,12 +600,3 @@ public record ActivityEventDto(
 }
 
 public record ActivityDetailDto(string Label, string Value);
-
-internal record PromotionActivityInfo(
-    int Id,
-    int PlayerId,
-    string Player,
-    string OldRank,
-    string NewRank,
-    string Reason,
-    string Status);

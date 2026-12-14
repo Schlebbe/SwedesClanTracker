@@ -87,6 +87,7 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
             .Select(x => new
             {
                 x.Id,
+                x.PlayerId,
                 x.EventType,
                 x.CreatedAt,
                 x.MetadataJson,
@@ -94,9 +95,10 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
             })
             .ToListAsync(ct);
 
+        var subjects = await ActivitySubject.ResolveAsync(db, meaningfulChanges.Select(x =>
+            new ActivitySource(x.Id, x.PlayerId, x.EventType, x.MetadataJson, x.Player)), ct);
         var meaningful = meaningfulChanges
-            .Select(x => ToMeaningfulChange(x.Id, x.EventType,
-                WomOnlySubject.TryRead(x.EventType, x.MetadataJson, out var name) ? name : x.Player, x.CreatedAt, now))
+            .Select(x => ToMeaningfulChange(x.Id, x.EventType, subjects[x.Id].Name, x.CreatedAt, now))
             .Where(x => x is not null)
             .Take(6)
             .Cast<HomeMeaningfulChangeDto>()
@@ -334,7 +336,7 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
         var hasRankMismatch = await db.LifecycleEvents
             .AnyAsync(x => x.PlayerId == id && x.EventType == "WOM_RANK_MISMATCH_REQUIRED" && x.Status == "OPEN", ct);
 
-        var history = await WomOnlySubject.PlayerHistoryAsync(db, id, 8, ct);
+        var history = await ActivitySubject.PlayerHistoryAsync(db, id, player.Username, 8, ct);
         var recentEvents = history.Select(x => new PlayerProfileRecentEventDto(
             x.Id,
             HumanizeEventType(x.EventType),
@@ -389,6 +391,7 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
             .Select(x => new
             {
                 x.Id,
+                x.PlayerId,
                 x.EventType,
                 x.CreatedAt,
                 x.MetadataJson,
@@ -396,16 +399,15 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
             })
             .ToListAsync(ct);
 
+        var subjects = await ActivitySubject.ResolveAsync(db, events.Select(x =>
+            new ActivitySource(x.Id, x.PlayerId, x.EventType, x.MetadataJson, x.Player)), ct);
         var important = new List<ClanLogImportantItemDto>();
         var routine = new List<string>();
 
         foreach (var item in events)
         {
             var metadata = ReadMetadata(item.MetadataJson);
-            var player = WomOnlySubject.TryRead(item.EventType, item.MetadataJson, out var name)
-                ? name ?? "Unknown subject"
-                : item.Player;
-            var projection = ToClanLogProjection(item.EventType, player, metadata);
+            var projection = ToClanLogProjection(item.EventType, subjects[item.Id].Name ?? "Unknown subject", metadata);
             if (projection is null)
             {
                 continue;

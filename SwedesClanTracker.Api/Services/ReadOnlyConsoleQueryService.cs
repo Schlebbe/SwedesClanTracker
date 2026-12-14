@@ -207,7 +207,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             .Select(x => new ConsoleOpenCaseResponse(x.CaseId, x.Family, x.State, x.Summary, x.OpenedAt))
             .ToArray();
 
-        var events = await WomOnlySubject.PlayerHistoryAsync(db, playerId, 40, ct);
+        var events = await ActivitySubject.PlayerHistoryAsync(db, player.Id, player.Username, 40, ct);
 
         var lifecycle = events.Select(x => ToLifecycleEvent(x, player.Username, cases)).ToArray();
         return new ConsoleProfileResponse(
@@ -311,7 +311,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         {
             var metadata = ReadMetadata(x.MetadataJson);
             var family = x.EventType == "WOM_ONLY_IGNORED" ? "wom-only" : "wom-rank-mismatch";
-            var subject = WomOnlySubject.TryRead(x.EventType, x.MetadataJson, out var name)
+            var subject = ActivitySubject.TryReadWomOnly(x.EventType, x.MetadataJson, out var name)
                 ? name ?? "Unknown subject"
                 : Pick(metadata, "Username", "Player") ?? "Unknown subject";
             var action = new ConsoleActionDescriptorResponse(
@@ -742,7 +742,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
     {
         var metadata = ReadMetadata(lifecycle.MetadataJson);
         var family = FamilyForEvent(lifecycle.EventType);
-        var womOnly = WomOnlySubject.TryRead(lifecycle.EventType, lifecycle.MetadataJson, out var name);
+        var womOnly = ActivitySubject.TryReadWomOnly(lifecycle.EventType, lifecycle.MetadataJson, out var name);
         var subjectName = womOnly ? name ?? "Unknown subject"
             : Pick(metadata, "NewUsername", "Username", "Player", "NewPlayer") ??
               (byId.TryGetValue(lifecycle.PlayerId, out var player) ? player.Username : "Unknown subject");
@@ -941,32 +941,6 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             evidence);
     }
 
-    private async Task<Dictionary<int, PromotionCandidateActivityInfo>> GetPromotionCandidatesAsync(
-        IReadOnlyCollection<LifecycleEvent> events,
-        CancellationToken ct)
-    {
-        var candidateIds = events
-            .Select(x => GetCandidateId(ReadMetadata(x.MetadataJson)))
-            .Where(x => x.HasValue)
-            .Select(x => x!.Value)
-            .Distinct()
-            .ToArray();
-        if (candidateIds.Length == 0) return new Dictionary<int, PromotionCandidateActivityInfo>();
-
-        return await db.PromotionCandidates
-            .AsNoTracking()
-            .Where(x => candidateIds.Contains(x.Id))
-            .Select(x => new PromotionCandidateActivityInfo(
-                x.Id,
-                x.PlayerId,
-                x.Player.Username,
-                x.OldRank,
-                x.NewRank,
-                x.Reason,
-                x.Status.ToString()))
-            .ToDictionaryAsync(x => x.Id, ct);
-    }
-
     // All callers order by CreatedAt DESC, Id DESC. Review detail only exposes
     // the latest OPEN row for each (type, subject), not every historical signal.
     private static IEnumerable<LifecycleEvent> CurrentReviewEvents(IEnumerable<LifecycleEvent> newestFirst) =>
@@ -978,8 +952,10 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         List<LifecycleEvent> events, bool hasUpperBound, CancellationToken ct)
     {
         var playerIds = events.Select(x => x.PlayerId).Distinct().ToArray();
-        var players = await db.Players.AsNoTracking().Where(x => playerIds.Contains(x.Id)).ToDictionaryAsync(x => x.Id, ct);
-        var candidates = await GetPromotionCandidatesAsync(events, ct);
+        var players = await db.Players.AsNoTracking().Where(x => playerIds.Contains(x.Id))
+            .Select(x => new { x.Id, x.Username }).ToDictionaryAsync(x => x.Id, x => x.Username, ct);
+        var subjects = await ActivitySubject.ResolveAsync(db, events.Select(x =>
+            new ActivitySource(x.Id, x.PlayerId, x.EventType, x.MetadataJson, players.GetValueOrDefault(x.PlayerId))), ct);
 
         // Only a date ceiling can exclude newer members of the same (type, subject)
         // group. Look ahead in that case, still bounded. Omit links we can't prove.
@@ -999,23 +975,18 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         }
 
         var liveIds = reviews.Select(x => x.Id).ToHashSet();
-        return events.Select(x => ToActivityEvent(
-            x,
-            players.TryGetValue(x.PlayerId, out var player) ? player.Username : null,
-            candidates.TryGetValue(GetCandidateId(ReadMetadata(x.MetadataJson)) ?? 0, out var candidate) ? candidate : null,
-            liveIds.Contains(x.Id))).ToArray();
+        return events.Select(x => ToActivityEvent(x, subjects[x.Id], liveIds.Contains(x.Id))).ToArray();
     }
 
     private static ConsoleActivityEventResponse ToActivityEvent(
-        LifecycleEvent lifecycle, string? username, PromotionCandidateActivityInfo? candidate, bool hasLiveCase)
+        LifecycleEvent lifecycle, ActivitySubject subject, bool hasLiveCase)
     {
         var metadata = ReadMetadata(lifecycle.MetadataJson);
         var family = FamilyForEvent(lifecycle.EventType);
         var caseId = hasLiveCase ? CaseIdForEvent(lifecycle, family) : null;
         var actor = Pick(metadata, "HandledBy", "RequestedBy", "User", "IgnoredBy");
-        var womOnly = WomOnlySubject.TryRead(lifecycle.EventType, lifecycle.MetadataJson, out var subject);
-        if (womOnly) username = subject;
-        var observation = ObservationForEvent(lifecycle.EventType, womOnly ? subject ?? "Unknown subject" : username, metadata, candidate);
+        var candidate = subject.Candidate;
+        var observation = ObservationForEvent(lifecycle.EventType, subject.Name ?? "Unknown subject", metadata, candidate);
         var evidence = new List<ConsoleEvidenceResponse>
         {
             new("Observation", observation, "observed", lifecycle.CreatedAt),
@@ -1028,8 +999,8 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             HumanizeEventType(lifecycle.EventType),
             lifecycle.Status,
             lifecycle.CreatedAt,
-            !womOnly && lifecycle.PlayerId > 0 ? lifecycle.PlayerId : null,
-            username,
+            subject.PlayerId,
+            subject.Name,
             Pick(metadata, "Source", "Channel"),
             Pick(metadata, "CorrelationId", "CorrelationID", "TraceId"),
             caseId,
@@ -1041,7 +1012,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
     {
         if (lifecycle.EventType == "WOM_ONLY_ACTION_REQUIRED")
         {
-            WomOnlySubject.TryRead(lifecycle.EventType, lifecycle.MetadataJson, out var name);
+            ActivitySubject.TryReadWomOnly(lifecycle.EventType, lifecycle.MetadataJson, out var name);
             var key = UsernameRules.NormalizeUsername(name ?? "");
             return key.Length == 0 ? $"event:{lifecycle.Id}" : $"name:{key}";
         }
@@ -1077,7 +1048,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         string eventType,
         string? username,
         IReadOnlyDictionary<string, string> metadata,
-        PromotionCandidateActivityInfo? candidate = null)
+        PromotionActivityInfo? candidate = null)
     {
         var subject = username ?? Pick(metadata, "Username", "Player", "NewPlayer") ?? "the subject";
         var actor = Pick(metadata, "HandledBy", "RequestedBy", "User", "IgnoredBy");
@@ -1114,7 +1085,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         List<ConsoleEvidenceResponse> evidence,
         string eventType,
         IReadOnlyDictionary<string, string> metadata,
-        PromotionCandidateActivityInfo? candidate,
+        PromotionActivityInfo? candidate,
         string? actor,
         DateTimeOffset observedAt)
     {
@@ -1226,9 +1197,6 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         return null;
     }
 
-    private static int? GetCandidateId(IReadOnlyDictionary<string, string> metadata) =>
-        TryParseInt(Pick(metadata, "CandidateId"));
-
     private static Dictionary<string, string> ReadMetadata(string? json)
     {
         var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -1282,15 +1250,6 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
     private static string FormatTimestamp(DateTimeOffset timestamp) => timestamp.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture);
 
     private static string TrimValue(string value) => value.Length <= 512 ? value : value[..512] + "…";
-
-    private sealed record PromotionCandidateActivityInfo(
-        int Id,
-        int PlayerId,
-        string Player,
-        string OldRank,
-        string NewRank,
-        string Reason,
-        string Status);
 
     private sealed class ReviewCaseData(
         string caseId,

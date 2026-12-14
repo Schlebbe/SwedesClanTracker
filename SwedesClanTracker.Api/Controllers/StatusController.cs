@@ -97,6 +97,8 @@ public class StatusController(TrackerDbContext db) : ControllerBase
             .ThenByDescending(x => x.Id)
             .Select(x => new
             {
+                x.Id,
+                x.PlayerId,
                 x.EventType,
                 x.MetadataJson,
                 x.CreatedAt,
@@ -109,7 +111,9 @@ public class StatusController(TrackerDbContext db) : ControllerBase
 
         if (latestActivity is not null)
         {
-            components.Add(ToRecentActivityStatus(latestActivity.EventType, latestActivity.MetadataJson, latestActivity.Player, latestActivity.CreatedAt, now));
+            var subjects = await ActivitySubject.ResolveAsync(db, [new ActivitySource(
+                latestActivity.Id, latestActivity.PlayerId, latestActivity.EventType, latestActivity.MetadataJson, latestActivity.Player)], ct);
+            components.Add(ToRecentActivityStatus(latestActivity.EventType, subjects[latestActivity.Id].Name, latestActivity.CreatedAt, now));
         }
 
         components.Insert(0, new LiveStatusDto(
@@ -129,15 +133,10 @@ public class StatusController(TrackerDbContext db) : ControllerBase
 
     private static LiveStatusDto ToRecentActivityStatus(
         string eventType,
-        string metadataJson,
-        string? player,
+        string? currentPlayer,
         DateTimeOffset createdAt,
         DateTimeOffset now)
     {
-        var metadata = ReadMetadata(metadataJson);
-        var currentPlayer = WomOnlySubject.TryRead(eventType, metadataJson, out var name)
-            ? name
-            : player ?? Pick(metadata, "Username", "Player", "NewPlayer");
         var age = Math.Max(0, (int)(now - createdAt).TotalSeconds);
         return new LiveStatusDto(
             "Recent Event",

@@ -50,7 +50,7 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
                     x.EventType == "MERGE_DISCORD_POSTED");
                 var latestMissingSignal = eventsForPlayer.FirstOrDefault(x =>
                     x.EventType == "DISCORD_POSTED_MESSAGE_MISSING" &&
-                    !WomOnlySubject.TryRead(x.EventType, x.MetadataJson, out _));
+                    !ActivitySubject.TryReadWomOnly(x.EventType, x.MetadataJson, out _));
 
                 cardState = suppressedByMerge
                     ? "Suppressed by rename review"
