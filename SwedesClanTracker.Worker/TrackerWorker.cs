@@ -63,7 +63,7 @@ public class TrackerWorker(
                 if (queue.TryDequeue(out var playerId, out var requestIds))
                 {
                     attemptedRequests.UnionWith(requestIds);
-                    if (!roster.CanProcess(playerId)) continue; // durable requests recover on the next pass
+                    if (!roster.CanProcess(playerId, requestIds.Length > 0)) continue;
                     var username = await db.Players
                         .Where(x => x.Id == playerId)
                         .Select(x => x.Username)
@@ -93,7 +93,9 @@ public class TrackerWorker(
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {
                 var failureNow = clock.GetUtcNow();
-                if (ex is WiseOldManRateLimitException rateLimit)
+                // A slow player failure must not postpone an already due
+                // membership scan or the next WOM recovery observation.
+                if (!rosterReady && ex is WiseOldManRateLimitException rateLimit)
                 {
                     var retryDelay = rateLimit.RetryAfterUtc - failureNow;
                     if (retryDelay < TimeSpan.FromSeconds(30)) retryDelay = TimeSpan.FromSeconds(30);
@@ -107,7 +109,7 @@ public class TrackerWorker(
                         "Wise Old Man rate limit reached; tracker roster sync will not retry before {RetryAtUtc}.",
                         nextRosterSyncUtc);
                 }
-                else if (nextRosterSyncUtc <= failureNow)
+                else if (!rosterReady && nextRosterSyncUtc <= failureNow)
                 {
                     nextRosterSyncUtc = failureNow.AddMinutes(1);
                 }
@@ -151,7 +153,7 @@ public class TrackerWorker(
         }
     }
 
-    private const string DegradedMessage = "Wise Old Man unavailable. Refreshing Temple stats only; roster and rank reconciliation paused.";
+    private const string DegradedMessage = AppStatusConstants.TempleStatsOnly;
 
     private async Task RecoverPriorityRequestsAsync(TrackerDbContext db, ITempleClient templeClient,
         HashSet<int> attempted, CancellationToken ct)

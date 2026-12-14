@@ -184,6 +184,29 @@ public sealed class TrackerHealthTests
         Assert.Equal("Waiting", readiness.Runtime.Single(x => x.Label == "Worker").State);
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData(" private response")]
+    public async Task Temple_only_warning_is_allowlisted_without_exposing_provider_text(string suffix)
+    {
+        await using var db = CreateDatabase();
+        db.Players.Add(Member("Fresh", Now));
+        var tracker = Heartbeat("Tracker", "Error", Now, Now);
+        tracker.MetadataJson = JsonUtil.Serialize(new { Component = "Tracker", State = "Error",
+            HeartbeatAt = Now, Message = AppStatusConstants.TempleStatsOnly + suffix });
+        db.LifecycleEvents.AddRange(tracker, Heartbeat("Discord", "Online", Now, Now));
+        await db.SaveChangesAsync();
+
+        var health = (await Console(db).GetSystem(default)).Health;
+        var status = Value<LiveStatusResponse>(await new StatusController(db).Get(default));
+        var message = status.Components.Single(x => x.Component == "Tracker").Message;
+        Assert.Equal("warning", health.Overall);
+        Assert.Equal("error", health.Worker.State);
+        Assert.Equal(suffix.Length == 0 ? AppStatusConstants.TempleStatsOnly : "Component reported an error.", message);
+        Assert.Equal(suffix.Length == 0, health.Worker.Detail.Contains(AppStatusConstants.TempleStatsOnly));
+        Assert.DoesNotContain("private", health.Worker.Detail);
+    }
+
     private static TrackerDbContext CreateDatabase(params IInterceptor[] interceptors) =>
         new(new DbContextOptionsBuilder<TrackerDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString())
             .AddInterceptors(interceptors).Options);

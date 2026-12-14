@@ -89,11 +89,11 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
 
         // The API's run-once operation promises a reconciliation, not a stats
         // queue. Only the worker can consume a partial plan across scopes.
-        async Task<IReadOnlyDictionary<string, string>> ReadRoles() =>
-            await wiseOldManClient.GetMemberRolesForReconciliationAsync(ct) ??
+        async Task<IReadOnlyDictionary<string, string>> ReadRoles(CancellationToken token) =>
+            await wiseOldManClient.GetMemberRolesForReconciliationAsync(token) ??
                 throw new HttpRequestException("Wise Old Man did not return a roster.");
         var statsOwners = worker is null ? [] : UncontestedOwners();
-        var womRoles = worker is null ? await ReadRoles() : await worker.ReadWomAsync(ReadRoles, ct);
+        var womRoles = worker is null ? await ReadRoles(ct) : await worker.ReadWomAsync(ReadRoles, ct);
         if (womRoles is null)
             return await PlanTempleOnlyAsync(worker!, statsOwners, observed, evidence, ct);
         // Repair before evaluating ANY previous identity, regardless of iteration order.
@@ -246,6 +246,7 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
         // cache. Bind its fallback to this pass, not an arbitrary queue entry.
         if (worker is not null)
         {
+            worker.AuthorizePlan(queue);
             var postgres = db.Database.IsNpgsql();
             foreach (var p in statsOwners.Where(p => p.Status == PlayerStatus.ACTIVE && !discarded.Contains(p.Id)))
                 worker.Remember(p, postgres);
@@ -570,6 +571,7 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
             if (originalRequests.Count == 0) return;
             requested = originalRequests.Keys.ToArray();
         }
+        if (worker is not null && !worker.CanProcess(playerId, requested.Length > 0)) return;
 
         // The worker can share this context with its preceding roster pass. Bind
         // every observation to persisted values, not a cached entity instance.
@@ -633,8 +635,9 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
         {
             // A passive display lookup may fall back to an expired role or
             // stale absence. Neither can drive a promotion or a rename.
-            Task<string?> ReadRole() => wiseOldManClient.GetMemberRoleForReconciliationAsync(observed.Username, ct);
-            womRole = worker is null ? await ReadProviderAsync(ReadRole) : await worker.ReadWomAsync(ReadRole, ct);
+            Task<string?> ReadRole(CancellationToken token) =>
+                wiseOldManClient.GetMemberRoleForReconciliationAsync(observed.Username, token);
+            womRole = worker is null ? await ReadProviderAsync(() => ReadRole(ct)) : await worker.ReadWomAsync(ReadRole, ct);
         }
 
         // Finish every provider read before locking. Ownership, the version of

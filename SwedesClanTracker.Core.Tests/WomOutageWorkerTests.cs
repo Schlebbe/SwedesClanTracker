@@ -335,6 +335,174 @@ public sealed class WomOutageWorkerTests
         Assert.Empty(await db.PlayerSnapshots.ToArrayAsync());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Worker_deadline_cancels_inflight_WOM_read_before_continuing_stats_and_recovering(bool atPlayer)
+    {
+        await using var db = new TrackerDbContext(options);
+        db.AddRange(new Player { Username = "Alpha", Status = PlayerStatus.ACTIVE },
+            new Player { Username = "Bravo", Status = PlayerStatus.ACTIVE });
+        await db.SaveChangesAsync();
+        var clock = new ManualClock();
+        var started = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var settled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = 0;
+        var handler = new Export
+        {
+            Body = "Player,Role\nAlpha,Brassican\nBravo,Brassican\n",
+            DuringRead = async ct =>
+            {
+                if (++reads != (atPlayer ? 2 : 1)) return;
+                started.SetResult(ct);
+                try { await Task.Delay(Timeout.Infinite, ct); }
+                finally { settled.SetResult(); }
+            }
+        };
+        using var http = new HttpClient(handler);
+        var wom = new WiseOldManClient(http, Configuration(atPlayer ? 9620 : 9621));
+        var settledBeforeNextPlayer = false;
+        var temple = new Temple(["Alpha", "Bravo"]);
+        temple.OnLookup = async (_, ct) =>
+        {
+            if (atPlayer && temple.Lookups.Count == 1) await wom.InvalidateCacheAsync(ct);
+            if (temple.Lookups.Count == 2)
+            {
+                settledBeforeNextPlayer = settled.Task.IsCompleted;
+                clock.Now = clock.Now.AddMinutes(1); // next pass can recover
+            }
+            return new(2300, 0, 0, 0);
+        };
+        var run = RunUntilIdleAsync(temple, wom, new(), clock);
+        var token = await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        clock.Advance(TimeSpan.FromMilliseconds(4999));
+        Assert.False(token.IsCancellationRequested);
+        Assert.False(settled.Task.IsCompleted);
+        Assert.Equal(atPlayer ? 1 : 0, temple.Lookups.Count);
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        await run;
+        Assert.True(token.IsCancellationRequested);
+        Assert.True(settledBeforeNextPlayer);
+        Assert.Equal(atPlayer ? 3 : 2, handler.Reads); // one failed observation and a single recovery GET
+        Assert.Equal(["Alpha", "Bravo", "Alpha", "Bravo"], temple.Lookups);
+        Assert.Equal(2, await db.PlayerSnapshots.CountAsync());
+        Assert.Equal(2, await db.PromotionCandidates.CountAsync());
+    }
+
+    [Fact]
+    public async Task Worker_deadline_includes_waiting_for_another_consumers_WOM_cache_lock()
+    {
+        await using var db = new TrackerDbContext(options);
+        var player = new Player { Username = "Active", Status = PlayerStatus.ACTIVE };
+        db.Add(player);
+        await db.SaveChangesAsync();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var busy = new HttpClient(new Export { DuringRead = ct =>
+        {
+            entered.SetResult();
+            return release.Task.WaitAsync(ct);
+        }});
+        var holder = new WiseOldManClient(busy, Configuration(9622)).GetMemberRolesFreshAsync(default);
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var handler = new Export();
+            using var http = new HttpClient(handler);
+            var clock = new ManualClock();
+            var pass = new WorkerRosterPass(clock);
+            var sync = new TrackerSyncService(db, new Temple(["Active"]), new WiseOldManClient(http, Configuration(9623)));
+            var waiting = sync.SyncRosterAndQueueAsync(default, worker: pass);
+            Assert.False(waiting.IsCompleted);
+            clock.Advance(TimeSpan.FromSeconds(5));
+            Assert.Equal([player.Id], await waiting.WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.True(pass.StatsOnly);
+            await sync.ProcessPlayerAsync(player.Id, default, worker: pass);
+            Assert.Single(await db.PlayerSnapshots.ToArrayAsync());
+            Assert.Empty(await db.PromotionCandidates.ToArrayAsync());
+            Assert.False(holder.IsCompleted);
+            Assert.Equal(0, handler.Reads);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await holder;
+        }
+    }
+
+    [Theory]
+    [InlineData("gone", false)]
+    [InlineData("late failure", false)]
+    [InlineData("closed notification", false)]
+    [InlineData("present", true)]
+    [InlineData("WOM missing", true)]
+    [InlineData("removed history", true)]
+    [InlineData("direct removed request", true)]
+    public async Task Recovery_checks_leftover_stats_turns_against_the_current_plan_or_a_live_request(
+        string scenario, bool processBravo)
+    {
+        await using var db = new TrackerDbContext(options);
+        var bravo = new Player { Username = "Bravo", Status = PlayerStatus.ACTIVE };
+        db.AddRange(new Player { Username = "Alpha", Status = PlayerStatus.ACTIVE }, bravo);
+        await db.SaveChangesAsync();
+        var clock = new ManualClock();
+        var queue = new PlayerUpdateQueue();
+        var initial = true;
+        var handler = new Export
+        {
+            Body = scenario == "WOM missing" ? "Player,Role\nAlpha,Brassican\n" :
+                "Player,Role\nAlpha,Brassican\nBravo,Brassican\n",
+            BeforeRead = () =>
+            {
+                if (!initial) return Task.CompletedTask;
+                initial = false;
+                throw new WiseOldManRateLimitException(clock.Now.AddSeconds(30), "test");
+            }
+        };
+        using var http = new HttpClient(handler);
+        var temple = new Temple(["Alpha", "Bravo"]);
+        temple.OnLookup = async (_, ct) =>
+        {
+            if (temple.Lookups.Count == 1)
+            {
+                // Bravo is still waiting in the ordinary FIFO when the next
+                // roster becomes due. Its old turn is not proof of membership.
+                clock.Now = clock.Now.AddMinutes(1);
+                if (!processBravo || scenario == "direct removed request") temple.Members = ["Alpha"];
+                if (scenario is "removed history" or "direct removed request")
+                    bravo.Status = PlayerStatus.REMOVED_CONFIRMED;
+                if (scenario is "closed notification" or "direct removed request")
+                {
+                    var request = new LifecycleEvent { PlayerId = bravo.Id, EventType = PriorityUpdateRequest.EventType,
+                        Status = scenario == "closed notification" ? "DONE" : "OPEN" };
+                    db.Add(request);
+                    await db.SaveChangesAsync(ct);
+                    queue.EnqueueFront(bravo.Id, request.Id);
+                }
+                await db.SaveChangesAsync(ct);
+                if (scenario == "late failure") throw new HttpRequestException("Temple failed after the next roster was due.");
+            }
+            return new(2300, 0, 0, 0);
+        };
+        await RunUntilIdleAsync(temple, new WiseOldManClient(http, Configuration(9630 + scenario.Length)), queue, clock);
+        db.ChangeTracker.Clear();
+        Assert.Equal(2, handler.Reads);
+        Assert.Equal("Alpha", temple.Lookups.First());
+        Assert.Equal(2, temple.Lookups.Count(n => n == "Alpha"));
+        Assert.Equal(processBravo, temple.Lookups.Contains("Bravo"));
+        Assert.Equal(processBravo, await db.PlayerSnapshots.AnyAsync(p => p.PlayerId == bravo.Id));
+        var saved = await db.Players.SingleAsync(p => p.Id == bravo.Id);
+        Assert.Equal(processBravo, saved.LastSynced.HasValue);
+        if (!processBravo)
+        {
+            Assert.Equal(PlayerStatus.MISSING_PENDING_REVIEW, saved.Status);
+            Assert.Equal("Brassican", saved.EligibleRank);
+            Assert.False(await db.PromotionCandidates.AnyAsync(p => p.PlayerId == bravo.Id));
+        }
+        if (scenario == "direct removed request")
+            Assert.Equal("DONE", (await db.LifecycleEvents.SingleAsync(e => e.EventType == PriorityUpdateRequest.EventType)).Status);
+    }
+
     [Postgres.PostgresFact]
     public async Task Busy_owners_are_skipped_both_at_roster_and_at_commit_without_delaying_the_next_member()
     {
@@ -415,15 +583,37 @@ public sealed class WomOutageWorkerTests
     {
         public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
         public override DateTimeOffset GetUtcNow() => Now;
+        private Deadline? deadline;
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) =>
+            deadline = new Deadline(Now.Add(dueTime), callback, state);
+
+        public void Advance(TimeSpan by)
+        {
+            Now = Now.Add(by);
+            deadline?.FireIfDue(Now);
+        }
+
+        private sealed class Deadline(DateTimeOffset due, TimerCallback callback, object? state) : ITimer
+        {
+            private bool disposed;
+            public void FireIfDue(DateTimeOffset now)
+            {
+                if (!disposed && now >= due) callback(state);
+            }
+            public bool Change(TimeSpan dueTime, TimeSpan period) => throw new NotSupportedException();
+            public void Dispose() => disposed = true;
+            public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
+        }
     }
 
     private sealed class Temple(string[] roster) : ITempleClient
     {
         public List<string> Lookups { get; } = [];
-        public Func<string, CancellationToken, Task<PlayerStatsDto?>>? OnLookup { get; init; }
+        public Func<string, CancellationToken, Task<PlayerStatsDto?>>? OnLookup { get; set; }
+        public string[] Members { get; set; } = roster;
         public bool InvalidRoster { get; set; }
         public Task<IReadOnlyList<string>> GetRosterAsync(CancellationToken ct) =>
-            Task.FromResult<IReadOnlyList<string>>(InvalidRoster ? TempleRoster.ParseMembers("[null]") : roster);
+            Task.FromResult<IReadOnlyList<string>>(InvalidRoster ? TempleRoster.ParseMembers("[null]") : Members);
         public Task<PlayerStatsDto?> GetPlayerStatsAsync(string username, CancellationToken ct)
         {
             Lookups.Add(username);
@@ -438,6 +628,7 @@ public sealed class WomOutageWorkerTests
         public HttpStatusCode Status { get; set; } = HttpStatusCode.OK;
         public string Body { get; set; } = "Player,Role\nTop Name,Commander\nActive,Brassican\n";
         public Func<Task>? BeforeRead { get; init; }
+        public Func<CancellationToken, Task>? DuringRead { get; init; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -445,6 +636,7 @@ public sealed class WomOutageWorkerTests
             Assert.EndsWith("/csv", request.RequestUri!.AbsolutePath);
             Reads++;
             if (BeforeRead is not null) await BeforeRead();
+            if (DuringRead is not null) await DuringRead(cancellationToken);
             return new HttpResponseMessage(Status) { Content = new StringContent(Body) };
         }
     }

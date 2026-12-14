@@ -92,6 +92,8 @@ internal sealed record TrackerHealth(ConsoleHealthSummaryResponse Health, Consol
             _ => "unknown"
         };
         var description = state == "unknown" ? "Unknown state" : row.State;
+        if (state == "error" && name == "Tracker" && row.Message == AppStatusConstants.TempleStatsOnly)
+            description = AppStatusConstants.TempleStatsOnly;
         return new(state, $"{name}: {description}; reported {Timestamp(at)}.", at, row.CurrentPlayer)
         {
             ReportedState = state == "unknown" ? null : row.State

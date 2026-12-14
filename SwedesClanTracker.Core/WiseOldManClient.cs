@@ -424,6 +424,7 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
                     throw new HttpRequestException("Wise Old Man did not return a complete roster.");
                 var csv = await response.Content.ReadAsStringAsync(ct);
                 var newCache = ParseRoles(csv, uniqueMember);
+                ct.ThrowIfCancellationRequested();
 
                 var fetchedCache = new RoleCacheSnapshot(
                     groupId,

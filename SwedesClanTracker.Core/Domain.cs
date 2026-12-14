@@ -215,4 +215,5 @@ public static class JsonUtil
 public static class AppStatusConstants
 {
     public const string EventType = "APP_STATUS";
+    public const string TempleStatsOnly = "Wise Old Man unavailable. Refreshing Temple stats only; roster and rank reconciliation paused.";
 }

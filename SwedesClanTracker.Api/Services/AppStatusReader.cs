@@ -35,6 +35,9 @@ internal static class AppStatusReader
         var message = state.Equals("Error", StringComparison.OrdinalIgnoreCase)
             ? "Component reported an error."
             : Pick(metadata, "Message") ?? "No status message recorded.";
+        // Only this exact, fixed worker notice may replace the redacted error.
+        if (component == "Tracker" && state == "Error" && Pick(metadata, "Message") == AppStatusConstants.TempleStatsOnly)
+            message = AppStatusConstants.TempleStatsOnly;
         var currentPlayer = Pick(metadata, "Details.Username", "Username", "Player");
         var heartbeatAt = TryParseDate(Pick(metadata, "HeartbeatAt"));
         if (heartbeatAt > now.AddMinutes(2)) heartbeatAt = null;
