@@ -99,14 +99,13 @@ function Pause-IfRequested {
     }
 }
 
-
 # Keep preview, confirmation and all inputs in the original PowerShell session.
 # Service cmdlets interpret wildcards; registry paths must also stay literal.
 function Assert-ServiceTargets {
     param([string]$Api, [string]$Worker, [switch]$RequireAdmin)
 
     foreach ($name in $Api, $Worker) {
-        if ([string]::IsNullOrWhiteSpace($name) -or $name -match '[\\/\x00-\x1f]' -or
+        if ([string]::IsNullOrWhiteSpace($name) -or $name -match '[\\/"`\x00-\x1f]' -or
             [WildcardPattern]::ContainsWildcardCharacters($name) -or $name -in '.', '..') {
             throw "Supply literal, non-empty service names without wildcards or path separators."
         }

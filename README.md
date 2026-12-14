@@ -214,8 +214,9 @@ environment defaults and replaces only nonempty options you pass. Omitted settin
 `-UseLocalSystem` explicitly to reset an existing account. New services default
 to LocalSystem. For a custom account, use
 `-UseLocalSystem:$false -ServiceCredential (Get-Credential)` within the elevated
-session. Avoid secrets in shell history or process arguments. Changing an
-existing service to a custom account requires local CIM access.
+session. Avoid secrets in shell history or process arguments. Reconfiguring
+an existing service requires local CIM access. Install checks both existing
+service environments before publishing and rereads each before writing.
 A failed start now fails the operation. Check both services after
 a failure: configuration changes are not transactional. The check script expects
 two running services and an HTTP 401 or 200 response (reachability, not an auth test).

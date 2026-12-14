@@ -30,8 +30,8 @@ function Set-ServiceRecovery {
     Invoke-Sc -Arguments @("failureflag", $Name, "1")
 }
 
-function Set-ServiceEnvironment {
-    param([string]$Name, [hashtable]$Defaults, [hashtable]$Overrides)
+function Read-ServiceEnvironment {
+    param([string]$Name)
 
     $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$Name"
     try {
@@ -39,6 +39,20 @@ function Set-ServiceEnvironment {
         # or unexpected value type is not an empty environment.
         $stored = (Get-Item -LiteralPath $regPath -ErrorAction Stop).GetValue("Environment")
         if ($null -ne $stored -and $stored -isnot [string[]]) { throw "Expected REG_MULTI_SZ." }
+        return ,$stored
+    }
+    catch {
+        throw "Could not safely read the Environment value for service '$Name'."
+    }
+}
+
+function Set-ServiceEnvironment {
+    param([string]$Name, [hashtable]$Defaults, [hashtable]$Overrides)
+
+    $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$Name"
+    try {
+        # Read again at write time: do not merge against a stale preflight.
+        $stored = Read-ServiceEnvironment -Name $Name
         $seen = @{}
         [string[]]$merged = @(
             foreach ($entry in $stored) {
@@ -75,35 +89,42 @@ function Install-Or-UpdateService {
     $service = Get-Service -Name $Name -ErrorAction SilentlyContinue
     $binPath = "`"$ExecutablePath`""
 
-    if ($UseLocalSystem) {
-        $serviceArgs = @("binPath=", $binPath, "start=", "auto", "displayname=", $DisplayName)
-        if ($SetAccount -or $null -eq $service) { $serviceArgs += @("obj=", "LocalSystem") }
-        $operation = if ($null -eq $service) { 'create' } else { 'config' }
-        Invoke-Sc -Arguments (@($operation, $Name) + $serviceArgs)
-    }
-    else {
-        # Never pass a logon password to a child process. Set-Service in
-        # Windows PowerShell 5.1 lacks -Credential; use the local CIM method.
-        try {
-            if ($null -eq $service) {
-                New-Service -Name $Name -DisplayName $DisplayName -BinaryPathName $binPath -StartupType Automatic -Credential $RunAsCredential -ErrorAction Stop | Out-Null
+    # Keep the quoted image path and any password out of native argument
+    # marshalling (Windows PowerShell can strip quotes passed to sc.exe).
+    try {
+        if ($null -eq $service) {
+            $create = @{
+                Name = $Name
+                DisplayName = $DisplayName
+                BinaryPathName = $binPath
+                StartupType = 'Automatic'
             }
-            else {
-                $escapedName = $Name.Replace("'", "\'")
-                $target = @(Get-CimInstance -ClassName Win32_Service -Filter "Name='$escapedName'" -ErrorAction Stop)
-                if ($target.Count -ne 1 -or $target[0].Name -ne $Name) { throw "Service lookup failed." }
-                $result = Invoke-CimMethod -InputObject $target[0] -MethodName Change -ErrorAction Stop -Arguments @{
-                    DisplayName = $DisplayName
-                    PathName = $binPath
-                    StartMode = 'Automatic'
-                    StartName = $RunAsCredential.UserName
-                    StartPassword = $RunAsCredential.GetNetworkCredential().Password
-                }
-                if ($result.ReturnValue -ne 0) { throw "Service change failed." }
-            }
+            if (-not $UseLocalSystem) { $create.Credential = $RunAsCredential }
+            New-Service @create -ErrorAction Stop | Out-Null
         }
-        catch { throw "Could not configure service '$Name' with the requested logon account." }
+        else {
+            $escapedName = $Name.Replace("'", "\'")
+            $target = @(Get-CimInstance -ClassName Win32_Service -Filter "Name='$escapedName'" -ErrorAction Stop)
+            if ($target.Count -ne 1 -or $target[0].Name -ne $Name) { throw "Service lookup failed." }
+            $change = @{
+                DisplayName = $DisplayName
+                PathName = $binPath
+                StartMode = 'Automatic'
+            }
+            # Do not supply either account field when the caller omitted it.
+            if (-not $UseLocalSystem) {
+                $change.StartName = $RunAsCredential.UserName
+                $change.StartPassword = $RunAsCredential.GetNetworkCredential().Password
+            }
+            elseif ($SetAccount) {
+                $change.StartName = 'LocalSystem'
+                $change.StartPassword = ''
+            }
+            $result = Invoke-CimMethod -InputObject $target[0] -MethodName Change -ErrorAction Stop -Arguments $change
+            if ($result.ReturnValue -ne 0) { throw "Service change failed." }
+        }
     }
+    catch { throw "Could not configure service '$Name'. Check the image path, service account and local CIM access." }
 
     Invoke-Sc -Arguments @("config", $Name, "start=", "delayed-auto")
     Invoke-Sc -Arguments @("description", $Name, $Description)
@@ -141,25 +162,6 @@ try {
         exit 0
     }
 
-    if ($PublishFirst) {
-        & (Join-Path $PSScriptRoot "publish-release.ps1") -RepoRoot $RepoRoot -OutputRoot $PublishRoot -NoPause
-        if ($LASTEXITCODE -ne 0) {
-            throw "Publish step failed."
-        }
-    }
-
-    $apiDir = Join-Path $PublishRoot "api"
-    $workerDir = Join-Path $PublishRoot "worker"
-    $apiExe = Join-Path $apiDir "SwedesClanTracker.Api.exe"
-    $workerExe = Join-Path $workerDir "SwedesClanTracker.Worker.exe"
-
-    if (-not (Test-Path $apiExe)) {
-        throw "API publish output missing: $apiExe. Run publish-release.ps1 first or pass -PublishFirst."
-    }
-    if (-not (Test-Path $workerExe)) {
-        throw "Worker publish output missing: $workerExe. Run publish-release.ps1 first or pass -PublishFirst."
-    }
-
     $hasServiceCredential = $ServiceCredential -and $ServiceCredential -ne [System.Management.Automation.PSCredential]::Empty
     $hasServiceAccount = -not [string]::IsNullOrWhiteSpace($ServiceAccount)
     $hasServicePassword = -not [string]::IsNullOrWhiteSpace($ServicePassword)
@@ -187,6 +189,32 @@ try {
             $null -eq $ServiceCredential.Password -or $ServiceCredential.Password.Length -eq 0) {
             throw "A Windows service logon account and password are required."
         }
+    }
+
+    # Preflight both existing service keys before publishing or changing either service.
+    foreach ($name in $ApiServiceName, $WorkerServiceName) {
+        if ($null -ne (Get-Service -Name $name -ErrorAction SilentlyContinue)) {
+            $null = Read-ServiceEnvironment -Name $name
+        }
+    }
+
+    if ($PublishFirst) {
+        & (Join-Path $PSScriptRoot "publish-release.ps1") -RepoRoot $RepoRoot -OutputRoot $PublishRoot -NoPause
+        if ($LASTEXITCODE -ne 0) {
+            throw "Publish step failed."
+        }
+    }
+
+    $apiDir = Join-Path $PublishRoot "api"
+    $workerDir = Join-Path $PublishRoot "worker"
+    $apiExe = Join-Path $apiDir "SwedesClanTracker.Api.exe"
+    $workerExe = Join-Path $workerDir "SwedesClanTracker.Worker.exe"
+
+    if (-not (Test-Path -LiteralPath $apiExe)) {
+        throw "API publish output missing: $apiExe. Run publish-release.ps1 first or pass -PublishFirst."
+    }
+    if (-not (Test-Path -LiteralPath $workerExe)) {
+        throw "Worker publish output missing: $workerExe. Run publish-release.ps1 first or pass -PublishFirst."
     }
 
     $setAccount = $PSBoundParameters.ContainsKey("UseLocalSystem")
