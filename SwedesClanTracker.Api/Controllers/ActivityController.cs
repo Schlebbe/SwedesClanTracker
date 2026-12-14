@@ -27,7 +27,8 @@ public class ActivityController(TrackerDbContext db) : ControllerBase
                 x.EventType != "TEMPLE_MISSING_DISCORD_DELETE_SCHEDULED" &&
                 x.EventType != "WOM_MISSING_DISCORD_DELETE_SCHEDULED" &&
                 x.EventType != "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED" &&
-                x.EventType != "DISCORD_INTERACTION_RESPONSE_DELETE_SCHEDULED");
+                x.EventType != "DISCORD_INTERACTION_RESPONSE_DELETE_SCHEDULED" &&
+                x.EventType != "DISCORD_INTERACTION_FOLLOWUP_DELETE_SCHEDULED");
         }
 
         var rows = await query
@@ -49,7 +50,7 @@ public class ActivityController(TrackerDbContext db) : ControllerBase
             })
             .ToListAsync(ct);
 
-        var metadataByEventId = rows.ToDictionary(x => x.Id, x => ReadMetadata(x.MetadataJson));
+        var metadataByEventId = rows.ToDictionary(x => x.Id, x => ReadMetadata(x.EventType, x.MetadataJson));
         var subjects = await ActivitySubject.ResolveAsync(db, rows.Select(x =>
             new ActivitySource(x.Id, x.PlayerId, x.EventType, x.MetadataJson, x.Player)), ct);
 
@@ -457,13 +458,27 @@ public class ActivityController(TrackerDbContext db) : ControllerBase
         return details.ToArray();
     }
 
-    private static Dictionary<string, string> ReadMetadata(string metadataJson)
+    private static Dictionary<string, string> ReadMetadata(string eventType, string metadataJson)
     {
         var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         try
         {
             using var doc = JsonDocument.Parse(metadataJson);
             if (doc.RootElement.ValueKind != JsonValueKind.Object) return values;
+
+            // Historical jobs may include both a credential and a free-form
+            // copy of a private reply. Don't flatten these into activity data.
+            if (eventType is "DISCORD_INTERACTION_RESPONSE_DELETE_SCHEDULED" or "DISCORD_INTERACTION_FOLLOWUP_DELETE_SCHEDULED")
+            {
+                if (doc.RootElement.TryGetProperty("DeletionOutcome", out var outcome) &&
+                    outcome.ValueKind == JsonValueKind.String &&
+                    outcome.GetString() is "DELETED" or "NOT_FOUND" or "REJECTED" or "INVALID" or "EXPIRED")
+                    values["DeletionOutcome"] = outcome.GetString()!;
+                if (doc.RootElement.TryGetProperty("HttpStatus", out var status) && status.ValueKind == JsonValueKind.Number &&
+                    status.TryGetInt32(out var code) && code is >= 100 and <= 599)
+                    values["HttpStatus"] = code.ToString(CultureInfo.InvariantCulture);
+                return values;
+            }
 
             foreach (var prop in doc.RootElement.EnumerateObject())
             {

@@ -4602,7 +4602,7 @@ public class DiscordPromotionBotWorker(
             string.Equals(optionName, "username", StringComparison.OrdinalIgnoreCase);
     }
 
-    private async Task ScheduleInteractionResponseDeleteAsync(SocketSlashCommand command, string? messageDescription = null)
+    private async Task ScheduleInteractionResponseDeleteAsync(SocketSlashCommand command)
     {
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
@@ -4625,12 +4625,7 @@ public class DiscordPromotionBotWorker(
                 ApplicationId = command.ApplicationId,
                 InteractionToken = command.Token,
                 DeleteAfterUtc = deleteAfter,
-                HardDeleteAfterUtc = hardDeleteAfter,
-                Extra = new
-                {
-                    Reason = $"slash-{command.CommandName}-interaction-response",
-                    MessageDescription = BuildInteractionCleanupDescription(command, messageDescription)
-                }
+                HardDeleteAfterUtc = hardDeleteAfter
             }),
             Status = "OPEN",
             CreatedAt = now
@@ -4638,7 +4633,7 @@ public class DiscordPromotionBotWorker(
         await db.SaveChangesAsync();
     }
 
-    private async Task ScheduleInteractionFollowupDeleteAsync(SocketMessageComponent component, ulong messageId, string? messageDescription = null)
+    private async Task ScheduleInteractionFollowupDeleteAsync(SocketMessageComponent component, ulong messageId)
     {
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
@@ -4660,12 +4655,7 @@ public class DiscordPromotionBotWorker(
                 InteractionToken = component.Token,
                 FollowupMessageId = messageId,
                 DeleteAfterUtc = deleteAfter,
-                HardDeleteAfterUtc = hardDeleteAfter,
-                Extra = new
-                {
-                    Reason = "component-ephemeral-followup",
-                    MessageDescription = NormalizeCleanupDescription(messageDescription, "component ephemeral followup")
-                }
+                HardDeleteAfterUtc = hardDeleteAfter
             }),
             Status = "OPEN",
             CreatedAt = now
@@ -4673,7 +4663,7 @@ public class DiscordPromotionBotWorker(
         await db.SaveChangesAsync();
     }
 
-    private async Task ScheduleChannelResponseDeleteAsync(ulong channelId, ulong messageId, string reason, string? messageDescription = null)
+    private async Task ScheduleChannelResponseDeleteAsync(ulong channelId, ulong messageId, string reason)
     {
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
@@ -4710,11 +4700,7 @@ public class DiscordPromotionBotWorker(
             channelId,
             messageId,
             "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED",
-            new
-            {
-                Reason = reason,
-                MessageDescription = NormalizeCleanupDescription(messageDescription, reason)
-            });
+            new { Reason = reason });
         await db.SaveChangesAsync();
     }
 
@@ -4892,6 +4878,13 @@ public class DiscordPromotionBotWorker(
                        outcome == "INVALID"
             ? new JsonObject()
             : ParseLifecycleMetadataObject(row.MetadataJson);
+        if (row.EventType == "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED" && metadata["Extra"] is JsonObject extra &&
+            extra["Reason"] is JsonValue reason && reason.TryGetValue<string>(out var label) &&
+            label.StartsWith("slash-", StringComparison.Ordinal))
+        {
+            // Older slash jobs also stored a copy of the outgoing reply.
+            extra.Remove("MessageDescription");
+        }
         metadata["DeletionOutcome"] = outcome;
         if (httpStatus.HasValue) metadata["HttpStatus"] = httpStatus.Value;
         row.MetadataJson = metadata.ToJsonString();
@@ -10725,18 +10718,17 @@ public class DiscordPromotionBotWorker(
     {
         await using var stream = new MemoryStream(Encoding.UTF8.GetBytes(csv));
         var response = await command.FollowupWithFileAsync(stream, fileName, embed: embed, ephemeral: ephemeral);
-        var messageDescription = BuildSlashEmbedCleanupDescription(command, embed);
         if (ephemeral)
         {
-            await ScheduleInteractionResponseDeleteAsync(command, messageDescription);
+            await ScheduleInteractionResponseDeleteAsync(command);
         }
         else if (command.ChannelId.HasValue)
         {
-            await ScheduleChannelResponseDeleteAsync(command.ChannelId.Value, response.Id, $"slash-{command.CommandName}-followup", messageDescription);
+            await ScheduleChannelResponseDeleteAsync(command.ChannelId.Value, response.Id, $"slash-{command.CommandName}-followup");
         }
         else
         {
-            await ScheduleInteractionResponseDeleteAsync(command, messageDescription);
+            await ScheduleInteractionResponseDeleteAsync(command);
         }
     }
 
@@ -11365,7 +11357,7 @@ public class DiscordPromotionBotWorker(
 
         await using var stream = new MemoryStream(Encoding.UTF8.GetBytes(BuildAttachedList(womOnlyIgnored, womRankMismatchIgnored)));
         await command.FollowupWithFileAsync(stream, "ignored-players.txt", embed: embedBuilder.Build(), ephemeral: true);
-        await ScheduleInteractionResponseDeleteAsync(command, BuildSlashEmbedCleanupDescription(command, embedBuilder.Build()));
+        await ScheduleInteractionResponseDeleteAsync(command);
     }
 
     private async Task HandleHelpSlashCommandAsync(SocketSlashCommand command)
@@ -11520,20 +11512,19 @@ Shows all currently ignored players in:
     {
         var effectiveEphemeral = ephemeral;
         var response = await command.FollowupAsync(text: text, ephemeral: effectiveEphemeral);
-        var messageDescription = BuildSlashTextCleanupDescription(command, text);
         if (effectiveEphemeral)
         {
-            await ScheduleInteractionResponseDeleteAsync(command, messageDescription);
+            await ScheduleInteractionResponseDeleteAsync(command);
         }
         else
         {
             if (command.ChannelId.HasValue)
             {
-                await ScheduleChannelResponseDeleteAsync(command.ChannelId.Value, response.Id, $"slash-{command.CommandName}-followup", messageDescription);
+                await ScheduleChannelResponseDeleteAsync(command.ChannelId.Value, response.Id, $"slash-{command.CommandName}-followup");
             }
             else
             {
-                await ScheduleInteractionResponseDeleteAsync(command, messageDescription);
+                await ScheduleInteractionResponseDeleteAsync(command);
             }
         }
     }
@@ -11542,47 +11533,21 @@ Shows all currently ignored players in:
     {
         var effectiveEphemeral = ephemeral;
         var response = await command.FollowupAsync(embed: embed, ephemeral: effectiveEphemeral);
-        var messageDescription = BuildSlashEmbedCleanupDescription(command, embed);
         if (effectiveEphemeral)
         {
-            await ScheduleInteractionResponseDeleteAsync(command, messageDescription);
+            await ScheduleInteractionResponseDeleteAsync(command);
         }
         else
         {
             if (command.ChannelId.HasValue)
             {
-                await ScheduleChannelResponseDeleteAsync(command.ChannelId.Value, response.Id, $"slash-{command.CommandName}-followup", messageDescription);
+                await ScheduleChannelResponseDeleteAsync(command.ChannelId.Value, response.Id, $"slash-{command.CommandName}-followup");
             }
             else
             {
-                await ScheduleInteractionResponseDeleteAsync(command, messageDescription);
+                await ScheduleInteractionResponseDeleteAsync(command);
             }
         }
-    }
-
-    private static string BuildSlashTextCleanupDescription(SocketSlashCommand command, string text)
-    {
-        return BuildSlashCleanupDescription(command, text, $"slash-{command.CommandName}-followup");
-    }
-
-    private static string BuildSlashEmbedCleanupDescription(SocketSlashCommand command, IEmbed embed)
-    {
-        return BuildSlashCleanupDescription(command, BuildEmbedCleanupSummary(embed), $"slash-{command.CommandName}-followup");
-    }
-
-    private static string BuildInteractionCleanupDescription(SocketSlashCommand command, string? messageDescription = null)
-    {
-        return string.IsNullOrWhiteSpace(messageDescription)
-            ? BuildSlashCleanupDescription(command, "interaction response cleanup", $"slash-{command.CommandName}-interaction-response")
-            : NormalizeCleanupDescription(messageDescription, $"slash-{command.CommandName}-interaction-response");
-    }
-
-    private static string BuildSlashCleanupDescription(SocketSlashCommand command, string? summary, string fallback)
-    {
-        var text = string.IsNullOrWhiteSpace(summary)
-            ? fallback
-            : $"/{command.CommandName}: {summary}";
-        return NormalizeCleanupDescription(text, fallback);
     }
 
     private static IReadOnlyList<object> DescribeSlashCommandOptions(IReadOnlyCollection<SocketSlashCommandDataOption> options)
@@ -11608,22 +11573,6 @@ Shows all currently ignored players in:
     {
         if (string.IsNullOrWhiteSpace(value)) return value;
         return value.Length <= 160 ? value : value[..157] + "...";
-    }
-
-    private static string? BuildEmbedCleanupSummary(IEmbed? embed)
-    {
-        if (embed is null) return null;
-        var parts = new List<string>();
-        if (!string.IsNullOrWhiteSpace(embed.Title)) parts.Add(embed.Title);
-        if (!string.IsNullOrWhiteSpace(embed.Description)) parts.Add(embed.Description);
-        return parts.Count == 0 ? null : string.Join(": ", parts);
-    }
-
-    private static string NormalizeCleanupDescription(string? value, string fallback)
-    {
-        var source = string.IsNullOrWhiteSpace(value) ? fallback : value;
-        var normalized = string.Join(" ", source.Split([' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries));
-        return normalized.Length <= 240 ? normalized : normalized[..237] + "...";
     }
 
     private static string TruncateDetails(string? value)
@@ -11683,7 +11632,7 @@ Shows all currently ignored players in:
             var response = await component.FollowupAsync(text: text, ephemeral: ephemeral);
             if (ephemeral && response is not null)
             {
-                await ScheduleInteractionFollowupDeleteAsync(component, response.Id, text);
+                await ScheduleInteractionFollowupDeleteAsync(component, response.Id);
             }
             return response;
         }

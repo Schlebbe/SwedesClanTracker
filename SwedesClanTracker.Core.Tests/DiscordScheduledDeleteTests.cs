@@ -61,6 +61,7 @@ public class DiscordScheduledDeleteTests : IAsyncDisposable
         Assert.Equal(Followup, row.EventType);
         Assert.DoesNotContain("ChannelId", row.MetadataJson);
         Assert.DoesNotContain("DiscordMessageId", row.MetadataJson);
+        Assert.DoesNotContain("MessageDescription", row.MetadataJson);
         _clock.Advance(4);
         await TickAsync();
         Assert.Empty(_http.Calls);
@@ -79,13 +80,9 @@ public class DiscordScheduledDeleteTests : IAsyncDisposable
     public async Task Original_and_channel_producers_use_only_their_own_targets()
     {
         var command = Interaction<SocketSlashCommand>();
-        // Discord.Net reads CommandName from its base Data property.
-        var field = typeof(SocketCommandBase).GetField("<Data>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        var data = RuntimeHelpers.GetUninitializedObject(field.FieldType);
-        SetField(data, "<Name>k__BackingField", "lookup");
-        field.SetValue(command, data);
-        await InvokeAsync("ScheduleInteractionResponseDeleteAsync", command, "temporary response");
-        await InvokeAsync("ScheduleChannelResponseDeleteAsync", 123UL, 42UL, "test-reply", "temporary response");
+        await InvokeAsync("ScheduleInteractionResponseDeleteAsync", command);
+        await InvokeAsync("ScheduleChannelResponseDeleteAsync", 123UL, 42UL, "test-reply");
+        Assert.All(await ReadAsync(), x => Assert.DoesNotContain("MessageDescription", x.MetadataJson));
         await TickAsync();
         Assert.Empty(_http.Calls);
         Assert.Empty(_channel.Deleted);
@@ -252,9 +249,26 @@ public class DiscordScheduledDeleteTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Legacy_response_descriptions_are_discarded_on_completion_without_losing_channel_identity()
+    {
+        await SeedAsync(Row(Channel, JsonUtil.Serialize(new
+        {
+            DeleteAfterUtc = _clock.GetUtcNow(), ChannelId = 123, DiscordMessageId = 42,
+            Extra = new { Reason = "slash-lookup-followup", MessageDescription = Sentinel }
+        })));
+
+        await TickAsync();
+
+        var row = Assert.Single(await ReadAsync());
+        AssertTerminal(row, "DONE", "DELETED");
+        Assert.True(DiscordDeleteScheduleMatcher.MatchesOpenOrCompletedSchedule(row, 42));
+        Assert.False(_logs.Unsafe);
+    }
+
+    [Fact]
     public async Task Channel_transient_retry_stops_at_cap_and_reconciliation_cannot_bypass_it()
     {
-        await InvokeAsync("ScheduleChannelResponseDeleteAsync", 123UL, 42UL, "test-reply", null);
+        await InvokeAsync("ScheduleChannelResponseDeleteAsync", 123UL, 42UL, "test-reply");
         _channel.Failure = new IOException("synthetic transport error " + Sentinel);
         _clock.Advance(5);
         await TickAsync();
@@ -298,7 +312,7 @@ public class DiscordScheduledDeleteTests : IAsyncDisposable
     }
 
     private Task ScheduleFollowupAsync(ulong messageId = 789, int ageMinutes = 0) =>
-        InvokeAsync("ScheduleInteractionFollowupDeleteAsync", Interaction<SocketMessageComponent>(ageMinutes), messageId, "temporary response");
+        InvokeAsync("ScheduleInteractionFollowupDeleteAsync", Interaction<SocketMessageComponent>(ageMinutes), messageId);
 
     private T Interaction<T>(int ageMinutes = 0) where T : SocketInteraction
     {
