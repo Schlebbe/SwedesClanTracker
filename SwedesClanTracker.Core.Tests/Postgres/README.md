@@ -1,0 +1,26 @@
+# Disposable PostgreSQL regressions
+
+The standard suite skips these two tests. To opt in, install PostgreSQL 18 in
+`%ProgramFiles%\PostgreSQL\18\bin` on Windows. Use a normal, non-elevated
+PowerShell session at the repository root. No running service is required.
+
+```powershell
+$previous = $env:SCT_TEST_POSTGRES
+try {
+    $env:SCT_TEST_POSTGRES = '1'
+    dotnet test SwedesClanTracker.Core.Tests -c Release --filter 'FullyQualifiedName~PostgresRegressionTests'
+} finally {
+    $env:SCT_TEST_POSTGRES = $previous
+}
+```
+
+Expect **two passes, no skips**: migrate a legacy promotion through the current
+schema, then verify competing approvals block and produce only one fake WOM
+write. Opting in without the required tools fails.
+
+Each test creates a fresh SCRAM-protected cluster in a private temporary directory,
+bound only to `127.0.0.1` on an ephemeral port. No external connection string, app settings,
+or real providers are used. Sessions are checked against the generated server
+identity and data directory before writes. The fixture stops its own process and
+removes its own directory on disposal. Let the test host finish cleanup; forcibly
+killing it can leave an orphaned test process or directory.
