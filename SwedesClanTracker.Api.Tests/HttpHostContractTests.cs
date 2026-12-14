@@ -22,6 +22,7 @@ public sealed class HttpHostContractTests
 {
     private const string Roster = "/api/app/console/roster";
     private const string RunOnce = "/api/sync/run-once";
+    private static string ManualPets(int id) => $"/api/players/{id}/manual-pets";
 
     [Fact]
     public async Task Isolated_builder_has_no_database_or_provider_fallback()
@@ -116,7 +117,13 @@ public sealed class HttpHostContractTests
         Assert.NotEmpty(await session.Database.GetAppliedMigrationsAsync());
         Assert.Empty(await session.Database.GetPendingMigrationsAsync());
 
-        session.Players.Add(new Player { Username = "Existing", Status = PlayerStatus.ACTIVE, LastSeen = DateTimeOffset.UtcNow });
+        var player = new Player
+        {
+            Username = "Existing", Status = PlayerStatus.ACTIVE, LastSeen = DateTimeOffset.UtcNow,
+            StoredPetCount = 8, ManualPetOverride = 9
+        };
+        player.Snapshots.Add(new PlayerSnapshot { Timestamp = player.LastSeen, PetCount = 9 });
+        session.Players.Add(player);
         await session.SaveChangesAsync();
 
         try
@@ -133,7 +140,7 @@ public sealed class HttpHostContractTests
                 AllowAutoRedirect = false, UseProxy = false, CookieContainer = cookies
             }) { BaseAddress = address, Timeout = TimeSpan.FromSeconds(15) };
 
-            await AssertSignedOutAsync(client);
+            await AssertSignedOutAsync(client, player.Id);
             Assert.Equal(1, await session.Players.CountAsync());
 
             using var login = await client.PostAsJsonAsync("/api/auth/login", new
@@ -151,6 +158,8 @@ public sealed class HttpHostContractTests
             var dashboard = await client.GetFromJsonAsync<JsonElement>("/api/dashboard");
             Assert.Equal(1, dashboard.GetProperty("players").GetInt32());
 
+            await AssertManualPetsAsync(client, session, player.Id);
+
             using var sync = await client.PostAsync(RunOnce, null);
             Assert.Equal(HttpStatusCode.OK, sync.StatusCode);
             var count = Assert.Single((await sync.Content.ReadFromJsonAsync<JsonElement>()).EnumerateObject());
@@ -164,7 +173,7 @@ public sealed class HttpHostContractTests
             using var logout = await client.PostAsync("/api/auth/logout", null);
             Assert.Equal(HttpStatusCode.OK, logout.StatusCode);
             Assert.Empty(cookies.GetCookies(address));
-            await AssertSignedOutAsync(client);
+            await AssertSignedOutAsync(client, player.Id);
 
             await using var check = await cluster.OpenAsync();
             Assert.Equal(2, await check.Players.CountAsync());
@@ -178,11 +187,46 @@ public sealed class HttpHostContractTests
         }
     }
 
-    private static async Task AssertSignedOutAsync(HttpClient client)
+    private static async Task AssertManualPetsAsync(HttpClient client, TrackerDbContext db, int playerId)
+    {
+        using var missing = await client.PostAsJsonAsync(ManualPets(int.MaxValue), new { count = 10 });
+        Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+
+        using var rejected = await client.PostAsJsonAsync(ManualPets(playerId), new { count = -1 });
+        Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+        Assert.Contains("nonnegative", await rejected.Content.ReadAsStringAsync());
+        await AssertOverrideAsync(9);
+
+        // Ten pets would qualify for Captain, but this endpoint only saves the override.
+        foreach (var count in new int?[] { 0, 10, null })
+        {
+            using var response = await client.PostAsJsonAsync(ManualPets(playerId), new { count });
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            await AssertOverrideAsync(count);
+        }
+
+        async Task AssertOverrideAsync(int? expected)
+        {
+            var saved = await db.Players.AsNoTracking().SingleAsync();
+            Assert.Equal(playerId, saved.Id);
+            Assert.Equal(expected, saved.ManualPetOverride);
+            Assert.Equal(8, saved.StoredPetCount);
+            Assert.Equal("Brassican", saved.EligibleRank);
+            Assert.Equal("Brassican", saved.CurrentRank);
+            Assert.Null(saved.LastSynced);
+            Assert.Equal(9, (await db.PlayerSnapshots.AsNoTracking().SingleAsync()).PetCount);
+            Assert.False(await db.PromotionCandidates.AnyAsync());
+            Assert.False(await db.LifecycleEvents.AnyAsync());
+        }
+    }
+
+    private static async Task AssertSignedOutAsync(HttpClient client, int playerId)
     {
         using var session = await client.GetAsync("/api/auth/session");
         using var roster = await client.GetAsync(Roster);
         using var sync = await client.PostAsync(RunOnce, null);
+        using var pets = await client.PostAsJsonAsync(ManualPets(playerId), new { count = -1 });
+        Assert.Equal(HttpStatusCode.Unauthorized, pets.StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, session.StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, roster.StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, sync.StatusCode);

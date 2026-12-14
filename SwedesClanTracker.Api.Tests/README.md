@@ -20,7 +20,8 @@ try {
 Expect **24 passes and no skips**. Kestrel listens on an ephemeral IPv4 loopback
 port. The test uses the API's actual service setup, startup migration, cookie
 middleware, routes and controllers. It checks signed-out 401s, login and session,
-dashboard, the legacy run-once `queued` count, filtered console roster and logout.
+dashboard, manual pet validation and persistence, the legacy run-once `queued`
+count, filtered console roster and logout.
 The count is a roster plan, not evidence that the Worker queued or ran any jobs.
 
 The empty test host uses generated credentials, in-memory cookie keys, fake
