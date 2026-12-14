@@ -24,11 +24,26 @@ try {
     }
 
     $map = Get-DiscordWorkerSettings -Lines $readEnv.Output
-    $enabled = $map["DiscordBot__Enabled"] -eq "true"
+    $enabled = $false
+    if ($map.ContainsKey('DiscordBot__Enabled') -and -not [bool]::TryParse($map['DiscordBot__Enabled'], [ref]$enabled)) {
+        throw 'Enabled must be true or false.'
+    }
+    # The Worker does not bind inactive IDs, credentials or rank mappings.
+    if (-not $enabled) {
+        Write-Host "OK: Discord settings in worker.env"
+        Write-Host "Configured profile: custom (disabled)"
+        Write-Host "Running profile: not verified"
+        Write-Host "Enabled in file: False"
+        Pause-IfRequested -NoPause:$NoPause
+        return
+    }
     $tokenSet = Test-DiscordTokenConfigured $map["DiscordBot__Token"]
     $roleMap = Convert-RankRoleEntries -Entries @(Get-WorkerRankEntries $map)
     $ids = @("AdminRoleId", "GuildId", "ChannelId", "PetHiscoresChannelId")
     foreach ($id in $ids) {
+        # Production supports channel-only posting. Absent is not an explicit
+        # zero in worker.env, and cannot prove a named profile matches.
+        if ($id -ne "ChannelId" -and -not $map.ContainsKey("DiscordBot__$id")) { continue }
         Assert-DiscordId -Name $id -Value $map["DiscordBot__$id"] -NonZero:($id -eq "ChannelId")
     }
 
@@ -39,11 +54,14 @@ try {
     $matchedProfile = "custom"
     foreach ($name in @("temporary", "real")) {
         $property = $profiles.PSObject.Properties[$name]
-        if (-not $enabled -or -not $tokenSet -or $null -eq $property) { continue }
+        if (-not $tokenSet -or $null -eq $property) { continue }
         $candidate = $property.Value
         # A profile with no rank map leaves it unchanged, not necessarily empty.
         if ($null -eq $candidate -or $null -eq $candidate.PSObject.Properties['RankRoleIds']) { continue }
-        if ($ids | Where-Object { [string]$candidate.$_ -ne $map["DiscordBot__$_"] }) { continue }
+        if ($ids | Where-Object {
+            -not $map.ContainsKey("DiscordBot__$_") -or $null -eq $candidate.PSObject.Properties[$_] -or
+                [string]$candidate.$_ -ne $map["DiscordBot__$_"]
+        }) { continue }
         try {
             $roles = Convert-RankRoleEntries -Entries @(Get-ProfileRankEntries $candidate)
         } catch {
@@ -63,7 +81,10 @@ try {
     Write-Host "Configured profile: $matchedProfile"
     Write-Host "Running profile: not verified"
     Write-Host "Enabled in file: $enabled"
-    foreach ($id in $ids) { Write-Host ("${id}: " + $map["DiscordBot__$id"]) }
+    foreach ($id in $ids) {
+        $value = if ($map.ContainsKey("DiscordBot__$id")) { $map["DiscordBot__$id"] } else { 'not set in file' }
+        Write-Host ("${id}: " + $value)
+    }
     Write-Host "Rank mappings: $($roleMap.Count)"
     Write-Host "TokenSet: $tokenSet (presence only, not validated)"
     Pause-IfRequested -NoPause:$NoPause

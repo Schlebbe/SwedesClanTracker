@@ -148,6 +148,36 @@ try {
             if ((Invoke-Entry $get) -notmatch 'profile: custom') { throw 'False match' }
         }
     }
+    Case 'disabled bot does not require IDs' {
+        $fixture.File = @('DiscordBot__Enabled=false')
+        $report = Invoke-Entry $get
+        if ($report -notmatch 'Enabled in file: False' -or $report -notmatch 'Running profile: not verified' -or
+            $report -match 'Configured profile: (temporary|real)' -or $fixture.Uploads -or $fixture.Restarts) {
+            throw 'Invalid disabled-bot diagnostic'
+        }
+    }
+    Case 'inactive settings never echo invalid IDs or require role binding' {
+        $fixture.File = @('DiscordBot__Enabled=false', 'DiscordBot__ChannelId=bad-CANARY', 'DiscordBot__RankRoleIds__Old=invalid')
+        if ((Invoke-Entry $get) -notmatch 'Enabled in file: False') { throw 'Inactive fields rejected' }
+    }
+    Case 'production channel-only file omits optional IDs' {
+        $fixture.File = @('DiscordBot__Enabled=true', 'DiscordBot__ChannelId=333', 'DiscordBot__Token=existing-CANARY')
+        $report = Invoke-Entry $get
+        if ($report -notmatch 'Enabled in file: True' -or $report -notmatch 'Configured profile: custom' -or
+            $report -notmatch 'ChannelId: 333' -or $report -notmatch 'GuildId: not set in file' -or
+            $report -notmatch 'Running profile: not verified' -or $fixture.Uploads -or $fixture.Restarts) {
+            throw 'Invalid channel-only diagnostic'
+        }
+    }
+    foreach ($bad in 'ChannelId=0', 'GuildId=invalid-CANARY', 'Enabled=invalid-CANARY') {
+        Case "invalid active ID or flag $($bad.Split('=')[0])" {
+            $key = $bad.Split('=')[0]
+            $fixture.File = @($original -notmatch "^DiscordBot__$key=") + "DiscordBot__$bad"
+            if ((Invoke-Entry $get @{} 1) -notmatch 'FAIL:' -or $fixture.Uploads -or $fixture.Restarts) {
+                throw 'Malformed active settings reported as valid'
+            }
+        }
+    }
     Case 'stage, reapply unchanged, explicitly activate' {
         $report = Invoke-Entry $set @{ DiscordChannelId = '444'; NoRestart = $true }
         if ($report -notmatch 'not restarted' -or $fixture.RunningChannel -ne '333' -or
