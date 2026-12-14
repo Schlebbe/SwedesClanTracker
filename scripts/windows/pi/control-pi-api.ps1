@@ -31,13 +31,7 @@ try {
         exit 0
     }
 
-    $remoteCommand = switch ($Action) {
-        "start" { "sudo -n systemctl start $ServiceName && sudo -n systemctl is-active $ServiceName" ; break }
-        "stop" { "sudo -n systemctl stop $ServiceName; sudo -n systemctl is-active $ServiceName || true" ; break }
-        "restart" { "sudo -n systemctl restart $ServiceName && sudo -n systemctl is-active $ServiceName" ; break }
-        "status" { "sudo -n systemctl --no-pager --full status $ServiceName | head -n 12" ; break }
-        default { throw "Unsupported action: $Action" }
-    }
+    $remoteCommand = Get-PiServiceCommand -Action $Action -ServiceName $ServiceName
 
     $result = Invoke-Ssh -HostOrIp $HostOrIp -User $User -KeyPath $KeyPath -KnownHostsPath $KnownHostsPath -RemoteCommand $remoteCommand
     if ($result.Output) {

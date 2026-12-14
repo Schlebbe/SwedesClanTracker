@@ -12,11 +12,11 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 output_root="${OUTPUT_ROOT:-$repo_root/deploy/pi}"
 remote_upload="/tmp/swedesclantracker-upload"
 
-ssh_args=()
-rsync_ssh="ssh"
+ssh_args=(-o BatchMode=yes -o ConnectTimeout=8)
+rsync_ssh="ssh -o BatchMode=yes -o ConnectTimeout=8"
 if [ -n "$ssh_key" ]; then
-  ssh_args=(-i "$ssh_key")
-  rsync_ssh="ssh -i $ssh_key"
+  ssh_args+=(-i "$ssh_key")
+  rsync_ssh+=" -i $ssh_key"
 fi
 
 for path in "$output_root/api" "$output_root/worker" "$output_root/frontend"; do
@@ -31,13 +31,21 @@ rsync -az --delete -e "$rsync_ssh" "$output_root/api/" "$target:$remote_upload/a
 rsync -az --delete -e "$rsync_ssh" "$output_root/worker/" "$target:$remote_upload/worker/"
 rsync -az --delete -e "$rsync_ssh" "$output_root/frontend/" "$target:$remote_upload/frontend/"
 
-ssh "${ssh_args[@]}" "$target" "sudo systemctl stop swedesclantracker-api swedesclantracker-worker || true && \
-  sudo mkdir -p /opt/swedesclantracker/api /opt/swedesclantracker/worker /opt/swedesclantracker/frontend && \
-  sudo rsync -a --delete '$remote_upload/api/' /opt/swedesclantracker/api/ && \
-  sudo rsync -a --delete '$remote_upload/worker/' /opt/swedesclantracker/worker/ && \
-  sudo rsync -a --delete '$remote_upload/frontend/' /opt/swedesclantracker/frontend/ && \
-  sudo chown -R swedestracker:swedestracker /opt/swedesclantracker && \
-  sudo systemctl start swedesclantracker-api swedesclantracker-worker && \
-  sudo systemctl reload nginx"
+# With the supplied Type=notify unit, API readiness follows migrations.
+# Check units individually: systemctl is-active with multiple names means ANY.
+ssh "${ssh_args[@]}" "$target" "set -e
+  sudo -n systemctl stop swedesclantracker-api swedesclantracker-worker
+  sudo -n mkdir -p /opt/swedesclantracker/api /opt/swedesclantracker/worker /opt/swedesclantracker/frontend
+  sudo -n rsync -a --delete '$remote_upload/api/' /opt/swedesclantracker/api/
+  sudo -n rsync -a --delete '$remote_upload/worker/' /opt/swedesclantracker/worker/
+  sudo -n rsync -a --delete '$remote_upload/frontend/' /opt/swedesclantracker/frontend/
+  sudo -n chown -R swedestracker:swedestracker /opt/swedesclantracker
+  sudo -n systemctl start swedesclantracker-api
+  sudo -n systemctl is-active swedesclantracker-api
+  sudo -n systemctl start swedesclantracker-worker
+  sudo -n systemctl reload nginx
+  sudo -n systemctl is-active swedesclantracker-api
+  sudo -n systemctl is-active swedesclantracker-worker
+  sudo -n systemctl is-active nginx"
 
 echo "Deployment copied to $target and services restarted."

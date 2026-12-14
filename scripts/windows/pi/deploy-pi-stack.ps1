@@ -217,9 +217,14 @@ check_services_stopped() {
 set -e
 sudo -n systemctl stop swedesclantracker-api swedesclantracker-worker
 $installCommand
-sudo -n systemctl start swedesclantracker-api swedesclantracker-worker
+# The API owns migrations and signals systemd readiness after startup.
+sudo -n systemctl start swedesclantracker-api
+sudo -n systemctl is-active swedesclantracker-api
+sudo -n systemctl start swedesclantracker-worker
 sudo -n systemctl reload nginx
-sudo -n systemctl is-active swedesclantracker-api swedesclantracker-worker nginx
+sudo -n systemctl is-active swedesclantracker-api
+sudo -n systemctl is-active swedesclantracker-worker
+sudo -n systemctl is-active nginx
 "@
     }
     $deployResult = Invoke-Ssh -HostOrIp $HostOrIp -User $User -KeyPath $KeyPath -KnownHostsPath $KnownHostsPath -RemoteCommand $deployCommand

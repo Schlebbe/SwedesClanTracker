@@ -35,6 +35,23 @@ function Resolve-PiUser {
     return $User
 }
 
+function Get-PiServiceCommand {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet("start", "stop", "restart", "status")][string]$Action,
+        [Parameter(Mandatory = $true)][ValidatePattern('\A[A-Za-z0-9_][A-Za-z0-9_.@:-]*\z')][string]$ServiceName
+    )
+
+    switch ($Action) {
+        "stop" {
+            # is-active fails for inactive, failed and unknown alike. Require
+            # both a successful stop and the precise requested postcondition.
+            return 'sudo -n systemctl stop {0} && state=$(sudo -n systemctl show {0} --property=ActiveState --value) && case $state in inactive) echo inactive ;; *) exit 1 ;; esac' -f $ServiceName
+        }
+        "status" { return "sudo -n systemctl --no-pager --full --lines=6 status $ServiceName" }
+        default { return "sudo -n systemctl $($Action.ToLowerInvariant()) $ServiceName && sudo -n systemctl is-active $ServiceName" }
+    }
+}
+
 function New-SshArgs {
     param(
         [Parameter(Mandatory = $true)][string]$HostOrIp,

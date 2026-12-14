@@ -88,6 +88,7 @@ try {
     if ($copyFrontend.ExitCode -ne 0) { throw "Failed to upload frontend artifacts." }
 
     $deployCommand = @"
+set -e
 sudo -n mkdir -p /opt/swedesclantracker/frontend
 sudo -n rsync -a --delete /tmp/swedesclantracker-frontend-upload/frontend/ /opt/swedesclantracker/frontend/
 sudo -n chown -R swedestracker:swedestracker /opt/swedesclantracker/frontend
