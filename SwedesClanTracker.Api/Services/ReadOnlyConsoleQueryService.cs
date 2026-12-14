@@ -1,4 +1,3 @@
-using System.Data.Common;
 using System.Globalization;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
@@ -35,7 +34,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
     public async Task<ConsoleOverviewResponse> GetOverviewAsync(CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
-        var health = await BuildHealthAsync(now, ct);
+        var health = (await TrackerHealth.ReadAsync(db, configuration, now, ct)).Health;
         var cases = await BuildReviewCasesAsync(now, ct);
         var activeCases = cases.Where(x => x.State is not "superseded" && x.State is not "ignored").ToArray();
 
@@ -46,7 +45,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             .ThenBy(x => x.Label, StringComparer.OrdinalIgnoreCase)
             .ToArray();
 
-        var attention = await BuildAttentionAsync(cases, now, ct);
+        var attention = BuildAttention(cases, health.RosterSync);
         var recentChanges = await GetRecentChangesAsync(8, ct);
         return new ConsoleOverviewResponse(now, health, openWork, attention, recentChanges);
     }
@@ -111,7 +110,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
 
         var staleIds = await db.Players
             .AsNoTracking()
-            .Where(x => !x.LastSynced.HasValue || x.LastSynced < now.AddHours(-24))
+            .Where(x => x.Status != PlayerStatus.REMOVED_CONFIRMED && (!x.LastSynced.HasValue || x.LastSynced < now.AddHours(-24)))
             .Select(x => x.Id)
             .ToListAsync(ct);
 
@@ -400,149 +399,31 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
     public async Task<ConsoleSystemResponse> GetSystemAsync(CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
-        var health = await BuildHealthAsync(now, ct);
-        var checks = new List<ConsoleSystemCheckResponse>
-        {
+        var (health, checks) = await TrackerHealth.ReadAsync(db, configuration, now, ct, diagnosticsOnly: true);
+        return new ConsoleSystemResponse(now, health,
+        [
             new("API", health.Api.State, health.Api.Detail, health.Api.ObservedAt),
             new("Worker", health.Worker.State, health.Worker.Detail, health.Worker.ObservedAt),
+            new("Discord", health.Discord.State, health.Discord.Detail, health.Discord.ObservedAt),
             new("PostgreSQL", health.Database.State, health.Database.Detail, health.Database.ObservedAt),
             new("Latest sync", health.LatestSync.State, health.LatestSync.Detail, health.LatestSync.ObservedAt),
+            new("Roster sync", health.RosterSync.State, health.RosterSync.Detail, null),
             new("Readiness", health.Readiness.State, health.Readiness.Detail, now)
-        };
-
-        var configurationChecks = new[]
-        {
-            ConfigurationCheck("TempleOsrs:ApiKey", "Temple API key", required: true),
-            ConfigurationCheck("TempleOsrs:GroupId", "Temple group id", required: true),
-            ConfigurationCheck("WiseOldMan:VerificationCode", "Wise Old Man verification code", required: true),
-            ConfigurationCheck("WiseOldMan:GroupId", "Wise Old Man group id", required: true)
-        };
-
-        return new ConsoleSystemResponse(now, health, checks, configurationChecks);
+        ], checks);
     }
 
-    private async Task<ConsoleHealthSummaryResponse> BuildHealthAsync(DateTimeOffset now, CancellationToken ct)
+    private static IReadOnlyList<ConsoleAttentionResponse> BuildAttention(
+        IReadOnlyList<ReviewCaseData> cases, ConsoleRosterSyncResponse roster)
     {
-        var latestSync = await db.Players
-            .AsNoTracking()
-            .Where(x => x.LastSynced.HasValue)
-            .OrderByDescending(x => x.LastSynced)
-            .Select(x => new { x.Username, x.LastSynced })
-            .FirstOrDefaultAsync(ct);
+        var stale = roster.StaleCount!.Value;
 
-        var workerStatus = await db.LifecycleEvents
-            .AsNoTracking()
-            .Where(x => x.EventType == AppStatusConstants.EventType && x.Status == "OPEN")
-            .OrderByDescending(x => x.CreatedAt)
-            .Take(50)
-            .ToListAsync(ct);
-        var worker = workerStatus
-            .Select(x => new { Event = x, Metadata = ReadMetadata(x.MetadataJson) })
-            .Where(x => !string.Equals(Pick(x.Metadata, "Component"), "API", StringComparison.OrdinalIgnoreCase))
-            .OrderByDescending(x => TryParseDate(Pick(x.Metadata, "HeartbeatAt")) ?? x.Event.CreatedAt)
-            .FirstOrDefault();
-
-        var workerHeartbeat = worker is null ? null : TryParseDate(Pick(worker.Metadata, "HeartbeatAt"));
-        var workerAge = workerHeartbeat.HasValue ? Math.Max(0, (int)(now - workerHeartbeat.Value).TotalSeconds) : (int?)null;
-        var workerState = worker is null
-            ? "unknown"
-            : workerAge > 600
-                ? "offline"
-                : workerAge > 120
-                    ? "stale"
-                    : Pick(worker.Metadata, "State")?.ToLowerInvariant() switch
-                    {
-                        var value when value?.Contains("error", StringComparison.OrdinalIgnoreCase) == true => "offline",
-                        var value when value?.Contains("work", StringComparison.OrdinalIgnoreCase) == true => "working",
-                        var value when value?.Contains("sync", StringComparison.OrdinalIgnoreCase) == true => "syncing",
-                        _ => "healthy"
-                    };
-
-        var workerDetail = worker is null
-            ? "No worker heartbeat is available."
-            : $"{Pick(worker.Metadata, "State") ?? "Unknown"}; heartbeat {FormatTimestamp(workerHeartbeat ?? worker.Event.CreatedAt)}.";
-        var latestSyncState = latestSync?.LastSynced is null
-            ? "unavailable"
-            : latestSync.LastSynced < now.AddHours(-24) ? "stale" : "healthy";
-        var latestSyncDetail = latestSync?.LastSynced is { } syncAt
-            ? $"{latestSync.Username} at {FormatTimestamp(syncAt)}."
-            : "No player sync timestamp is available.";
-
-        var databaseState = "healthy";
-        var databaseDetail = "Database query completed.";
-        try
-        {
-            if (!await db.Database.CanConnectAsync(ct))
-            {
-                databaseState = "unavailable";
-                databaseDetail = "Database reachability check returned unavailable.";
-            }
-        }
-        catch (Exception ex) when (ex is DbException or InvalidOperationException)
-        {
-            databaseState = "unavailable";
-            databaseDetail = $"Database reachability check failed: {ex.GetType().Name}.";
-        }
-
-        var readiness = BuildReadinessSummary();
-        var overall = new[] { workerState, latestSyncState, databaseState, readiness.State }
-            .Any(x => x is "offline" or "unavailable")
-            ? "warning"
-            : new[] { workerState, latestSyncState, readiness.State }.Any(x => x is "stale" or "unknown" or "missing")
-                ? "warning"
-                : "healthy";
-
-        return new ConsoleHealthSummaryResponse(
-            overall,
-            new ConsoleHealthComponentResponse("healthy", "Authenticated API is responding.", now, null),
-            new ConsoleHealthComponentResponse(workerState, workerDetail, workerHeartbeat ?? worker?.Event.CreatedAt, Pick(worker?.Metadata ?? new Dictionary<string, string>(), "Details.Username", "Username", "Player")),
-            new ConsoleHealthComponentResponse(databaseState, databaseDetail, now, null),
-            new ConsoleHealthComponentResponse(latestSyncState, latestSyncDetail, latestSync?.LastSynced, latestSync?.Username),
-            readiness);
-    }
-
-    private ConsoleReadinessSummaryResponse BuildReadinessSummary()
-    {
-        var checks = new[]
-        {
-            configuration["TempleOsrs:ApiKey"],
-            configuration["TempleOsrs:GroupId"],
-            configuration["WiseOldMan:VerificationCode"],
-            configuration["WiseOldMan:GroupId"]
-        };
-        var configured = checks.Count(x => !string.IsNullOrWhiteSpace(x));
-        var state = configured == checks.Length ? "configured" : configured == 0 ? "unavailable" : "unknown";
-        var detail = configured == checks.Length
-            ? "Required client configuration keys are present; external reachability is observed by the Worker."
-            : $"{configured} of {checks.Length} required configuration values are present. Secret values are not exposed.";
-        return new ConsoleReadinessSummaryResponse(state, detail, configured, checks.Length);
-    }
-
-    private ConsoleConfigurationCheckResponse ConfigurationCheck(string key, string label, bool required)
-    {
-        var configured = !string.IsNullOrWhiteSpace(configuration[key]);
-        return new ConsoleConfigurationCheckResponse(
-            key,
-            configured ? "configured" : required ? "unavailable" : "unknown",
-            configured ? $"{label} is configured; value hidden." : $"{label} is not configured.");
-    }
-
-    private async Task<IReadOnlyList<ConsoleAttentionResponse>> BuildAttentionAsync(
-        IReadOnlyList<ReviewCaseData> cases,
-        DateTimeOffset now,
-        CancellationToken ct)
-    {
-        var stale = await db.Players.AsNoTracking()
-            .Where(x => !x.LastSynced.HasValue || x.LastSynced < now.AddHours(-24))
-            .Select(x => new { x.Id, x.LastSynced })
-            .ToListAsync(ct);
         var reviewCases = cases.Where(x => (x.Family is "processing" or "temple-missing" or "wom-missing" or "rename-merge") && x.State != "superseded").ToArray();
         var promotion = cases.Where(x => x.Family == "promotion" && x.State != "superseded").ToArray();
         var mismatch = cases.Where(x => x.Family == "wom-rank-mismatch" && x.State != "superseded").ToArray();
 
         return
         [
-            new ConsoleAttentionResponse("stale", "Stale sync", stale.Count, stale.Select(x => x.LastSynced).Where(x => x.HasValue).MinOrDefault(), stale.Count == 0 ? "success" : "warning", "/members?attention=stale"),
+            new ConsoleAttentionResponse("stale", "Stale sync", stale, roster.OverdueCount > 0 ? roster.OldestSyncAt : null, stale == 0 ? "success" : "warning", "/members?attention=stale"),
             new ConsoleAttentionResponse("review", "Review attention", reviewCases.Length, reviewCases.Select(x => (DateTimeOffset?)x.OpenedAt).MinOrDefault(), reviewCases.Length == 0 ? "success" : "danger", "/reviews?state=open"),
             new ConsoleAttentionResponse("promotion", "Promotion ready", promotion.Length, promotion.Select(x => (DateTimeOffset?)x.OpenedAt).MinOrDefault(), promotion.Length == 0 ? "success" : "warning", "/reviews?family=promotion"),
             new ConsoleAttentionResponse("rank-mismatch", "Rank observations", mismatch.Length, mismatch.Select(x => (DateTimeOffset?)x.OpenedAt).MinOrDefault(), mismatch.Length == 0 ? "success" : "warning", "/reviews?family=wom-rank-mismatch")
@@ -1167,7 +1048,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
     private static string[] AttentionForPlayer(Player player, DateTimeOffset now, bool review, bool promotion, bool mismatch)
     {
         var items = new List<string>();
-        if (!player.LastSynced.HasValue || player.LastSynced < now.AddHours(-24)) items.Add("stale");
+        if (player.Status != PlayerStatus.REMOVED_CONFIRMED && (!player.LastSynced.HasValue || player.LastSynced < now.AddHours(-24))) items.Add("stale");
         if (review) items.Add("review");
         if (promotion) items.Add("promotion");
         if (mismatch) items.Add("rank-mismatch");
@@ -1246,8 +1127,6 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
 
     private static int? TryParseInt(string? value) =>
         int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var result) ? result : null;
-
-    private static string FormatTimestamp(DateTimeOffset timestamp) => timestamp.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture);
 
     private static string TrimValue(string value) => value.Length <= 512 ? value : value[..512] + "…";
 

@@ -122,6 +122,7 @@ export function stateTone(state) {
     case "success":
     case "done":
       return "success";
+    case "starting":
     case "warning":
     case "stale":
     case "processing":
@@ -132,6 +133,8 @@ export function stateTone(state) {
     case "offline":
     case "unavailable":
     case "conflict":
+    case "error":
+    case "misconfigured":
     case "danger":
       return "danger";
     case "info":

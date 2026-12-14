@@ -1,4 +1,3 @@
-using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -54,23 +53,7 @@ public class StatusController(TrackerDbContext db) : ControllerBase
     public async Task<IActionResult> Get(CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
-        var rows = await db.LifecycleEvents
-            .Where(x => x.EventType == AppStatusConstants.EventType && x.Status == "OPEN")
-            .OrderByDescending(x => x.CreatedAt)
-            .Select(x => new
-            {
-                x.Id,
-                x.MetadataJson,
-                x.CreatedAt
-            })
-            .ToListAsync(ct);
-
-        var components = rows
-            .Select(x => ToStatus(x.Id, x.MetadataJson, x.CreatedAt, now))
-            .GroupBy(x => x.Component, StringComparer.OrdinalIgnoreCase)
-            .Select(x => x.OrderByDescending(s => s.HeartbeatAt ?? s.CreatedAt).First())
-            .OrderBy(x => x.Component)
-            .ToList();
+        var components = await AppStatusReader.ReadAsync(db, now, ct);
 
         var latestPlayerSync = await db.Players
             .Where(x => x.LastSynced.HasValue)
@@ -171,105 +154,6 @@ public class StatusController(TrackerDbContext db) : ControllerBase
             {
                 ["Last Sync"] = lastSynced.ToString("O")
             });
-    }
-
-    private static LiveStatusDto ToStatus(int id, string metadataJson, DateTimeOffset createdAt, DateTimeOffset now)
-    {
-        var metadata = ReadMetadata(metadataJson);
-        var component = Pick(metadata, "Component") ?? $"Status #{id}";
-        var state = Pick(metadata, "State") ?? "Unknown";
-        var message = Pick(metadata, "Message") ?? "No status message recorded.";
-        var currentPlayer = Pick(metadata, "Details.Username", "Username", "Player");
-        var heartbeatAt = TryParseDate(Pick(metadata, "HeartbeatAt"));
-        var age = heartbeatAt.HasValue ? Math.Max(0, (int)(now - heartbeatAt.Value).TotalSeconds) : (int?)null;
-        var isStale = age.HasValue && age.Value > 120;
-        var isOffline = age.HasValue && age.Value > 600;
-
-        var details = metadata
-            .Where(x => !IsReservedKey(x.Key) && !IsSensitiveKey(x.Key) && !string.IsNullOrWhiteSpace(x.Value))
-            .ToDictionary(x => HumanizeKey(x.Key), x => x.Value);
-
-        return new LiveStatusDto(component, state, message, currentPlayer, heartbeatAt, createdAt, age, isStale, isOffline, details);
-    }
-
-    private static Dictionary<string, string> ReadMetadata(string metadataJson)
-    {
-        var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        try
-        {
-            using var doc = JsonDocument.Parse(metadataJson);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object) return values;
-
-            foreach (var prop in doc.RootElement.EnumerateObject())
-            {
-                AddMetadataValue(values, prop.Name, prop.Value);
-            }
-        }
-        catch
-        {
-            values["Message"] = "Status metadata could not be read.";
-        }
-        return values;
-    }
-
-    private static void AddMetadataValue(Dictionary<string, string> values, string name, JsonElement value)
-    {
-        if (value.ValueKind == JsonValueKind.Object)
-        {
-            foreach (var prop in value.EnumerateObject())
-            {
-                values[$"{name}.{prop.Name}"] = JsonValueToString(prop.Value);
-            }
-            return;
-        }
-
-        values[name] = JsonValueToString(value);
-    }
-
-    private static string JsonValueToString(JsonElement value)
-    {
-        return value.ValueKind switch
-        {
-            JsonValueKind.String => value.GetString() ?? "",
-            JsonValueKind.Number => value.GetRawText(),
-            JsonValueKind.True => "true",
-            JsonValueKind.False => "false",
-            JsonValueKind.Null => "",
-            _ => value.GetRawText()
-        };
-    }
-
-    private static string? Pick(Dictionary<string, string> metadata, params string[] keys)
-    {
-        foreach (var key in keys)
-        {
-            if (metadata.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value))
-            {
-                return value;
-            }
-        }
-        return null;
-    }
-
-    private static DateTimeOffset? TryParseDate(string? value)
-    {
-        return DateTimeOffset.TryParse(value, out var parsed) ? parsed : null;
-    }
-
-    private static bool IsReservedKey(string key)
-    {
-        return key.Equals("Component", StringComparison.OrdinalIgnoreCase) ||
-            key.Equals("State", StringComparison.OrdinalIgnoreCase) ||
-            key.Equals("Message", StringComparison.OrdinalIgnoreCase) ||
-            key.Equals("HeartbeatAt", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool IsSensitiveKey(string key)
-    {
-        return key.Contains("Token", StringComparison.OrdinalIgnoreCase) ||
-            key.Contains("Password", StringComparison.OrdinalIgnoreCase) ||
-            key.Contains("ApiKey", StringComparison.OrdinalIgnoreCase) ||
-            key.Contains("VerificationCode", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string HumanizeKey(string key)

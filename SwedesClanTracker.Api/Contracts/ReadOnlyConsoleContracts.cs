@@ -21,13 +21,29 @@ public sealed record ConsoleHealthSummaryResponse(
     ConsoleHealthComponentResponse Worker,
     ConsoleHealthComponentResponse Database,
     ConsoleHealthComponentResponse LatestSync,
-    ConsoleReadinessSummaryResponse Readiness);
+    ConsoleReadinessSummaryResponse Readiness,
+    ConsoleHealthComponentResponse Discord,
+    ConsoleRosterSyncResponse RosterSync);
+
+public sealed record ConsoleRosterSyncResponse(
+    string State,
+    string Detail,
+    int? TotalCount,
+    int? OverdueCount,
+    int? NeverSyncedCount,
+    DateTimeOffset? OldestSyncAt)
+{
+    public int? StaleCount => OverdueCount + NeverSyncedCount;
+}
 
 public sealed record ConsoleHealthComponentResponse(
     string State,
     string Detail,
     DateTimeOffset? ObservedAt,
-    string? RelatedPlayer);
+    string? RelatedPlayer)
+{
+    public string? ReportedState { get; init; }
+}
 
 public sealed record ConsoleReadinessSummaryResponse(
     string State,

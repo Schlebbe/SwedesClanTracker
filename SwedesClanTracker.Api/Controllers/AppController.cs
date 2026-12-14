@@ -26,58 +26,23 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
             x.Status == PlayerStatus.MISSING_PENDING_REVIEW ||
             x.Status == PlayerStatus.MERGE_SUGGESTED, ct);
 
-        var latestSync = await db.Players
-            .Where(x => x.LastSynced.HasValue)
-            .OrderByDescending(x => x.LastSynced)
-            .Select(x => new { x.Username, x.LastSynced })
-            .FirstOrDefaultAsync(ct);
-
-        var workerStatusRows = await db.LifecycleEvents
-            .Where(x => x.EventType == AppStatusConstants.EventType && x.Status == "OPEN")
-            .OrderByDescending(x => x.CreatedAt)
-            .Select(x => new { x.MetadataJson, x.CreatedAt })
-            .ToListAsync(ct);
-
-        var latestWorkerStatus = workerStatusRows
-            .Select(x =>
-            {
-                var metadata = ReadMetadata(x.MetadataJson);
-                return new
-                {
-                    Component = Pick(metadata, "Component"),
-                    State = Pick(metadata, "State"),
-                    CurrentPlayer = Pick(metadata, "Details.Username", "Username", "Player"),
-                    HeartbeatAt = TryParseDate(Pick(metadata, "HeartbeatAt")),
-                    CreatedAt = x.CreatedAt
-                };
-            })
-            .Where(x => !string.Equals(x.Component, "API", StringComparison.OrdinalIgnoreCase))
-            .OrderByDescending(x => x.HeartbeatAt ?? x.CreatedAt)
-            .FirstOrDefault();
-
-        var workerAgeSeconds = latestWorkerStatus?.HeartbeatAt is { } hb
-            ? Math.Max(0, (int)(now - hb).TotalSeconds)
-            : (int?)null;
-
-        var workerState = latestWorkerStatus?.State?.ToLowerInvariant() switch
+        var health = (await TrackerHealth.ReadAsync(db, config, now, ct)).Health;
+        var workerState = health.Worker.State switch
         {
-            null => "unknown",
-            _ when workerAgeSeconds.HasValue && workerAgeSeconds.Value > 600 => "offline",
-            _ when workerAgeSeconds.HasValue && workerAgeSeconds.Value > 120 => "stale",
-            var s when s.Contains("error", StringComparison.OrdinalIgnoreCase) => "offline",
-            var s when s.Contains("work", StringComparison.OrdinalIgnoreCase) || s.Contains("sync", StringComparison.OrdinalIgnoreCase) => "syncing",
-            _ => "idle"
+            "healthy" => "idle",
+            "working" => "syncing",
+            "error" => "offline",
+            var state => state
         };
+        var overall = workerState == "offline" ? "critical" : health.Overall;
 
-        var overall = workerState == "offline"
-            ? "critical"
-            : workerState == "stale"
-                ? "warning"
-                : "healthy";
+        string Age(DateTimeOffset? at) => at.HasValue
+            ? HumanizeSeconds((int)Math.Clamp((now - at.Value).TotalSeconds, 0, int.MaxValue))
+            : "unknown";
 
         var missingReviewCount = await db.Players.CountAsync(x => x.Status == PlayerStatus.MISSING_PENDING_REVIEW || x.Status == PlayerStatus.NEW_PENDING_REVIEW, ct);
         var mergeReviewCount = await db.Players.CountAsync(x => x.Status == PlayerStatus.MERGE_SUGGESTED, ct);
-        var staleSyncCount = await db.Players.CountAsync(x => !x.LastSynced.HasValue || x.LastSynced < now.AddHours(-24), ct);
+        var staleSyncCount = health.RosterSync.StaleCount!.Value;
         var rankMismatchCount = await db.LifecycleEvents.CountAsync(x => x.EventType == "WOM_RANK_MISMATCH_REQUIRED" && x.Status == "OPEN", ct);
 
         var meaningfulChanges = await db.LifecycleEvents
@@ -117,11 +82,11 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
             new HomeHealthDto(
                 overall,
                 new HomeApiHealthDto("online", 0),
-                new HomeWorkerHealthDto(workerState, latestWorkerStatus?.CurrentPlayer ?? "unknown", workerAgeSeconds.HasValue ? HumanizeSeconds(workerAgeSeconds.Value) : "unknown"),
-                new HomeLatestSyncDto(latestSync?.Username ?? "unknown", latestSync?.LastSynced is { } ls ? HumanizeSeconds(Math.Max(0, (int)(now - ls).TotalSeconds)) : "unknown")
+                new HomeWorkerHealthDto(workerState, health.Worker.RelatedPlayer ?? "unknown", Age(health.Worker.ObservedAt)),
+                new HomeLatestSyncDto(health.LatestSync.RelatedPlayer ?? "unknown", Age(health.LatestSync.ObservedAt))
             ),
             [
-                new HomeRosterPostureItemDto("Stale Sync", staleSyncCount, "warning", "Older than 24h"),
+                new HomeRosterPostureItemDto("Stale Sync", staleSyncCount, staleSyncCount > 0 ? "warning" : "success", "Older than 24h or never synced, excluding removed players"),
                 new HomeRosterPostureItemDto("Missing Review", missingReviewCount, missingReviewCount > 0 ? "danger" : "success", "Missing/new player review"),
                 new HomeRosterPostureItemDto("Merge Review", mergeReviewCount, mergeReviewCount > 0 ? "warning" : "success", "Rename suspects"),
                 new HomeRosterPostureItemDto("Rank Mismatch", rankMismatchCount, rankMismatchCount > 0 ? "warning" : "success", "WOM vs tracker")
@@ -440,64 +405,45 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
     {
         var now = DateTimeOffset.UtcNow;
 
-        var latestSync = await db.Players
-            .Where(x => x.LastSynced.HasValue)
-            .OrderByDescending(x => x.LastSynced)
-            .Select(x => new { x.Username, x.LastSynced })
-            .FirstOrDefaultAsync(ct);
-
-        var latestWorkerStatusRow = await db.LifecycleEvents
-            .Where(x => x.EventType == AppStatusConstants.EventType && x.Status == "OPEN")
-            .OrderByDescending(x => x.CreatedAt)
-            .Select(x => new { x.MetadataJson, x.CreatedAt })
-            .FirstOrDefaultAsync(ct);
-
-        var workerMetadata = latestWorkerStatusRow is null ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) : ReadMetadata(latestWorkerStatusRow.MetadataJson);
-        var workerHeartbeat = TryParseDate(Pick(workerMetadata, "HeartbeatAt"));
-        var workerCurrentPlayer = Pick(workerMetadata, "Details.Username", "Username", "Player") ?? "unknown";
-        var workerStateRaw = Pick(workerMetadata, "State") ?? "unknown";
-        var workerAgeSeconds = workerHeartbeat.HasValue ? Math.Max(0, (int)(now - workerHeartbeat.Value).TotalSeconds) : (int?)null;
-
-        var workerState = workerAgeSeconds switch
+        var (health, checks) = await TrackerHealth.ReadAsync(db, config, now, ct, diagnosticsOnly: true);
+        static string Status(string state) => CultureInfo.InvariantCulture.TextInfo.ToTitleCase(state);
+        static string Tone(string state) => state switch
         {
-            > 600 => "Offline",
-            > 120 => "Stale",
-            _ => workerStateRaw
+            "offline" or "unavailable" or "error" or "misconfigured" => "danger",
+            "healthy" => "success",
+            "working" or "syncing" or "disabled" => "info",
+            _ => "warning"
         };
-        var workerTone = workerAgeSeconds switch
-        {
-            > 600 => "danger",
-            > 120 => "warning",
-            _ => workerStateRaw.Contains("error", StringComparison.OrdinalIgnoreCase) ? "danger" : "info"
-        };
-
-        var apiTone = "success";
-        var syncAgeSeconds = latestSync?.LastSynced is { } syncAt ? Math.Max(0, (int)(now - syncAt).TotalSeconds) : (int?)null;
-        var syncTone = syncAgeSeconds switch
-        {
-            null => "warning",
-            > 86400 => "warning",
-            _ => "success"
-        };
-
+        string Presence(string key) => checks.Single(x => x.Key == key).State == "configured" ? "Configured" : "Missing";
+        var worker = health.Worker;
+        var discord = health.Discord;
+        var sync = health.LatestSync;
+        var roster = health.RosterSync;
+        var database = health.Database;
         var runtime = new List<ReadinessRuntimeItemDto>
         {
-            new("API", "Online", apiTone, "Frontend-authenticated API is reachable."),
-            new("Worker", workerState, workerTone, workerHeartbeat.HasValue
-                ? $"Current: {workerCurrentPlayer}. Last heartbeat {HumanizeSeconds(workerAgeSeconds ?? 0)}."
-                : "No worker heartbeat reported yet."),
-            new("Latest Sync", latestSync?.Username is null ? "Unknown" : "Observed", syncTone, latestSync?.LastSynced is { } ls
-                ? $"{latestSync.Username} synced {HumanizeSeconds(Math.Max(0, (int)(now - ls).TotalSeconds))}."
-                : "No player sync timestamp found yet."),
-            new("PostgreSQL", "Reachable", "success", "Read models loaded from database.")
+            new("API", "Online", "success", health.Api.Detail),
+            new("Worker", worker.State is "healthy" or "working" or "syncing" ? worker.ReportedState! : Status(worker.State), Tone(worker.State),
+                worker.RelatedPlayer is { } player ? $"Current: {player}. {worker.Detail}" : worker.Detail),
+            new("Latest Sync", sync.State == "healthy" ? "Observed" : Status(sync.State), Tone(sync.State), sync.Detail),
+            new("PostgreSQL", database.State == "healthy" ? "Reachable" : "Unavailable", Tone(database.State), database.Detail),
+            new("Discord", Status(discord.State), Tone(discord.State), discord.Detail),
+            new("Roster sync", Status(roster.State), Tone(roster.State), roster.Detail)
         };
 
+        var rate = config["Tracker:TempleApiCallsPerMinute"];
+        var displayedRate = rate is null ? "5" :
+            int.TryParse(rate, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedRate)
+                ? Math.Max(1, parsedRate).ToString(CultureInfo.InvariantCulture)
+                : "Invalid";
         var configRows = new List<ReadinessConfigItemDto>
         {
             new("Default connection string", !string.IsNullOrWhiteSpace(config.GetConnectionString("DefaultConnection")) ? "Configured" : "Missing"),
-            new("Temple API key", !string.IsNullOrWhiteSpace(config["Tracker:TempleApiKey"]) ? "Configured" : "Missing"),
-            new("WOM verification code", !string.IsNullOrWhiteSpace(config["Tracker:WomVerificationCode"]) ? "Configured" : "Missing"),
-            new("API rate limit / minute", (config.GetValue<int?>("Tracker:TempleApiCallsPerMinute") ?? 5).ToString(CultureInfo.InvariantCulture))
+            new("Temple API key", Presence("TempleOsrs:ApiKey")),
+            new("WOM verification code", Presence("WiseOldMan:VerificationCode")),
+            new("API rate limit / minute", displayedRate),
+            new("Temple group ID", Presence("TempleOsrs:GroupId")),
+            new("WOM group ID", Presence("WiseOldMan:GroupId"))
         };
 
         return Ok(new ReadinessResponseDto(runtime, configRows));
@@ -702,11 +648,6 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
         }
 
         return null;
-    }
-
-    private static DateTimeOffset? TryParseDate(string? value)
-    {
-        return DateTimeOffset.TryParse(value, out var parsed) ? parsed : null;
     }
 
     private static ClanLogProjection? ToClanLogProjection(string eventType, string? player, Dictionary<string, string> metadata)

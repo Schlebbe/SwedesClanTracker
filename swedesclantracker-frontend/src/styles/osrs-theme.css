@@ -90,8 +90,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .health-check { display: flex; align-items: center; gap: 9px; }
 .health-check-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--osrs-text-dim); box-shadow: 0 0 0 3px rgba(129, 120, 106, .08); }
 .health-check-healthy, .health-check-configured, .health-check-current { background: var(--osrs-success); }
-.health-check-warning, .health-check-stale, .health-check-unknown, .health-check-missing { background: var(--osrs-warning); }
-.health-check-offline, .health-check-unavailable { background: var(--osrs-danger); }
+.health-check-starting, .health-check-warning, .health-check-stale, .health-check-unknown, .health-check-missing { background: var(--osrs-warning); }
+.health-check-error, .health-check-misconfigured, .health-check-offline, .health-check-unavailable { background: var(--osrs-danger); }
 .health-check strong, .health-check small { display: block; }
 .health-check strong { font-size: 12px; }
 .health-check small { margin-top: 2px; color: var(--osrs-text-dim); font-size: 11px; }

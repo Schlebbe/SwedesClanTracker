@@ -26,20 +26,24 @@ export function ConsoleOverviewSurface({ request, onNavigate }) {
           <p>{health?.readiness?.detail ?? "Readiness state is unavailable."}</p>
           <div className="health-timestamps">
             <span><b>Latest sync</b> {health?.latestSync?.detail ?? "Unavailable"}</span>
-            <span><b>Worker</b> {health?.worker?.detail ?? "Unavailable"}</span>
+            <span>{health?.worker?.detail ?? "Tracker heartbeat unavailable"}</span>
+            {health?.rosterSync ? <span>{health.rosterSync.detail}</span> : null}
           </div>
         </div>
         <div className="health-check-list">
           <HealthCheck label="API" component={health?.api} />
           <HealthCheck label="Database" component={health?.database} />
           <HealthCheck label="Readiness" component={health?.readiness} />
+          <HealthCheck label="Tracker" component={health?.worker} />
+          <HealthCheck label="Discord" component={health?.discord} />
+          <HealthCheck label="Roster sync" component={health?.rosterSync} />
         </div>
       </section>
 
       <section className="metric-strip" aria-label="Overview counts">
         <Metric label="Open work" value={formatMetric(totalWork)} detail="Typed read-only lanes" tone={totalWork ? "warning" : "success"} icon="review" />
         <Metric label="Roster attention" value={formatMetric(totalAttention)} detail="Freshness or review facts" tone={totalAttention ? "warning" : "success"} icon="alert" />
-        <Metric label="Readiness" value={`${health?.readiness?.configuredCount ?? 0}/${health?.readiness?.requiredCount ?? 0}`} detail="Required keys present" tone={health?.readiness?.state === "configured" ? "success" : "warning"} icon="badge" />
+        <Metric label="Readiness" value={`${health?.readiness?.configuredCount ?? 0}/${health?.readiness?.requiredCount ?? 0}`} detail="Client settings configured" tone={health?.readiness?.state === "configured" ? "success" : "warning"} icon="badge" />
         <Metric label="Meaningful changes" value={formatMetric(view.recentChanges.length)} detail="Recent lifecycle facts" tone="info" icon="activity" />
       </section>
 
@@ -50,7 +54,7 @@ export function ConsoleOverviewSurface({ request, onNavigate }) {
         </Panel>
 
         <Panel title="Roster attention" eyebrow="Factual indicators" icon="members" actions={<ConsoleLink href="/members" onNavigate={onNavigate} className="panel-link">Open members <IconGlyph name="arrow-right" size={14} /></ConsoleLink>}>
-          {view.attention.length ? <div className="attention-list">{view.attention.map((item) => <ConsoleLink className="attention-row" key={item.kind} href={item.route} onNavigate={onNavigate}><span className={`attention-dot attention-dot-${item.tone}`} /><span><strong>{item.label}</strong><small>{item.oldestAt ? `Oldest ${item.oldestAt}` : "No open observation"}</small></span><b>{item.count}</b><IconGlyph name="chevron-right" size={16} /></ConsoleLink>)}</div> : <EmptyState title="No attention signals" detail="Roster freshness and review indicators are clear." icon="check" />}
+          {view.attention.length ? <div className="attention-list">{view.attention.map((item) => <ConsoleLink className="attention-row" key={item.kind} href={item.route} onNavigate={onNavigate}><span className={`attention-dot attention-dot-${item.tone}`} /><span><strong>{item.label}</strong><small>{item.oldestAt ? `Oldest ${item.oldestAt}` : item.count ? "No timestamp" : "No open observation"}</small></span><b>{item.count}</b><IconGlyph name="chevron-right" size={16} /></ConsoleLink>)}</div> : <EmptyState title="No attention signals" detail="Roster freshness and review indicators are clear." icon="check" />}
           <p className="panel-footnote">No confidence, percentage, or unsupported account metrics are used.</p>
         </Panel>
 
