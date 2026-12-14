@@ -93,6 +93,52 @@ public class TrackerSyncServiceTests
         Assert.Equal(50, await db.LifecycleEvents.CountAsync(e => e.EventType == "NEW_PLAYER" && e.Status == "OPEN"));
     }
 
+    [Postgres.PostgresFact]
+    public async Task Postgres_discovery_rolls_back_both_players_if_evidence_fails_then_survives_wom_failure()
+    {
+        await using var cluster = new Postgres.DisposablePostgres();
+        await cluster.StartAsync();
+        var temple = new FakeTempleClient(["Alpha", "Beta"]);
+        var wom = new MutableWiseOldManClient { GetMemberRolesException = new HttpRequestException() };
+        await using (var db = await cluster.OpenAsync())
+        {
+            await db.Database.MigrateAsync();
+            // The player insert succeeds; only the second save can trip this check.
+            await db.Database.ExecuteSqlRawAsync("""
+                ALTER TABLE "LifecycleEvents" ADD CONSTRAINT refuse_discovery
+                    CHECK ("EventType" <> 'NEW_PLAYER');
+                """);
+            var sync = new TrackerSyncService(db, temple, wom);
+            var failure = await Assert.ThrowsAsync<DbUpdateException>(() => sync.SyncRosterAndQueueAsync(default));
+            Assert.Equal("refuse_discovery", Assert.IsType<Npgsql.PostgresException>(failure.InnerException).ConstraintName);
+            Assert.Equal(0, wom.GetMemberRolesCalls);
+        }
+
+        await using (var retry = await cluster.OpenAsync())
+        {
+            Assert.Empty(await retry.Players.ToListAsync());
+            Assert.Empty(await retry.LifecycleEvents.ToListAsync());
+            await retry.Database.ExecuteSqlRawAsync("""
+                ALTER TABLE "LifecycleEvents" DROP CONSTRAINT refuse_discovery;
+                """);
+            var sync = new TrackerSyncService(retry, temple, wom);
+            await Assert.ThrowsAsync<HttpRequestException>(() => sync.SyncRosterAndQueueAsync(default));
+        }
+
+        await using var read = await cluster.OpenAsync();
+        var players = await read.Players.OrderBy(x => x.Username).ToListAsync();
+        Assert.Equal(["Alpha", "Beta"], players.Select(x => x.Username));
+        var events = await read.LifecycleEvents.ToListAsync();
+        Assert.Equal(2, events.Count);
+        foreach (var player in players)
+        {
+            var evidence = Assert.Single(events, e => e.PlayerId == player.Id);
+            Assert.Equal("NEW_PLAYER", evidence.EventType);
+            Assert.Equal("OPEN", evidence.Status);
+            Assert.True(LifecycleMetadataMatcher.HasStringProperty(evidence.MetadataJson, "Username", player.Username));
+        }
+    }
+
     [Theory]
     [InlineData("rate-limit")]
     [InlineData("http")]

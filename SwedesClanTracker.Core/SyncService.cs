@@ -48,6 +48,11 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
 
         if (discoveredPlayers.Count > 0)
         {
+            // Events have no FK navigation: we need generated player IDs first.
+            // Roll back both saves together, without holding locks over provider I/O.
+            await using var discovery = db.Database.IsRelational()
+                ? await db.Database.BeginTransactionAsync(ct)
+                : null;
             await db.SaveChangesAsync(ct);
             foreach (var p in discoveredPlayers)
             {
@@ -62,6 +67,7 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
             }
 
             await db.SaveChangesAsync(ct);
+            if (discovery is not null) await discovery.CommitAsync(ct);
         }
 
         // WOM-dependent status, rank, and review work remains unchanged and is

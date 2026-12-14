@@ -1,6 +1,6 @@
 # Disposable PostgreSQL regressions
 
-The standard suite skips these two tests. To opt in, install PostgreSQL 18 in
+The standard suite skips these tests. To opt in, install PostgreSQL 18 in
 `%ProgramFiles%\PostgreSQL\18\bin` on Windows. Use a normal, non-elevated
 PowerShell session at the repository root. No running service is required.
 Opt-in requires a fixed local, non-junction Windows Local AppData directory
@@ -11,15 +11,16 @@ those variables; do not change machine or user settings.
 $previous = $env:SCT_TEST_POSTGRES
 try {
     $env:SCT_TEST_POSTGRES = '1'
-    dotnet test SwedesClanTracker.Core.Tests -c Release --filter 'FullyQualifiedName~PostgresRegressionTests'
+    dotnet test SwedesClanTracker.Core.Tests -c Release --filter 'FullyQualifiedName~PostgresRegressionTests|FullyQualifiedName~Postgres_discovery'
 } finally {
     $env:SCT_TEST_POSTGRES = $previous
 }
 ```
 
-Expect **two passes, no skips**: migrate a legacy promotion through the current
-schema, then verify competing approvals block and produce only one fake WOM
-write. Opting in without the required tools fails.
+Expect **three passes, no skips**: migrate a legacy promotion through the current
+schema, verify competing approvals block and produce only one fake WOM
+write, and check that failed discovery evidence rolls back player inserts while
+a later WOM failure preserves both records. Opting in without the required tools fails.
 
 Each test creates a SCRAM-protected cluster under its own Local AppData
 subdirectory, bound only to `127.0.0.1` on an ephemeral port. No external
