@@ -123,7 +123,7 @@ public class TrackerWorker(
         HashSet<int> attempted, CancellationToken ct)
     {
         var pending = await db.LifecycleEvents.AsNoTracking()
-            .Where(e => e.EventType == "PRIORITY_UPDATE_REQUEST" && e.Status == "OPEN")
+            .Where(e => e.EventType == PriorityUpdateRequest.EventType && e.Status == "OPEN")
             .OrderBy(e => e.CreatedAt).Select(e => new { e.Id, e.PlayerId }).ToListAsync(ct);
         var ids = pending.Select(e => e.Id).ToArray();
         attempted.IntersectWith(ids);
@@ -151,7 +151,7 @@ public class TrackerWorker(
             .Select(p => new ReviewIdentity(p.Id, p.Username, p.Status))
             .Where(p => current.HasSameSyncEvidence(before, p)).ToDictionary(p => p.Id);
         var requests = await db.LifecycleEvents.Where(e => ids.Contains(e.Id) &&
-            e.EventType == "PRIORITY_UPDATE_REQUEST" && e.Status == "OPEN").ToDictionaryAsync(e => e.Id, ct);
+            e.EventType == PriorityUpdateRequest.EventType && e.Status == "OPEN").ToDictionaryAsync(e => e.Id, ct);
         foreach (var item in pending)
         {
             if (!requests.TryGetValue(item.Id, out var req) || req.PlayerId != item.PlayerId) continue;
@@ -170,7 +170,7 @@ public class TrackerWorker(
                     await MissingReviewLifecycle.EnsureOpenPairAsync(db, player, "PRIORITY_UPDATE_REQUEST", ct);
                 req.Status = "DONE";
             }
-            else if (attempted.Contains(req.Id) ||
+            else if (attempted.Contains(req.Id) || PriorityUpdateRequest.IsRetry(req) ||
                 player.Status is PlayerStatus.MISSING_PENDING_REVIEW or PlayerStatus.NEW_PENDING_REVIEW)
                 queue.EnqueueMissingPriority(player.Id, req.Id);
             else

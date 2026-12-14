@@ -30,6 +30,7 @@ public sealed record LifecycleActionHistory(
     {
         var category = eventType switch
         {
+            PriorityUpdateRequest.EventType => "Priority update",
             PromotionWriteAttempt => "Wise Old Man role request",
             "PROMOTION_DISCORD_ACTION_APPLIED" => "Promotion",
             "PROMOTION_DISCORD_RANK_ACTION_APPLIED" => "Discord rank update",
@@ -58,6 +59,20 @@ public sealed record LifecycleActionHistory(
         }
         LifecycleActionHistory Result(string title) => new(title, action, actor, target, facts);
         LifecycleActionHistory Unknown() => Result($"{category} outcome unknown");
+
+        if (eventType == PriorityUpdateRequest.EventType)
+        {
+            // A retry can still succeed. Only the terminal outcome is a failure.
+            if (Text("Outcome") != "Failed") return null;
+            Fact("Last attempt", Text("LastFailure") switch
+            {
+                "NoStats" => "Temple returned no stats",
+                "Timeout" => "Provider timed out",
+                "ProviderError" => "Provider lookup failed",
+                _ => null
+            });
+            return Result($"{category} failed");
+        }
 
         if (eventType == PromotionWriteAttempt)
         {

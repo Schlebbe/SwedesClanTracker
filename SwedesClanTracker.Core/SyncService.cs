@@ -511,11 +511,13 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
         var requested = priorityRequestIds ?? [];
         IQueryable<LifecycleEvent> OpenRequests() => db.LifecycleEvents.Where(e =>
             requested.Contains(e.Id) && e.PlayerId == playerId &&
-            e.EventType == "PRIORITY_UPDATE_REQUEST" && e.Status == "OPEN");
+            e.EventType == PriorityUpdateRequest.EventType && e.Status == "OPEN");
+        Dictionary<int, LifecycleEvent> originalRequests = [];
         if (requested.Length > 0)
         {
-            requested = await OpenRequests().Select(e => e.Id).ToArrayAsync(ct);
-            if (requested.Length == 0) return;
+            originalRequests = await OpenRequests().AsNoTracking().ToDictionaryAsync(e => e.Id, ct);
+            if (originalRequests.Count == 0) return;
+            requested = originalRequests.Keys.ToArray();
         }
 
         // The worker can share this context with its preceding roster pass. Bind
@@ -534,9 +536,13 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
         var pending = db.PromotionCandidates.Where(p => p.PlayerId == playerId && p.Status == PromotionStatus.PENDING)
             .OrderBy(p => p.Id).Select(p => new { p.Id, p.OldRank, p.NewRank, p.CandidateType, p.WomRoleAtEvaluation });
         var proposals = await pending.ToListAsync(ct);
-        var stats = await templeClient.GetPlayerStatsAsync(observed.Username, ct);
-        if (stats is null) return;
-        var apiPets = await templeClient.GetPetsAsync(observed.Username, ct);
+        var stats = await ReadProviderAsync(() => templeClient.GetPlayerStatsAsync(observed.Username, ct));
+        if (stats is null)
+        {
+            if (requested.Length > 0) await SaveFailureAsync("NoStats");
+            return;
+        }
+        var apiPets = await ReadProviderAsync(() => templeClient.GetPetsAsync(observed.Username, ct));
 
         var candidateStoredPetCount = observed.StoredPetCount;
         if (apiPets.HasValue && apiPets.Value > candidateStoredPetCount)
@@ -572,34 +578,14 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
         var contamination = PlayerSnapshotContaminationGuard.Evaluate(latestSnapshot, snapshot);
         var womRole = contamination.IsContaminated || observed.Status == PlayerStatus.REMOVED_CONFIRMED
             ? null
-            : await wiseOldManClient.GetMemberRoleAsync(observed.Username, ct);
+            : await ReadProviderAsync(() => wiseOldManClient.GetMemberRoleAsync(observed.Username, ct));
 
         // Finish every provider read before locking. Ownership, the version of
         // the review and the input to the contamination guard must still match,
         // even for rejected samples and removed-player history.
         await using var decision = await ReviewCases.LockAsync(db, ct, playerId);
-        var player = await db.Players.FindAsync([playerId], ct);
-        if (player is null) return;
-        await db.Entry(player).ReloadAsync(ct);
-        if (db.Entry(player).State == EntityState.Detached ||
-            (player.Username, player.StoredPetCount, player.ManualPetOverride, player.LastSynced, player.CurrentRank, player.EligibleRank) !=
-            (observed.Username, observed.StoredPetCount, observed.ManualPetOverride, observed.LastSynced, observed.CurrentRank, observed.EligibleRank))
-            return;
-
-        if (!proposals.SequenceEqual(await pending.ToListAsync(ct))) return;
-        var latest = await LatestAsync();
-        if (latest?.Id != latestSnapshot?.Id || latest?.Timestamp != latestSnapshot?.Timestamp ||
-            latest is not null && !latest.HasSameStats(latestSnapshot!)) return;
-
-        // Only the original first MISSING observation can follow automatic
-        // recovery to ACTIVE. Do not consume a later manual /update or recheck.
-        var recovered = observed.Status == PlayerStatus.MISSING_PENDING_REVIEW &&
-            observed.LastSynced is null && latestSnapshot is null && player.Status == PlayerStatus.ACTIVE;
-        var current = await SyncEvidence.ReadAsync(db, ct, playerId);
-        if (!recovered && (observed.Status != player.Status || !evidence.Matches(current, player))) return;
-
-        List<LifecycleEvent> requests = requested.Length == 0 ? [] : await OpenRequests().ToListAsync(ct);
-        if (requests.Count != requested.Length) return;
+        if (await RevalidateAsync() is not { } valid) return;
+        var (player, current, recovered, requests) = valid;
 
         if (contamination.IsContaminated)
         {
@@ -774,10 +760,75 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
         async Task SaveOutcomeAsync()
         {
             // Accepted stats (or a rejected sample's warning) and the request
-            // acknowledgement commit together. No stats or exceptions leave it OPEN.
+            // acknowledgement commit together.
             foreach (var request in requests) request.Status = "DONE";
             await db.SaveChangesAsync(ct);
             if (decision is not null) await decision.CommitAsync(ct);
+        }
+
+        async Task<T> ReadProviderAsync<T>(Func<Task<T>> lookup)
+        {
+            try { return await lookup(); }
+            catch (Exception ex) when (requested.Length > 0 && !ct.IsCancellationRequested)
+            {
+                // Charge only the external lookup, never a storage error or worker stop.
+                await SaveFailureAsync(ex is TimeoutException or OperationCanceledException ? "Timeout" : "ProviderError");
+                throw; // Preserve worker error reporting and WOM rate-limit handling.
+            }
+        }
+
+        async Task SaveFailureAsync(string reason)
+        {
+            ct.ThrowIfCancellationRequested();
+            await using var tx = await ReviewCases.LockAsync(db, ct, playerId);
+            if (await RevalidateAsync() is not { Recovered: false } attempt) return;
+            foreach (var request in attempt.Requests) PriorityUpdateRequest.RecordFailure(request, reason);
+            await db.SaveChangesAsync(ct);
+            if (tx is not null) await tx.CommitAsync(ct);
+        }
+
+        async Task<(Player Player, SyncEvidence Current, bool Recovered, List<LifecycleEvent> Requests)?> RevalidateAsync()
+        {
+            var owner = await db.Players.FindAsync([playerId], ct);
+            if (owner is null) return null;
+            await db.Entry(owner).ReloadAsync(ct);
+            if (db.Entry(owner).State == EntityState.Detached ||
+                (owner.Username, owner.StoredPetCount, owner.ManualPetOverride, owner.LastSynced, owner.CurrentRank, owner.EligibleRank) !=
+                (observed.Username, observed.StoredPetCount, observed.ManualPetOverride, observed.LastSynced, observed.CurrentRank, observed.EligibleRank))
+                return null;
+
+            if (!proposals.SequenceEqual(await pending.ToListAsync(ct))) return null;
+            var latest = await LatestAsync();
+            if (latest?.Id != latestSnapshot?.Id || latest?.Timestamp != latestSnapshot?.Timestamp ||
+                latest is not null && !latest.HasSameStats(latestSnapshot!)) return null;
+
+            // Only the original first MISSING observation can follow automatic
+            // recovery to ACTIVE. Do not consume a later manual /update or recheck.
+            var recovery = observed.Status == PlayerStatus.MISSING_PENDING_REVIEW &&
+                observed.LastSynced is null && latestSnapshot is null && owner.Status == PlayerStatus.ACTIVE;
+            var live = await SyncEvidence.ReadAsync(db, ct, playerId);
+            if (!recovery && (observed.Status != owner.Status || !evidence.Matches(live, owner))) return null;
+
+            List<LifecycleEvent> open = [];
+            if (requested.Length > 0)
+            {
+                // Select persisted values alongside the tracked entity: this scope
+                // may still hold a row from roster recovery. A concurrent retry,
+                // transfer or completion invalidates the result of this lookup.
+                var rows = await OpenRequests().Select(e => new { Request = e, e.MetadataJson, e.CreatedAt }).ToListAsync(ct);
+                if (rows.Count != requested.Length) return null;
+                foreach (var row in rows)
+                {
+                    var request = row.Request;
+                    var prior = originalRequests[request.Id];
+                    if (row.CreatedAt != prior.CreatedAt || row.MetadataJson != prior.MetadataJson ||
+                        request.PlayerId != playerId || request.Status != "OPEN" || request.EventType != PriorityUpdateRequest.EventType ||
+                        request.MetadataJson != row.MetadataJson)
+                        return null;
+                    open.Add(request);
+                }
+            }
+            return (owner, live, recovery, open);
         }
     }
 

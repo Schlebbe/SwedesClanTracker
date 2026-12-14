@@ -102,6 +102,27 @@ public sealed class ConsoleActivityRangeTests
             Assert.NotNull(await service.GetReviewDetailAsync(item.CaseId!, CancellationToken.None));
     }
 
+    [Fact]
+    public async Task Failed_priority_request_is_visible_in_activity_without_reporting_a_success()
+    {
+        await using var app = CreateApp();
+        await using var scope = app.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
+        db.LifecycleEvents.Add(new LifecycleEvent
+        {
+            PlayerId = 1, EventType = "PRIORITY_UPDATE_REQUEST", Status = "FAILED", CreatedAt = DateTimeOffset.UtcNow,
+            MetadataJson = """{"FailedAttempts":3,"LastFailure":"NoStats","Outcome":"Failed","RequestedBy":"Tester"}"""
+        });
+        await db.SaveChangesAsync();
+
+        var row = Assert.Single((await ReadActivityAsync(scope.ServiceProvider, "?status=FAILED")).Items);
+        Assert.Equal("Priority update failed", row.Label);
+        Assert.Equal("FAILED", row.Status);
+        Assert.Equal("Tester", row.Actor);
+        Assert.Contains(row.Evidence, x => x.Label == "Last attempt" && x.Value == "Temple returned no stats");
+        Assert.Null(row.CaseId);
+    }
+
     private static LifecycleEvent Row(int id, DateTimeOffset at, string status = "DONE") => new()
     {
         Id = id, CreatedAt = at, Status = status, EventType = "NEW_PLAYER", MetadataJson = """{"Source":"sync"}"""
