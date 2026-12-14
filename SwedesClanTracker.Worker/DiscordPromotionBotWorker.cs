@@ -38,6 +38,7 @@ public class DiscordPromotionBotWorker(
         .ToArray();
     private static readonly IReadOnlyList<string> DiscordRankNames = RankRules.AssignableClanRanks;
     private const string RenameSearchOptionValue = "__rename_search__";
+    private const string DiscordRankAuditCommandName = "discord-rank-audit";
     private enum TrackedMessageState
     {
         Found,
@@ -682,7 +683,7 @@ public class DiscordPromotionBotWorker(
                 .WithDescription("Check one exact-matched Discord member's rank role against the tracker.")
                 .AddOption("player", ApplicationCommandOptionType.String, "Player username", isRequired: true);
             var discordRankAudit = new SlashCommandBuilder()
-                .WithName("discord-rank-audit")
+                .WithName(DiscordRankAuditCommandName)
                 .WithDescription("Audit exact Discord matches for rank-role mismatches and return a CSV.");
             var womSpecialRankAudit = new SlashCommandBuilder()
                 .WithName("ungnomify")
@@ -9193,11 +9194,19 @@ public class DiscordPromotionBotWorker(
                 return;
             }
 
+            var isDiscordRankAudit = string.Equals(command.Data.Name, DiscordRankAuditCommandName, StringComparison.OrdinalIgnoreCase);
             var deferEphemeral = IsEphemeralSlashCommand(command.Data.Name);
             if (!command.HasResponded)
             {
                 await command.DeferAsync(ephemeral: deferEphemeral);
                 logger.LogInformation("Discord slash deferred: {Command} ephemeral={Ephemeral}", command.Data.Name, deferEphemeral);
+            }
+            else if (isDiscordRankAudit)
+            {
+                // A first followup can inherit the original deferral's visibility. Only send the
+                // report if we made the private deferral ourselves.
+                logger.LogWarning("Skipping an already acknowledged Discord rank audit.");
+                return;
             }
 
             if (string.Equals(command.Data.Name, "update", StringComparison.OrdinalIgnoreCase))
@@ -9427,7 +9436,7 @@ public class DiscordPromotionBotWorker(
                 return;
             }
 
-            if (string.Equals(command.Data.Name, "discord-rank-audit", StringComparison.OrdinalIgnoreCase))
+            if (isDiscordRankAudit)
             {
                 await HandleDiscordRankAuditSlashCommandAsync(command);
                 return;
@@ -9900,12 +9909,15 @@ public class DiscordPromotionBotWorker(
             var results = await BuildDiscordRankAuditResultsAsync(db, timeout.Token);
             var embed = BuildDiscordRankAuditSummaryEmbed(results);
             var csv = BuildDiscordRankAuditCsv(results);
-            await RespondWithCsvAsync(command, embed, csv, $"discord-rank-audit-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}.csv");
+            await using var stream = new MemoryStream(Encoding.UTF8.GetBytes(csv));
+            await command.FollowupWithFileAsync(stream, $"discord-rank-audit-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}.csv",
+                embed: embed, ephemeral: true);
+            await ScheduleInteractionResponseDeleteAsync(command);
         }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested)
         {
             logger.LogWarning("Discord rank audit slash command timed out.");
-            await RespondAndAutoDeleteAsync(command, "Discord rank audit timed out. Try again after the member cache has warmed up.", ephemeral: false);
+            await RespondAndAutoDeleteAsync(command, "Discord rank audit timed out. Try again after the member cache has warmed up.", ephemeral: true);
         }
     }
 
@@ -10748,24 +10760,6 @@ public class DiscordPromotionBotWorker(
             _ => 11
         };
 
-    private async Task RespondWithCsvAsync(SocketSlashCommand command, Embed embed, string csv, string fileName, bool ephemeral = false)
-    {
-        await using var stream = new MemoryStream(Encoding.UTF8.GetBytes(csv));
-        var response = await command.FollowupWithFileAsync(stream, fileName, embed: embed, ephemeral: ephemeral);
-        if (ephemeral)
-        {
-            await ScheduleInteractionResponseDeleteAsync(command);
-        }
-        else if (command.ChannelId.HasValue)
-        {
-            await ScheduleChannelResponseDeleteAsync(command.ChannelId.Value, response.Id, $"slash-{command.CommandName}-followup");
-        }
-        else
-        {
-            await ScheduleInteractionResponseDeleteAsync(command);
-        }
-    }
-
     private static string EscapeCsv(string value)
     {
         var normalized = value ?? "";
@@ -11346,7 +11340,7 @@ Shows the bot's best Discord member match for a tracked player, including a clic
 Checks an exact Discord match's rank role against the database.
 
 **/discord-rank-audit**  
-Runs a read-only exact-match rank role audit and attaches a CSV.
+Only the invoking admin sees the read-only exact-match rank role audit and attached CSV.
 
 **/ungnomify**
 Lists current Goblin and Short green guy roles with the player's current tracker rank.
@@ -11622,6 +11616,7 @@ Shows all currently ignored players in:
                string.Equals(commandName, "clear", StringComparison.OrdinalIgnoreCase) ||
                string.Equals(commandName, "help", StringComparison.OrdinalIgnoreCase) ||
                string.Equals(commandName, "rank-conditions", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(commandName, DiscordRankAuditCommandName, StringComparison.OrdinalIgnoreCase) ||
                string.Equals(commandName, "wom-cache-refresh", StringComparison.OrdinalIgnoreCase) ||
                string.Equals(commandName, "show-ignored", StringComparison.OrdinalIgnoreCase);
     }
@@ -11645,7 +11640,7 @@ Shows all currently ignored players in:
         return string.Equals(commandName, "update", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "discord-guess", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "discord-rank-check", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(commandName, "discord-rank-audit", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(commandName, DiscordRankAuditCommandName, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "ungnomify", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "discord-rank-set", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "discord-rank-review-post", StringComparison.OrdinalIgnoreCase) ||
