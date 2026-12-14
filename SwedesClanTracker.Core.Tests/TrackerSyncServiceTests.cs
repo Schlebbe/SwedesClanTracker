@@ -857,8 +857,10 @@ public class TrackerSyncServiceTests
         Assert.Equal(refreshed.LastSynced, accepted.Timestamp);
     }
 
-    [Fact]
-    public async Task ProcessPlayerAsync_does_not_create_promotion_for_unknown_wom_role()
+    [Theory]
+    [InlineData("goblin", false)]
+    [InlineData("Brassican", true)]
+    public async Task ProcessPlayerAsync_gates_qualified_commander_promotion_by_wom_role(string womRole, bool expectPromotion)
     {
         await using var db = CreateDbContext();
         var player = new Player
@@ -874,15 +876,28 @@ public class TrackerSyncServiceTests
 
         var service = new TrackerSyncService(
             db,
-            new FakeTempleClient([], new PlayerStatsDto(2100, 0, 0, 0)),
+            new FakeTempleClient([], new PlayerStatsDto(2200, 0, 0, 0)),
             new FakeWiseOldManClient(new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
-                ["Wwarden"] = "goblin"
+                ["Wwarden"] = womRole
             }));
 
         await service.ProcessPlayerAsync(player.Id, CancellationToken.None);
 
-        Assert.Empty(await db.PromotionCandidates.ToListAsync());
+        db.ChangeTracker.Clear();
+        Assert.Equal("Commander", (await db.Players.SingleAsync()).EligibleRank);
+        Assert.Equal(expectPromotion, await db.LifecycleEvents.AnyAsync(x => x.EventType == "PROMOTION_CANDIDATE_CREATED"));
+        if (!expectPromotion)
+        {
+            Assert.Empty(await db.PromotionCandidates.ToListAsync());
+            return;
+        }
+
+        var candidate = await db.PromotionCandidates.SingleAsync();
+        Assert.Equal(PromotionStatus.PENDING, candidate.Status);
+        Assert.Equal("Brassican", candidate.OldRank);
+        Assert.Equal("Commander", candidate.NewRank);
+        Assert.Equal(PromotionCandidateType.needs_wom_rank_update, candidate.CandidateType);
     }
 
     [Fact]
