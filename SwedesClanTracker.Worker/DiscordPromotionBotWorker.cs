@@ -286,8 +286,10 @@ public class DiscordPromotionBotWorker(
     private async Task PostPendingPromotionCandidates(CancellationToken ct)
     {
         if (_client is null) return;
-        var channel = _client.GetChannel(_options.ChannelId) as IMessageChannel;
-        if (channel is null) return;
+        var channel = testHooks?.ResolveMessageChannelAsync is null
+            ? _client.GetChannel(_options.ChannelId) as IMessageChannel
+            : await ResolveMessageChannelAsync(_options.ChannelId);
+        if (channel?.Id != _options.ChannelId) return;
 
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
@@ -332,7 +334,7 @@ public class DiscordPromotionBotWorker(
         {
             var postedEvents = await db.LifecycleEvents
                 .Where(x => x.EventType == "PROMOTION_DISCORD_POSTED" && x.PlayerId == c.PlayerId)
-                .OrderByDescending(x => x.CreatedAt)
+                .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
                 .ToListAsync(ct);
             postedEvents = postedEvents
                 .Where(x => MetadataIntEquals(x.MetadataJson, "CandidateId", c.Id))
@@ -456,7 +458,8 @@ public class DiscordPromotionBotWorker(
                 var lookupKey = $"promotion:{c.Id}";
                 if (IsLookupBackoffActive(lookupKey)) continue;
 
-                var (lookupState, liveDiscordMessage, channelId, messageId) = await TryGetPostedUserMessageAsync(postedEvent, lookupKey);
+                var (lookupState, liveDiscordMessage, channelId, messageId) =
+                    await TryGetPostedUserMessageAsync(postedEvent, lookupKey, requireConfirmedMissing: true);
                 if (lookupState == PostedMessageLookupState.Unknown)
                 {
                     SetLookupBackoff(lookupKey);
@@ -539,37 +542,106 @@ public class DiscordPromotionBotWorker(
                 }
             }
 
+            // A merge can move a still-pending candidate, including while Discord
+            // is accepting the card. Do not relabel an old render as the new owner's.
+            async Task<(int? PlayerId, bool Current)> ReadDeliveryAsync()
+            {
+                var live = await db.PromotionCandidates.AsNoTracking().Where(x => x.Id == c.Id)
+                    .Select(x => new
+                    {
+                        x.PlayerId,
+                        Matches = x.Status == PromotionStatus.PENDING && x.PlayerId == c.PlayerId &&
+                            x.Player.Username == c.PlayerName && x.Player.Status == c.PlayerStatus &&
+                            x.Player.CurrentRank == c.CurrentRank && x.OldRank == c.OldRank && x.NewRank == c.NewRank &&
+                            x.CandidateType == c.CandidateType && x.WomRoleAtEvaluation == c.WomRoleAtEvaluation
+                    }).SingleOrDefaultAsync(ct);
+                return (live?.PlayerId, live?.Matches == true &&
+                    await PromotionPostSlotAvailableAsync(db, c.PlayerId, c.Id, postedEvent, ct));
+            }
+
+            // A retry or rejected cleanup can outlive the lease. Don't create a
+            // fresh lease (or a duplicate card) every tick while the old one remains.
+            var discards = await db.LifecycleEvents.AsNoTracking()
+                .Where(x => x.EventType == "PROMOTION_DISCORD_DELETE_SCHEDULED" && x.Status != "DONE" &&
+                    x.MetadataJson.Contains(StalePromotionDelivery))
+                .Select(x => x.MetadataJson).ToListAsync(ct);
+            if (discards.Any(json => LifecycleMetadataMatcher.TryGetStringProperty(json, "Extra", out var extra) &&
+                MetadataStringEquals(extra, "Reason", StalePromotionDelivery) &&
+                MetadataIntEquals(extra, "CandidateId", c.Id))) continue;
+
             var lease = await TryAcquirePostLeaseAsync(db, c.PlayerId, $"promotion:{c.Id}", ct);
             if (lease is null) continue;
+            var sent = false;
             try
             {
-                var stillPending = await db.PromotionCandidates.AnyAsync(x => x.Id == c.Id && x.Status == PromotionStatus.PENDING, ct);
-                if (!stillPending) continue;
-
+                if (!(await ReadDeliveryAsync()).Current) continue;
                 var msg = await channel.SendMessageAsync(embed: embed, components: builder);
-                db.LifecycleEvents.Add(new LifecycleEvent
+                sent = true;
+
+                // Only serialize the local finalization. Use the same player-first
+                // lock order as merges and decisions, never hold locks over Discord.
+                await using var tx = await ReviewCases.LockAsync(db, ct, c.PlayerId);
+                if (tx is not null)
+                    await db.Database.ExecuteSqlAsync(
+                        $"""SELECT 1 FROM "PromotionCandidates" WHERE "Id" = {c.Id} FOR UPDATE""", ct);
+                var delivery = await ReadDeliveryAsync();
+                if (delivery.Current)
                 {
-                    PlayerId = c.PlayerId,
-                    EventType = "PROMOTION_DISCORD_POSTED",
-                    MetadataJson = BuildPromotionPostedMetadata(
-                        c.Id,
-                        c.PlayerName,
-                        msg.Id,
-                        _options.ChannelId,
-                        renderFingerprint,
-                        discordGuess),
-                    Status = "DONE",
-                    CreatedAt = DateTimeOffset.UtcNow
-                });
-                RecordMessagePatched(msg.Id, renderFingerprint);
+                    db.LifecycleEvents.Add(new LifecycleEvent
+                    {
+                        PlayerId = c.PlayerId,
+                        EventType = "PROMOTION_DISCORD_POSTED",
+                        MetadataJson = BuildPromotionPostedMetadata(
+                            c.Id,
+                            c.PlayerName,
+                            msg.Id,
+                            channel.Id,
+                            renderFingerprint,
+                            discordGuess),
+                        Status = "DONE",
+                        CreatedAt = DateTimeOffset.UtcNow
+                    });
+                }
+                else
+                {
+                    // A merge also transfers the lease. It identifies the original
+                    // history even if sync has since removed the candidate entirely.
+                    var ownerId = delivery.PlayerId ?? await db.LifecycleEvents.AsNoTracking()
+                        .Where(x => x.Id == lease.Id).Select(x => x.PlayerId).SingleAsync(ct);
+                    ScheduleChannelMessageDelete(db, ownerId, channel.Id, msg.Id, "PROMOTION_DISCORD_DELETE_SCHEDULED",
+                        new { CandidateId = c.Id, Reason = StalePromotionDelivery }, _cleanupClock.GetUtcNow());
+                }
+                lease.Status = "DONE";
                 await db.SaveChangesAsync(ct);
+                if (tx is not null) await tx.CommitAsync(ct);
+                if (delivery.Current) RecordMessagePatched(msg.Id, renderFingerprint);
             }
             finally
             {
-                lease.Status = "DONE";
-                await db.SaveChangesAsync(ct);
+                // Never retry a failed finalization outside its transaction.
+                if (!sent)
+                {
+                    lease.Status = "DONE";
+                    await db.SaveChangesAsync(ct);
+                }
             }
         }
+    }
+
+    private const string StalePromotionDelivery = "stale-promotion-delivery";
+
+    private static async Task<bool> PromotionPostSlotAvailableAsync(
+        TrackerDbContext db, int playerId, int candidateId, LifecycleEvent? replacing, CancellationToken ct)
+    {
+        // A slow send can outlive a lease. Another poster may already have won
+        // the race to replace a missing card.
+        var rows = await db.LifecycleEvents.AsNoTracking()
+            .Where(x => x.EventType == "PROMOTION_DISCORD_POSTED" && x.PlayerId == playerId)
+            .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id)
+            .ToListAsync(ct);
+        var latest = rows.FirstOrDefault(x =>
+            MetadataIntEquals(x.MetadataJson, "CandidateId", candidateId) && !IsPromotionPostedSupersededByMerge(x));
+        return latest?.Id == replacing?.Id && latest?.MetadataJson == replacing?.MetadataJson;
     }
 
     private async Task OnReadyAsync()
@@ -975,9 +1047,18 @@ public class DiscordPromotionBotWorker(
             return;
         }
 
-        var promotionPostedEvent = action == "approve"
-            ? await FindPromotionPostedEventAsync(db, candidate.PlayerId, candidate.Id, component.Message.Id)
-            : null;
+        // A send may be in flight or awaiting cleanup after a transfer. Its
+        // candidate ID alone must not approve or dismiss the replacement card.
+        var decisionCard = await FindPromotionPostedEventAsync(db, candidate.PlayerId, candidate.Id, component.Message.Id);
+        if ((action is "approve" or "dismiss") &&
+            (decisionCard is null || IsPromotionPostedSupersededByMerge(decisionCard) ||
+             !MetadataUlongEquals(decisionCard.MetadataJson, "DiscordMessageId", component.Message.Id) ||
+             (ExtractUlong(decisionCard.MetadataJson, "ChannelId") is { } channel && channel != component.Channel.Id)))
+        {
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
+            return;
+        }
+        var promotionPostedEvent = action == "approve" ? decisionCard : null;
         if (promotionPostedEvent is not null &&
             (!MetadataStringEquals(promotionPostedEvent.MetadataJson, "PlayerName", player.Username, StringComparison.Ordinal) ||
              !MetadataUlongEquals(promotionPostedEvent.MetadataJson, "ChannelId", component.Channel.Id)))
@@ -1879,6 +1960,11 @@ public class DiscordPromotionBotWorker(
         MessageComponent? components = null)
     {
         var embed = BuildHandledEmbed(component.Message.Embeds.FirstOrDefault(), handledText, action);
+        if (components is null && testHooks?.UpdateComponentMessageAsync is { } update)
+        {
+            await update(component, embed);
+            return;
+        }
         var resolvedComponents = components ?? new ComponentBuilder().Build();
         if (testHooks?.RenderPromotionControls is { } render)
         {
