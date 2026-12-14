@@ -1,4 +1,5 @@
 using System.Globalization;
+using SwedesClanTracker.Core;
 
 namespace SwedesClanTracker.Worker;
 
@@ -35,23 +36,30 @@ public class DiscordBotOptions
             error = $"Set {section.Key}:Token to a non-placeholder bot token on one line.";
             return false;
         }
-        if (!TryReadId(section, nameof(ChannelId), out var channel) || channel == 0)
+        if (!TryReadId(section.GetSection(nameof(ChannelId)), out var channel) || channel == 0)
         {
             error = $"Set {section.Key}:ChannelId to a positive decimal ID.";
             return false;
         }
         // Production supports channel-only posting (no guild commands).
-        if (!TryReadId(section, nameof(GuildId), out var guild) || (!production && guild == 0))
+        if (!TryReadId(section.GetSection(nameof(GuildId)), out var guild) || (!production && guild == 0))
         {
             error = production
                 ? "Set DiscordBot:GuildId to a decimal ID or 0 to skip guild commands."
                 : "Set TemporaryDiscordBot:GuildId to a positive test guild ID.";
             return false;
         }
-        if (!TryReadId(section, nameof(AdminRoleId), out var admin) ||
-            !TryReadId(section, nameof(PetHiscoresChannelId), out var pets))
+        if (!TryReadId(section.GetSection(nameof(AdminRoleId)), out var admin) ||
+            !TryReadId(section.GetSection(nameof(PetHiscoresChannelId)), out var pets))
         {
             error = $"Use decimal IDs or 0 for {section.Key}:AdminRoleId and {section.Key}:PetHiscoresChannelId.";
+            return false;
+        }
+
+        if (!TryReadRankRoles(section.GetSection(nameof(RankRoleIds)), out var roles))
+        {
+            error = $"Use each assignable clan rank at most once in {section.Key}:RankRoleIds, " +
+                    "with unique positive decimal role IDs. Omit the map if unused.";
             return false;
         }
 
@@ -63,17 +71,38 @@ public class DiscordBotOptions
             ChannelId = channel,
             PetHiscoresChannelId = pets,
             AdminRoleId = admin,
-            RankRoleIds = section.GetSection(nameof(RankRoleIds)).Get<Dictionary<string, string>>() ??
-                new(StringComparer.OrdinalIgnoreCase)
+            RankRoleIds = roles
         };
         return true;
     }
 
-    private static bool TryReadId(IConfiguration section, string key, out ulong id)
+    private static bool TryReadRankRoles(IConfigurationSection map, out Dictionary<string, string> roles)
+    {
+        // Inspect every effective key: dictionary binding can silently skip
+        // malformed children and lose evidence of a partially configured map.
+        roles = new(StringComparer.OrdinalIgnoreCase);
+        if (map.Value is not null) return false;
+
+        var ids = new HashSet<ulong>();
+        foreach (var entry in map.GetChildren())
+        {
+            var key = entry.Key.Trim();
+            var rank = RankRules.AssignableClanRanks.FirstOrDefault(
+                name => string.Equals(name, key, StringComparison.OrdinalIgnoreCase));
+            if (rank is null || !TryReadId(entry, out var id) || id == 0 || !ids.Add(id) ||
+                !roles.TryAdd(rank, id.ToString(CultureInfo.InvariantCulture)))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool TryReadId(IConfigurationSection field, out ulong id)
     {
         id = 0;
-        var field = section.GetSection(key);
-        return !field.GetChildren().Any() &&
-               (field.Value is null || ulong.TryParse(field.Value.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out id));
+        if (field.GetChildren().Any()) return false;
+        if (field.Value is not { } raw) return true;
+        var digits = raw.AsSpan().Trim();
+        return !digits.ContainsAnyExceptInRange('0', '9') &&
+               ulong.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out id);
     }
 }

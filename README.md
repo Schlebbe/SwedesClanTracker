@@ -350,6 +350,13 @@ admin role alone no longer enable it.
   channel to `0` to deny admin actions or disable hiscores respectively. Production
   also accepts `GuildId=0` for channel-only posting without guild commands.
   These startup checks do not prove bot access or channel ownership.
+- `RankRoleIds` is optional in either section. Use canonical clan rank names
+  from [the example](deploy/env/discord-profiles.example.json), each with a
+  unique positive decimal role ID. Subsets and empty maps are valid. Remove
+  unused entries from all active sources: .NET merges keys across providers.
+  An invalid enabled configuration leaves Discord offline with one startup
+  warning and reports `Misconfigured` when tracker status is available.
+  Correct it and restart the Worker. Roster sync is independent.
 
 The worker can post actionable embeds for:
 - Promotion candidates (`Approve`, `Dismiss`, `Mark Rename Suspect`)

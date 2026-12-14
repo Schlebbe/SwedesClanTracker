@@ -146,6 +146,91 @@ public sealed class DiscordBotStartupTests
         Assert.Null(error);
     }
 
+    [Theory]
+    [InlineData("Captain", null)]
+    [InlineData("Captain", "")]
+    [InlineData("Captain", "0")]
+    [InlineData("Captain", "+888")]
+    [InlineData("Captain", "888\0")]
+    [InlineData("Captain", "-1")]
+    [InlineData("Captain", "CHANGE_ME")]
+    [InlineData("Captain", "18446744073709551616")]
+    [InlineData("Commander", "00555")] // same ID as Captain
+    [InlineData(" Captain ", "777")]   // same rank after trimming
+    [InlineData("Officer", "777")]
+    [InlineData("Imp", "777")]
+    [InlineData("unknown-private-key", "777")]
+    [InlineData("General:Nested", "777")]
+    [InlineData("Captain:Nested", "777")]
+    public void Invalid_role_rejects_the_whole_map_without_echoing_input(string key, string? value)
+    {
+        var settings = Profile("DiscordBot");
+        settings[$"DiscordBot:RankRoleIds:{key}"] = value;
+        var config = new ConfigurationBuilder().AddInMemoryCollection(settings).Build();
+
+        Assert.False(DiscordBotOptions.TryLoad(config, true, out var options, out var error));
+        Assert.Contains("DiscordBot:RankRoleIds", error);
+        Assert.DoesNotContain("unknown-private-key", error);
+        Assert.DoesNotContain("555", error);
+        Assert.DoesNotContain("fixture-only", error);
+        if (!string.IsNullOrEmpty(value)) Assert.DoesNotContain(value, error);
+        Assert.False(options.Enabled);
+        Assert.Empty(options.RankRoleIds);
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"RankRoleIds\":{}}")]
+    public void Omitted_or_empty_maps_are_valid_for_temporary_bots(string json)
+    {
+        var config = TemporaryProfileWithMap(json);
+        Assert.True(DiscordBotOptions.TryLoad(config, false, out var options, out var error), error);
+        Assert.Empty(options.RankRoleIds);
+    }
+
+    [Theory]
+    [InlineData("{\"RankRoleIds\":\"not-a-map\"}")]
+    [InlineData("{\"RankRoleIds\":[123]}")]
+    [InlineData("{\"RankRoleIds\":{\"General\":null}}")]
+    [InlineData("{\"RankRoleIds\":{\"General\":{}}}")]
+    [InlineData("{\"RankRoleIds\":{\"General\":1,\"Beast\":1}}")]
+    public void Invalid_map_shapes_do_not_turn_into_valid_partial_or_empty_maps(string json)
+    {
+        var config = TemporaryProfileWithMap(json);
+        Assert.False(DiscordBotOptions.TryLoad(config, false, out _, out var error));
+        Assert.Contains("TemporaryDiscordBot:RankRoleIds", error);
+    }
+
+    [Fact]
+    public void All_assignable_ranks_survive_with_case_insensitive_unique_numeric_ids()
+    {
+        var settings = Profile("DiscordBot");
+        settings.Remove("DiscordBot:RankRoleIds:Captain");
+        var ranks = Core.RankRules.AssignableClanRanks;
+        for (var i = 0; i < ranks.Count; i++)
+            settings[$"DiscordBot:RankRoleIds: {ranks[i].ToLowerInvariant()} "] = $" 00{i + 1} ";
+
+        var config = new ConfigurationBuilder().AddInMemoryCollection(settings)
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["DiscordBot:RankRoleIds: captain "] = "18446744073709551615"
+            }).Build();
+        Assert.True(DiscordBotOptions.TryLoad(config, true, out var options, out var error), error);
+        Assert.Equal(ranks.Count, options.RankRoleIds.Count);
+        for (var i = 0; i < ranks.Count; i++)
+            Assert.Equal(ranks[i] == "Captain" ? "18446744073709551615" : (i + 1).ToString(),
+                options.RankRoleIds[ranks[i]]);
+    }
+
+    private static IConfiguration TemporaryProfileWithMap(string json)
+    {
+        var settings = Profile("TemporaryDiscordBot");
+        settings.Remove("TemporaryDiscordBot:RankRoleIds:Captain");
+        using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(
+            $"{{\"TemporaryDiscordBot\":{json}}}"));
+        return new ConfigurationBuilder().AddInMemoryCollection(settings).AddJsonStream(stream).Build();
+    }
+
     private static Dictionary<string, string?> Profile(string name) => new()
     {
         [$"{name}:Enabled"] = "true",
