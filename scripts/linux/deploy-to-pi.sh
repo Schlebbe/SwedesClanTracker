@@ -26,6 +26,9 @@ for path in "$output_root/api" "$output_root/worker" "$output_root/frontend"; do
   fi
 done
 
+# Verify the actual upload, including a reused or separately prepared artifact.
+node "$repo_root/swedesclantracker-frontend/scripts/assert-production-bundle.mjs" "$output_root/frontend"
+
 ssh "${ssh_args[@]}" "$target" "rm -rf '$remote_upload' && mkdir -p '$remote_upload/api' '$remote_upload/worker' '$remote_upload/frontend'"
 rsync -az --delete -e "$rsync_ssh" "$output_root/api/" "$target:$remote_upload/api/"
 rsync -az --delete -e "$rsync_ssh" "$output_root/worker/" "$target:$remote_upload/worker/"

@@ -17,28 +17,7 @@ param(
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "pi-common.ps1")
 
-function Invoke-CheckedCommand {
-    param(
-        [Parameter(Mandatory = $true)][string]$FilePath,
-        [Parameter(Mandatory = $true)][string[]]$Arguments,
-        [string]$WorkingDirectory = ""
-    )
-
-    if (-not [string]::IsNullOrWhiteSpace($WorkingDirectory)) {
-        Push-Location $WorkingDirectory
-    }
-    try {
-        & $FilePath @Arguments
-        if ($LASTEXITCODE -ne 0) {
-            throw "Command failed: $FilePath $($Arguments -join ' ')"
-        }
-    }
-    finally {
-        if (-not [string]::IsNullOrWhiteSpace($WorkingDirectory)) {
-            Pop-Location
-        }
-    }
-}
+. (Join-Path $PSScriptRoot "publish-common.ps1")
 
 function Assert-DeploymentOutputPath {
     param(
@@ -93,6 +72,7 @@ try {
 
         $publishOutputs = @($apiOut, $workerOut)
         if (-not $BackendOnly) {
+            Build-FrontendBundle -Directory $frontendDir
             $publishOutputs += $frontendOut
         }
         foreach ($publishOutput in $publishOutputs) {
@@ -108,14 +88,6 @@ try {
         Invoke-CheckedCommand -FilePath "dotnet" -Arguments @("publish", $workerProject, "--configuration", $Configuration, "--runtime", $Runtime, "--self-contained", "false", "--output", $workerOut)
 
         if (-not $BackendOnly) {
-            if (Test-Path -LiteralPath (Join-Path $frontendDir "package-lock.json")) {
-                Invoke-CheckedCommand -FilePath "npm" -Arguments @("ci") -WorkingDirectory $frontendDir
-            }
-            else {
-                Invoke-CheckedCommand -FilePath "npm" -Arguments @("install") -WorkingDirectory $frontendDir
-            }
-            Invoke-CheckedCommand -FilePath "npm" -Arguments @("run", "build") -WorkingDirectory $frontendDir
-
             Copy-Item -Path (Join-Path $frontendDir "dist\*") -Destination $frontendOut -Recurse -Force
         }
         $publishDetails = if ($BackendOnly) { "API and Worker artifacts prepared in $outputRoot; frontend was left untouched." } else { "API, Worker, and frontend artifacts prepared in $outputRoot." }
@@ -137,6 +109,8 @@ try {
             throw "Missing deployment artifact directory: $path"
         }
     }
+
+    if (-not $BackendOnly) { Assert-FrontendBundle -Directory $frontendDirOut }
 
     $stoppedCheckFunction = @'
 check_services_stopped() {

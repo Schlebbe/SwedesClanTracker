@@ -264,7 +264,17 @@ function New-TestFixture {
     Write-Utf8NoBom -Path (Join-Path $root "SwedesClanTracker.Api\SwedesClanTracker.Api.csproj") -Content "mock"
     Write-Utf8NoBom -Path (Join-Path $root "SwedesClanTracker.Worker\SwedesClanTracker.Worker.csproj") -Content "mock"
     Write-Utf8NoBom -Path (Join-Path $root "swedesclantracker-frontend\package-lock.json") -Content "{}"
-    Write-Utf8NoBom -Path (Join-Path $root "swedesclantracker-frontend\dist\index.html") -Content "mock frontend"
+    Copy-Item -LiteralPath (Join-Path $script:RepoRoot "scripts\windows\pi\deploy-pi-frontend.ps1") -Destination $pi
+    Copy-Item -LiteralPath (Join-Path $script:RepoRoot "scripts\windows\pi\publish-common.ps1") -Destination $pi
+    $verifier = "swedesclantracker-frontend\scripts\assert-production-bundle.mjs"
+    New-Item -ItemType Directory -Force -Path (Join-Path $root "swedesclantracker-frontend\scripts") | Out-Null
+    Copy-Item -LiteralPath (Join-Path $script:RepoRoot $verifier) -Destination (Join-Path $root $verifier)
+    foreach ($bundle in "swedesclantracker-frontend\dist", "deploy\pi\frontend") {
+        $base = Join-Path $root $bundle
+        New-Item -ItemType Directory -Force -Path (Join-Path $base "assets") | Out-Null
+        Write-Utf8NoBom -Path (Join-Path $base "index.html") -Content "mock frontend"
+        Write-Utf8NoBom -Path (Join-Path $base "assets\index-AbCd1234.js") -Content 'fetch("/api/status")'
+    }
 
     $existingEnv = @(
         "# preserved comment",
@@ -449,6 +459,40 @@ Invoke-Case "default deployment publishes all and verifies health" {
         Assert-True -Condition (@($external | Where-Object { $_ -match "EXTERNAL\|npm\|run build" }).Count -eq 1) -Message "Default deployment must build frontend"
     }
     finally { Remove-TestFixture $fixture }
+}
+
+foreach ($entry in "stack", "frontend") {
+    foreach ($useExisting in $false, $true) {
+        Invoke-Case "Reject development artifacts before publishing $entry (prebuilt=$useExisting)" {
+            $fixture = New-TestFixture
+            try {
+                $options = @(
+                    "-HostOrIp", "mock-pi", "-User", "mock-user", "-KeyPath", $fixture.Key, "-KnownHostsPath", $fixture.KnownHosts,
+                    "-RepoRoot", $fixture.Root, "-NoPause", "-SkipVerify", "-Confirm:$false"
+                )
+                $staged = Join-Path $fixture.DeployOutput "frontend"
+                if ($useExisting) {
+                    $options += if ($entry -eq "stack") { "-SkipPublish" } else { "-SkipBuild" }
+                    Write-Utf8NoBom -Path (Join-Path $staged "index.html") -Content "operator-console-gate3-fixture"
+                }
+                else {
+                    $chunks = Join-Path $fixture.Root "swedesclantracker-frontend\dist\assets\chunks"
+                    New-Item -ItemType Directory -Path $chunks | Out-Null
+                    Write-Utf8NoBom -Path (Join-Path $chunks "page-AbCd1234.js") -Content "https://sct-dev-proxy.invalid:5166"
+                }
+                $result = Invoke-IsolatedScript -Fixture $fixture -RelativeScript "scripts\windows\pi\deploy-pi-$entry.ps1" -Arguments $options
+                Assert-Equal -Actual $result.ExitCode -Expected 1 -Message "Bad bundle accepted"
+                Assert-Contains -Value ($result.StdOut + $result.StdErr) -Needle "Production bundle" -Message "Verifier not reached"
+                Assert-Equal -Actual @(Read-TestCalls $fixture | Where-Object Kind -ne "result").Count -Expected 0 -Message "Remote call made for an invalid artifact"
+                if (-not $useExisting) {
+                    Assert-Equal -Actual (Get-Content -Raw (Join-Path $staged "index.html")) -Expected "mock frontend" -Message "Previous output replaced"
+                    Assert-True -Condition (-not (Test-Path (Join-Path $staged "assets\chunks"))) -Message "Rejected files copied"
+                    Assert-Equal -Actual @(Read-ExternalLog $fixture | Where-Object { $_ -match "dotnet" }).Count -Expected 0 -Message "Backend published before verification"
+                }
+            }
+            finally { Remove-TestFixture $fixture }
+        }
+    }
 }
 
 Invoke-Case "BackendOnly skips frontend while retaining restart" {

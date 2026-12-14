@@ -53,6 +53,10 @@ try {
     foreach ($artifact in 'api', 'worker', 'frontend') {
         New-Item -ItemType Directory -Force -Path (Join-Path $root "deploy/pi/$artifact") | Out-Null
     }
+    $bundle = Join-Path $root 'deploy/pi/frontend'
+    New-Item -ItemType Directory -Path (Join-Path $bundle 'assets') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $bundle 'index.html'), 'fixture')
+    [IO.File]::WriteAllText((Join-Path $bundle 'assets/index-AbCd1234.js'), 'fetch("/api/status")')
     foreach ($name in 'control-pi-api', 'control-pi-worker') {
         $stop = @{ Action = 'stop'; Confirm = $false }
         Test-Entry ok $name $stop 0
@@ -77,9 +81,11 @@ try {
     Test-Entry bad-http verify-pi-stack @{} 1
     Test-Entry worker-inactive verify-pi-stack @{} 1
 } finally {
-    # Only the single generated payload and empty fixture directories.
+    foreach ($file in 'index.html', 'assets/index-AbCd1234.js') {
+        [IO.File]::Delete((Join-Path $root "deploy/pi/frontend/$file"))
+    }
     if (Test-Path -LiteralPath $scriptFile) { [IO.File]::Delete($scriptFile) }
-    foreach ($leaf in 'deploy/pi/api', 'deploy/pi/worker', 'deploy/pi/frontend', 'deploy/pi', 'deploy', '.') {
+    foreach ($leaf in 'deploy/pi/api', 'deploy/pi/worker', 'deploy/pi/frontend/assets', 'deploy/pi/frontend', 'deploy/pi', 'deploy', '.') {
         $dir = Join-Path $root $leaf
         if (Test-Path -LiteralPath $dir) { [IO.Directory]::Delete([IO.Path]::GetFullPath($dir)) }
     }

@@ -57,6 +57,9 @@ hostname() { echo mock; }
 whoami() { echo fixture; }
 head() { local line; while IFS= read -r line; do echo "$line"; done; }
 dirname() { echo "${1%/*}"; }
+# This harness isolates the remote commands. bundle-regression.sh exercises
+# the real local verifier before any remote command can run.
+node() { [[ $1 == */scripts/assert-production-bundle.mjs && $2 == "$OUTPUT_ROOT/frontend" ]]; }
 rsync() { :; }
 ssh() (
   # Only run synthetic commands. Never execute the upload-preparation rm/mkdir.

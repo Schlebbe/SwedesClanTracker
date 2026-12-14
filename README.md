@@ -131,6 +131,19 @@ prove that Worker loaded it. Inspect the file with `get-pi-discord-profile.ps1`,
 then deliberately run `scripts/windows/pi/control-pi-worker.ps1 -Action restart`
 when ready. Use `-WhatIf` to preview changes without remote side effects.
 
+Frontend publishing and uploads require Node.js on the **workstation**, including
+`-SkipBuild` and `-SkipPublish` paths. `-BackendOnly` skips frontend checks.
+The wrappers check the Vite output before replacing release files and check
+the upload directory before any SSH step. `-SkipVerify` only skips remote
+verification. Run `npm run verify:bundle` in the frontend to check `dist`.
+The recursive check looks for known fixture/proxy markers, not arbitrary
+private URLs or secrets. The synthetic Vite regression runs from the repo
+root after `npm ci` in the frontend:
+
+```text
+node --test scripts/tests/frontend-bundle-regression.mjs
+```
+
 Run the isolated Pi regressions without accessing a Pi (on Windows put Git for Windows `bash.exe` and `awk.exe` on PATH):
 
 ```powershell
@@ -141,6 +154,7 @@ pwsh -NoProfile -File scripts/windows/pi/tests/discord-staging-regression.ps1
 ```
 
 ```bash
+bash scripts/linux/tests/bundle-regression.sh
 bash scripts/linux/tests/wrapper-regression.sh
 bash scripts/linux/tests/backup-regression.sh
 ```
