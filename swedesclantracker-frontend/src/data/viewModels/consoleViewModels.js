@@ -57,6 +57,8 @@ export function mapActivityToViewModel(data) {
   return {
     serverTime: data?.serverTime ?? null,
     totalCount: data?.totalCount ?? 0,
+    windowSize: data?.windowSize ?? 0,
+    hasEarlierEvents: data?.hasEarlierEvents === true,
     eventTypes: Array.isArray(data?.eventTypes) ? data.eventTypes : [],
     statuses: Array.isArray(data?.statuses) ? data.statuses : [],
     items: Array.isArray(data?.items) ? data.items : [],

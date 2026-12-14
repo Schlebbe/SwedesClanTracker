@@ -1,4 +1,3 @@
-import { useState } from "react";
 import { IconGlyph } from "../components/osrs/IconGlyph";
 import { ConsoleLink, EmptyState, ErrorState, Panel, PageFrame, State, StaleNotice, TimeStamp } from "../components/console/Primitives";
 import { humanize, mapActivityToViewModel } from "../data/viewModels/consoleViewModels";
@@ -30,7 +29,7 @@ function activityRequestQuery(routeQuery) {
 
 export function ConsoleActivitySurface({ route, onNavigate }) {
   const queryString = activityRequestQuery(route.query);
-  const [player, setPlayer] = useState(route.query.get("player") ?? "");
+  const player = route.query.get("player") ?? "";
   const request = useConsoleRequest(`activity:${queryString}`, (signal) => fetchConsoleActivity(queryString, { signal }));
   const data = mapActivityToViewModel(request.data);
 
@@ -46,8 +45,8 @@ export function ConsoleActivitySurface({ route, onNavigate }) {
   return <PageFrame eyebrow="Activity log" title="Activity" description="Dates include the entire selected day in your local time." actions={<ConsoleLink href="/" onNavigate={onNavigate} className="outline-link"><IconGlyph name="dashboard" size={15} />Overview</ConsoleLink>}>
     {request.stale ? <StaleNotice /> : null}
     <Panel className="filter-panel" title="Activity filters" eyebrow="No audit fields are invented" icon="filter">
-      <form className="filter-form activity-filter-form" onSubmit={(event) => { event.preventDefault(); updateQuery({ player, page: undefined }); }}>
-        <label className="field field-search"><span>Player or PlayerId</span><div className="input-with-icon"><IconGlyph name="search" size={16} /><input value={player} onChange={(event) => setPlayer(event.target.value)} placeholder="RSN or numeric ID…" /></div></label>
+      <form className="filter-form activity-filter-form" onSubmit={(event) => { event.preventDefault(); updateQuery({ player: new FormData(event.currentTarget).get("player"), page: undefined }); }}>
+        <label className="field field-search"><span>Player or PlayerId</span><div className="input-with-icon"><IconGlyph name="search" size={16} /><input key={player} name="player" defaultValue={player} placeholder="RSN or numeric ID…" /></div></label>
         <label className="field"><span>Event type</span><select value={route.query.get("eventType") ?? ""} onChange={(event) => updateQuery({ eventType: event.target.value })}><option value="">All event types</option>{data.eventTypes.map((eventType) => <option value={eventType} key={eventType}>{humanize(eventType)}</option>)}</select></label>
         <label className="field"><span>Status</span><select value={route.query.get("status") ?? ""} onChange={(event) => updateQuery({ status: event.target.value })}><option value="">All statuses</option>{data.statuses.map((status) => <option value={status} key={status}>{humanize(status)}</option>)}</select></label>
         <label className="field"><span>From</span><input type="date" value={route.query.get("from") ?? ""} onChange={(event) => updateQuery({ from: event.target.value })} /></label>
@@ -57,7 +56,14 @@ export function ConsoleActivitySurface({ route, onNavigate }) {
     </Panel>
     {request.loading && !request.data ? <Panel title="Activity"><div className="table-state"><span className="loading-mark" />Loading lifecycle events…</div></Panel> : null}
     {request.error && !request.data ? <ErrorState error={request.error} onRetry={() => window.location.reload()} /> : null}
-    {request.data && !request.error ? <Panel title="Lifecycle events" eyebrow={`${data.totalCount} returned events`} icon="history">{data.items.length ? <div className="activity-list">{data.items.map((item) => <ActivityRow key={item.eventId} item={item} onNavigate={onNavigate} />)}</div> : <EmptyState title="No matching activity" detail="No lifecycle events match the current filters." icon="search" />}</Panel> : null}
+    {request.data ? <Panel title="Lifecycle events" eyebrow={`${data.totalCount} returned events`} icon="history">
+      {data.hasEarlierEvents ? <p className="panel-footnote">Only the latest {data.windowSize} events for these dates, event type and status were searched. Choose an earlier date range to check older events.</p> : null}
+      {data.items.length
+        ? <div className="activity-list">{data.items.map((item) => <ActivityRow key={item.eventId} item={item} onNavigate={onNavigate} />)}</div>
+        : data.hasEarlierEvents
+          ? <EmptyState title="No matches in this window" detail="Older events may still match your filters." icon="search" />
+          : <EmptyState title="No matching activity" detail="No lifecycle events match the current filters." icon="search" />}
+    </Panel> : null}
   </PageFrame>;
 }
 

@@ -215,7 +215,12 @@ public sealed record ConsoleActivityResponse(
     int TotalCount,
     IReadOnlyList<string> EventTypes,
     IReadOnlyList<string> Statuses,
-    IReadOnlyList<ConsoleActivityEventResponse> Items);
+    IReadOnlyList<ConsoleActivityEventResponse> Items)
+{
+    // Number checked before the in-memory player/source/correlation filters, not a match count.
+    public int WindowSize { get; init; }
+    public bool HasEarlierEvents { get; init; }
+}
 
 public sealed record ConsoleActivityEventResponse(
     string EventId,

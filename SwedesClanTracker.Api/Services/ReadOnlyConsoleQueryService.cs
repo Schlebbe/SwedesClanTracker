@@ -13,6 +13,7 @@ namespace SwedesClanTracker.Api.Services;
 /// </summary>
 public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfiguration configuration)
 {
+    private const int MaxActivityWindow = 300;
     private static readonly string[] ReviewEventTypes =
     [
         "TEMPLE_MISSING_ACTION_REQUIRED",
@@ -46,7 +47,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             .ToArray();
 
         var attention = await BuildAttentionAsync(cases, now, ct);
-        var recentChanges = await GetRecentChangesAsync(now, 8, ct);
+        var recentChanges = await GetRecentChangesAsync(8, ct);
         return new ConsoleOverviewResponse(now, health, openWork, attention, recentChanges);
     }
 
@@ -351,7 +352,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         DateTimeOffset? before = null)
     {
         var now = DateTimeOffset.UtcNow;
-        take = Math.Clamp(take <= 0 ? 100 : take, 1, 300);
+        take = Math.Clamp(take <= 0 ? 100 : take, 1, MaxActivityWindow);
         var query = db.LifecycleEvents.AsNoTracking().Where(x => x.EventType != AppStatusConstants.EventType);
         if (!string.IsNullOrWhiteSpace(eventType)) query = query.Where(x => x.EventType == eventType.Trim());
         if (!string.IsNullOrWhiteSpace(status)) query = query.Where(x => x.Status == status.Trim());
@@ -364,21 +365,13 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         var events = await query
             .OrderByDescending(x => x.CreatedAt)
             .ThenByDescending(x => x.Id)
-            .Take(take)
+            .Take(take + 1)
             .ToListAsync(ct);
 
-        var playerIds = events.Select(x => x.PlayerId).Distinct().ToArray();
-        var players = await db.Players
-            .AsNoTracking()
-            .Where(x => playerIds.Contains(x.Id))
-            .ToDictionaryAsync(x => x.Id, ct);
-        var candidates = await GetPromotionCandidatesAsync(events, ct);
-
-        var projected = events
-            .Select(x => ToActivityEvent(
-                x,
-                players.TryGetValue(x.PlayerId, out var player) ? player.Username : null,
-                candidates.TryGetValue(GetCandidateId(ReadMetadata(x.MetadataJson)) ?? 0, out var candidate) ? candidate : null))
+        var hasEarlierEvents = events.Count > take;
+        if (hasEarlierEvents) events.RemoveAt(take);
+        var activity = await ProjectActivityAsync(events, to.HasValue || before.HasValue, ct);
+        var projected = activity
             .Where(x => string.IsNullOrWhiteSpace(source) || string.Equals(x.Source, source.Trim(), StringComparison.OrdinalIgnoreCase))
             .Where(x => string.IsNullOrWhiteSpace(correlationId) || string.Equals(x.CorrelationId, correlationId.Trim(), StringComparison.OrdinalIgnoreCase))
             .Where(x => string.IsNullOrWhiteSpace(player) ||
@@ -401,7 +394,11 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             .OrderBy(x => x)
             .ToListAsync(ct);
 
-        return new ConsoleActivityResponse(now, projected.Length, eventTypes, statuses, projected);
+        return new ConsoleActivityResponse(now, projected.Length, eventTypes, statuses, projected)
+        {
+            WindowSize = events.Count,
+            HasEarlierEvents = hasEarlierEvents
+        };
     }
 
     public async Task<ConsoleSystemResponse> GetSystemAsync(CancellationToken ct)
@@ -556,25 +553,17 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         ];
     }
 
-    private async Task<IReadOnlyList<ConsoleRecentChangeResponse>> GetRecentChangesAsync(DateTimeOffset now, int take, CancellationToken ct)
+    private async Task<IReadOnlyList<ConsoleRecentChangeResponse>> GetRecentChangesAsync(int take, CancellationToken ct)
     {
         var events = await db.LifecycleEvents
             .AsNoTracking()
             .Where(x => x.EventType != AppStatusConstants.EventType)
             .OrderByDescending(x => x.CreatedAt)
             .ThenByDescending(x => x.Id)
-            .Take(100)
-            .ToListAsync(ct);
-        var playerIds = events.Select(x => x.PlayerId).Distinct().ToArray();
-        var players = await db.Players.AsNoTracking().Where(x => playerIds.Contains(x.Id)).ToDictionaryAsync(x => x.Id, ct);
-        var candidates = await GetPromotionCandidatesAsync(events, ct);
-        return events
-            .Select(x => ToActivityEvent(
-                x,
-                players.TryGetValue(x.PlayerId, out var player) ? player.Username : null,
-                candidates.TryGetValue(GetCandidateId(ReadMetadata(x.MetadataJson)) ?? 0, out var candidate) ? candidate : null))
-            .OrderByDescending(x => x.OccurredAt)
             .Take(take)
+            .ToListAsync(ct);
+        var activity = await ProjectActivityAsync(events, false, ct);
+        return activity
             .Select(x => new ConsoleRecentChangeResponse(
                 x.EventId,
                 x.EventType,
@@ -618,14 +607,9 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             result.Add(CreatePromotionCase(candidate, now));
         }
 
-        foreach (var group in events.GroupBy(x => x.EventType, StringComparer.OrdinalIgnoreCase))
+        foreach (var eventRow in CurrentReviewEvents(events))
         {
-            if (group.Key == "NEW_PLAYER") continue;
-            foreach (var lifecycle in group.GroupBy(x => ResolveSubjectKey(x, byId)))
-            {
-                var eventRow = lifecycle.OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id).First();
-                result.Add(CreateLifecycleCase(eventRow, byId, byUsername, openMergeReferences, now));
-            }
+            result.Add(CreateLifecycleCase(eventRow, byId, byUsername, openMergeReferences, now));
         }
 
         foreach (var player in players.Where(x => x.Status == PlayerStatus.NEW_PENDING_REVIEW))
@@ -982,11 +966,51 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             .ToDictionaryAsync(x => x.Id, ct);
     }
 
-    private static ConsoleActivityEventResponse ToActivityEvent(LifecycleEvent lifecycle, string? username, PromotionCandidateActivityInfo? candidate)
+    // All callers order by CreatedAt DESC, Id DESC. Review detail only exposes
+    // the latest OPEN row for each (type, subject), not every historical signal.
+    private static IEnumerable<LifecycleEvent> CurrentReviewEvents(IEnumerable<LifecycleEvent> newestFirst) =>
+        newestFirst.Where(x => x.Status == "OPEN" && ReviewEventTypes.Contains(x.EventType))
+            .GroupBy(x => x.EventType)
+            .SelectMany(group => group.DistinctBy(ResolveSubjectKey));
+
+    private async Task<ConsoleActivityEventResponse[]> ProjectActivityAsync(
+        List<LifecycleEvent> events, bool hasUpperBound, CancellationToken ct)
+    {
+        var playerIds = events.Select(x => x.PlayerId).Distinct().ToArray();
+        var players = await db.Players.AsNoTracking().Where(x => playerIds.Contains(x.Id)).ToDictionaryAsync(x => x.Id, ct);
+        var candidates = await GetPromotionCandidatesAsync(events, ct);
+
+        // Only a date ceiling can exclude newer members of the same (type, subject)
+        // group. Look ahead in that case, still bounded. Omit links we can't prove.
+        var reviews = CurrentReviewEvents(events).ToArray();
+        if (hasUpperBound && reviews.Length > 0)
+        {
+            var oldest = reviews.Min(x => x.CreatedAt);
+            var types = reviews.Select(x => x.EventType).Distinct().ToArray();
+            var latest = await db.LifecycleEvents.AsNoTracking()
+                .Where(x => x.Status == "OPEN" && types.Contains(x.EventType) && x.CreatedAt >= oldest &&
+                    (x.EventType == "WOM_ONLY_ACTION_REQUIRED" || playerIds.Contains(x.PlayerId)))
+                .OrderByDescending(x => x.CreatedAt)
+                .ThenByDescending(x => x.Id)
+                .Take(MaxActivityWindow)
+                .ToListAsync(ct);
+            reviews = CurrentReviewEvents(latest).ToArray();
+        }
+
+        var liveIds = reviews.Select(x => x.Id).ToHashSet();
+        return events.Select(x => ToActivityEvent(
+            x,
+            players.TryGetValue(x.PlayerId, out var player) ? player.Username : null,
+            candidates.TryGetValue(GetCandidateId(ReadMetadata(x.MetadataJson)) ?? 0, out var candidate) ? candidate : null,
+            liveIds.Contains(x.Id))).ToArray();
+    }
+
+    private static ConsoleActivityEventResponse ToActivityEvent(
+        LifecycleEvent lifecycle, string? username, PromotionCandidateActivityInfo? candidate, bool hasLiveCase)
     {
         var metadata = ReadMetadata(lifecycle.MetadataJson);
         var family = FamilyForEvent(lifecycle.EventType);
-        var caseId = family is "unknown" ? null : CaseIdForEvent(lifecycle, family);
+        var caseId = hasLiveCase ? CaseIdForEvent(lifecycle, family) : null;
         var actor = Pick(metadata, "HandledBy", "RequestedBy", "User", "IgnoredBy");
         var observation = ObservationForEvent(lifecycle.EventType, username, metadata, candidate);
         var evidence = new List<ConsoleEvidenceResponse>
@@ -1010,16 +1034,14 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
             actor);
     }
 
-    private static string? ResolveSubjectKey(LifecycleEvent lifecycle, IReadOnlyDictionary<int, Player> byId)
+    private static string ResolveSubjectKey(LifecycleEvent lifecycle)
     {
-        var metadata = ReadMetadata(lifecycle.MetadataJson);
         if (lifecycle.EventType == "WOM_ONLY_ACTION_REQUIRED")
         {
+            var metadata = ReadMetadata(lifecycle.MetadataJson);
             return UsernameRules.NormalizeUsername(Pick(metadata, "Username", "Player") ?? $"anchor:{lifecycle.PlayerId}");
         }
-        return byId.TryGetValue(lifecycle.PlayerId, out var player)
-            ? $"player:{player.Id}"
-            : $"anchor:{lifecycle.PlayerId}";
+        return $"player:{lifecycle.PlayerId}";
     }
 
     private static string FamilyForEvent(string eventType) => eventType switch
@@ -1065,12 +1087,12 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         {
             "NEW_PLAYER" => $"{subject} was recorded as a new player.",
             "MISSING_IN_ROSTER" => $"{subject} was observed missing from a roster source.",
-            "TEMPLE_MISSING_ACTION_REQUIRED" => $"Temple membership review signal is open for {subject}.",
-            "WOM_MISSING_ACTION_REQUIRED" => $"Wise Old Man membership review signal is open for {subject}.",
+            "TEMPLE_MISSING_ACTION_REQUIRED" => $"Temple membership review signal was recorded for {subject}.",
+            "WOM_MISSING_ACTION_REQUIRED" => $"Wise Old Man membership review signal was recorded for {subject}.",
             "WOM_ONLY_ACTION_REQUIRED" => $"{subject} was observed in Wise Old Man data without a tracker record.",
-            "MERGE_ACTION_REQUIRED" => $"Rename/merge review signal is open for {subject}.",
-            "TEMPLE_NAME_CHANGE_REQUIRED" => $"Temple name-change follow-up is open for {subject}.",
-            "WOM_RANK_MISMATCH_REQUIRED" => $"Rank mismatch observation is open for {subject}.",
+            "MERGE_ACTION_REQUIRED" => $"Rename/merge review signal was recorded for {subject}.",
+            "TEMPLE_NAME_CHANGE_REQUIRED" => $"Temple name-change follow-up was recorded for {subject}.",
+            "WOM_RANK_MISMATCH_REQUIRED" => $"Rank mismatch observation was recorded for {subject}.",
             "MERGE_ACTION_APPLIED" => $"{actorText} resolved the rename: {previousName ?? "previous name unavailable"} -> {newName} ({action}).",
             "TEMPLE_NAME_CHANGE_ACTION_APPLIED" => $"{actorText} handled the Temple name change for {subject}: {previousName ?? "previous name unavailable"} -> {newName} ({action}).",
             "PROMOTION_DISCORD_ACTION_APPLIED" => $"{actorText} selected promotion action {action} for {subject}{FormatRankTransition(oldRank, newRank)}.",

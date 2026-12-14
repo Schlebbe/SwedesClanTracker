@@ -40,3 +40,29 @@ it("leaves explicit inclusive timestamps unchanged", async () => {
   await screen.findByText("No matching activity");
   expect(fetch.mock.calls[0][0]).toBe(`/api/app/console/activity?${query}`);
 });
+
+it("distinguishes no matches in the scanned window from no matching history", async () => {
+  fetch.mockResolvedValueOnce(Response.json({ items: [], totalCount: 0, windowSize: 100, hasEarlierEvents: true }));
+  renderActivity("player=Old&eventType=NEW_PLAYER");
+  expect(await screen.findByText(/latest 100 events/i)).toBeVisible();
+  expect(screen.getByText("No matches in this window")).toBeVisible();
+  expect(screen.queryByText("No lifecycle events match the current filters.")).not.toBeInTheDocument();
+});
+
+it("resets the submitted player field on Back and shows only matching stale data", async () => {
+  const onNavigate = vi.fn();
+  const view = renderActivity("player=First", onNavigate);
+  await screen.findByText("No matching activity");
+  const field = screen.getByRole("textbox");
+  fireEvent.change(field, { target: { value: "Edited" } });
+  fireEvent.click(screen.getByRole("button", { name: "Apply activity filters" }));
+  expect(onNavigate).toHaveBeenCalledWith("/activity?player=Edited");
+  view.rerender(<ConsoleActivitySurface route={{ query: new URLSearchParams("player=Second") }} onNavigate={vi.fn()} />);
+  await screen.findByText("No matching activity");
+  expect(screen.getByRole("textbox")).toHaveValue("Second");
+  fetch.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+  view.rerender(<ConsoleActivitySurface route={{ query: new URLSearchParams("player=First") }} onNavigate={vi.fn()} />);
+  expect(await screen.findByText(/Showing cached data/)).toBeVisible();
+  expect(screen.getByText("No matching activity")).toBeVisible();
+  expect(screen.getByRole("textbox")).toHaveValue("First");
+});
