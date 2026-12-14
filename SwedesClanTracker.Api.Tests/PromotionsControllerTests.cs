@@ -70,6 +70,42 @@ public sealed class PromotionsControllerTests
         await AssertOnlyHigherApprovedAsync(db, player.Id, lower.Id, higher.Id);
     }
 
+    [Theory]
+    [InlineData(12, 8, true)]
+    [InlineData(12, 12, true)]
+    [InlineData(8, 12, true)]
+    [InlineData(12, null, true)]
+    [InlineData(8, null, false)]
+    [InlineData(8, 9, false)]
+    [InlineData(15, 12, false)] // The current target would be General, not Captain.
+    public async Task Approval_uses_the_effective_pet_count_after_a_manual_edit(int stored, int? manual, bool qualifies)
+    {
+        await using var db = CreateDbContext();
+        var (promotions, player, _, captain, wom) = await SeedCompetingPromotionsAsync(db, higherFirst: true);
+        player.StoredPetCount = stored;
+        player.ManualPetOverride = 13;
+        var accepted = player.Snapshots.Single();
+        accepted.Ehb = 0; // Only pets can qualify this player for Captain.
+        accepted.PetCount = 13;
+        await db.SaveChangesAsync();
+
+        var tracker = new TrackerController(db, new TrackerSyncService(db, new RunSyncContractTests.Rosters(), wom));
+        Assert.IsType<OkResult>(await tracker.SetManualPets(player.Id, new SetManualPetRequest(manual), default));
+        db.ChangeTracker.Clear();
+        var result = Assert.IsAssignableFrom<ObjectResult>(await promotions.Approve(captain.Id, default));
+
+        Assert.Equal(qualifies ? 200 : 409, result.StatusCode);
+        Assert.Equal(qualifies ? 1 : 0, wom.Reads);
+        if (qualifies) Assert.Equal("Captain", Assert.Single(wom.Updates));
+        else Assert.Empty(wom.Updates);
+        db.ChangeTracker.Clear();
+        var current = await db.Players.SingleAsync();
+        Assert.Equal(qualifies ? "Captain" : "Brassican", current.CurrentRank);
+        Assert.Equal(stored, current.StoredPetCount);
+        Assert.Equal(manual, current.ManualPetOverride);
+        Assert.Equal(13, (await db.PlayerSnapshots.SingleAsync()).PetCount);
+    }
+
     [Fact]
     public async Task Higher_approval_then_older_card_and_late_dismissal_cannot_rewrite_standing_or_audit()
     {

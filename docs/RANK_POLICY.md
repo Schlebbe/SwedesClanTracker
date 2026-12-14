@@ -123,8 +123,10 @@ can replace a legacy standing; this is not automatic eligibility scoring.
 
 ## Pet counts and transfers: current behavior
 
-These are observations about the existing workflows, not a decision to
-standardize them on one precedence rule:
+Current eligibility, promotion approval and Discord's current pet displays use
+the higher of `StoredPetCount` and `ManualPetOverride` (when set). A lower
+override cannot hide pets already recorded from Temple. Clearing the override
+restores the stored count; neither approval nor clearing rewrites history.
 
 - Sync raises `StoredPetCount` only for a higher provider count. HTTP 402
   from the pets endpoint supplies no new value. The manual override wins
@@ -136,9 +138,9 @@ standardize them on one precedence rule:
   the override. The [legacy API](../SwedesClanTracker.Api/Controllers/TrackerController.cs)
   `POST /api/players/{id}/manual-pets` sets or clears the override without
   recalculating eligibility.
-- Until sync, a lower override can affect approval
-  (`ManualPetOverride ?? StoredPetCount`) while Discord pet hiscores still
-  show the larger count. Do not infer eligibility from that leaderboard.
+- Approval rechecks the exact proposed rank from the latest accepted snapshot
+  with the current effective pet count. A change to a different eligible rank
+  still requires a new proposal.
 - A [rename merge](../SwedesClanTracker.Core/MergeReviewService.cs) keeps
   the previous identity's standing, the greater stored count and the higher
   eligibility. A non-null override on the new identity replaces the old

@@ -137,6 +137,10 @@ public static class RankRules
 
     public static string ToWomRoleValue(string rank) => NormalizeRankName(rank).ToLowerInvariant().Replace(' ', '_');
 
+    // A manual count can raise eligibility between accepted Temple syncs, never lower the stored count.
+    public static int EffectivePetCount(int storedPetCount, int? manualPetOverride) =>
+        Math.Max(storedPetCount, manualPetOverride ?? storedPetCount);
+
     public static int RankOrder(string rank)
     {
         var normalized = NormalizeRankName(rank);

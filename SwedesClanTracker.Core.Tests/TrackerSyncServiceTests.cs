@@ -874,6 +874,36 @@ public class TrackerSyncServiceTests
         }
     }
 
+    [Theory]
+    [InlineData(null, 9, 12, 12)]
+    [InlineData(7, 9, 12, 12)]
+    [InlineData(11, 11, 12, 12)]
+    [InlineData(12, 12, null, 12)]
+    [InlineData(13, 13, null, 13)]
+    public async Task Accepted_sync_clears_the_manual_pet_floor_when_Temple_catches_up(
+        int? reported, int stored, int? manual, int effective)
+    {
+        await using var db = CreateDbContext();
+        var player = new Player
+        {
+            Username = "Synthetic", Status = PlayerStatus.ACTIVE, StoredPetCount = 9, ManualPetOverride = 12
+        };
+        db.Add(player);
+        await db.SaveChangesAsync();
+        var sync = new TrackerSyncService(db,
+            new FakeTempleClient([], new PlayerStatsDto(2100, 0, 0, 0), reported),
+            new FakeWiseOldManClient(new Dictionary<string, string> { [player.Username] = "Brassican" }));
+
+        await sync.ProcessPlayerAsync(player.Id, default);
+
+        db.ChangeTracker.Clear();
+        var saved = await db.Players.SingleAsync();
+        Assert.Equal(stored, saved.StoredPetCount);
+        Assert.Equal(manual, saved.ManualPetOverride);
+        Assert.Equal("Captain", saved.EligibleRank);
+        Assert.Equal(effective, (await db.PlayerSnapshots.SingleAsync()).PetCount);
+    }
+
     [Fact]
     public async Task ProcessPlayerAsync_persists_only_one_contamination_warning_until_a_clean_sync()
     {

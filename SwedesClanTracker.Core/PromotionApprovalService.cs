@@ -124,7 +124,7 @@ public sealed class PromotionApprovalService(
         if (latest is null) return "No accepted snapshot is available. Refresh the player.";
 
         // Web manual-pet edits can precede the next sync. Never mutate the accepted snapshot.
-        latest.PetCount = player.ManualPetOverride ?? player.StoredPetCount;
+        latest.PetCount = RankRules.EffectivePetCount(player.StoredPetCount, player.ManualPetOverride);
         if (!RankRules.IsExactKnownClanRankMatch(RankEvaluator.Evaluate(latest).Rank, candidate.NewRank))
             return "The latest stats no longer support this promotion. Refresh the player.";
 

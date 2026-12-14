@@ -1725,6 +1725,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         public bool ComponentsWereSupplied { get; set; }
         public int GetCalls { get; set; }
         public Discord.Embed? SourceEmbed { get; init; }
+        public Discord.Embed? SentEmbed { get; set; }
         public Discord.Embed? ModifiedEmbed { get; set; }
         public string Description { get; set; } = "";
         public int SendCalls { get; set; }
@@ -1750,7 +1751,10 @@ public sealed partial class DiscordMissingActionBehaviorTests
             {
                 State.SendCalls++;
                 if (args is { Length: > 2 } && args[2] is Discord.Embed embed)
+                {
+                    State.SentEmbed = embed;
                     State.Description = embed.Description;
+                }
                 if (args is { Length: > 6 })
                 {
                     CaptureComponentCollection(State, args[6], supplied: args[6] is not null);
@@ -2050,6 +2054,52 @@ public sealed partial class DiscordMissingActionBehaviorTests
             Invalidations++;
             return Task.CompletedTask;
         }
+    }
+
+    [Theory]
+    [InlineData(12, 8)]
+    [InlineData(12, 12)]
+    [InlineData(8, 12)]
+    public async Task Manual_pet_reevaluation_and_promotion_card_use_the_same_effective_count(int stored, int manual)
+    {
+        await using var db = CreateDbContext();
+        var syncedAt = DateTimeOffset.UtcNow.AddMinutes(-1);
+        var player = new Player
+        {
+            Username = "Synthetic", Status = PlayerStatus.ACTIVE, StoredPetCount = stored, LastSynced = syncedAt,
+            Snapshots = { new PlayerSnapshot { Timestamp = syncedAt, TotalLevel = 2100, PetCount = stored } }
+        };
+        db.Add(player);
+        await db.SaveChangesAsync();
+        var wom = new FakeWiseOldManClient();
+        var state = new FakeMessageState();
+        var channel = CreateFakeMessageChannel(state, 321UL, 900UL);
+        await using var provider = BuildProvider(db, wom);
+        var worker = CreateWorker(provider, new RecordingHttpClientFactory(), new DiscordPromotionBotWorkerTestHooks
+        {
+            ResolveMessageChannelAsync = _ => Task.FromResult<object?>(channel)
+        });
+        SetWorkerDiscordState(worker, 321UL);
+
+        player.ManualPetOverride = manual;
+        await InvokePrivateAsync(worker, "ReevaluatePlayerForManualPetsAsync", db, wom, player);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        var current = await db.Players.SingleAsync();
+        Assert.Equal("Captain", current.EligibleRank);
+        Assert.Equal("Brassican", current.CurrentRank);
+        Assert.Equal(syncedAt, current.LastSynced);
+        Assert.Equal(stored, current.StoredPetCount);
+        Assert.Equal(manual, current.ManualPetOverride);
+        var history = await db.PlayerSnapshots.OrderBy(x => x.Timestamp).Select(x => x.PetCount).ToArrayAsync();
+        Assert.Equal(stored == 12 ? new[] { 12 } : new[] { 8, 12 }, history);
+        Assert.Equal("Captain", (await db.PromotionCandidates.SingleAsync()).NewRank);
+
+        await InvokePrivateAsync(worker, "PostPendingPromotionCandidates", CancellationToken.None);
+        Assert.Equal(1, state.SendCalls);
+        var stats = Assert.Single(state.SentEmbed!.Fields, field => field.Name == "Stats Summary");
+        Assert.Contains("Pets: 12", stats.Value);
     }
 
     [Fact]

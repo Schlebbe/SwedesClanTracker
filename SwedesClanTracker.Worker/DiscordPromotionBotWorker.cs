@@ -420,6 +420,8 @@ public class DiscordPromotionBotWorker(
                 maxOptions: 24,
                 ct);
 
+            var statsSummary = BuildStatsSummary(c.Latest?.Ehb, c.Latest?.Ehp, c.Latest?.Collections,
+                RankRules.EffectivePetCount(c.StoredPetCount, c.ManualPetOverride));
             var embed = BuildPromotionEmbed(
                 c.PlayerName,
                 c.OldRank,
@@ -427,7 +429,7 @@ public class DiscordPromotionBotWorker(
                 string.IsNullOrWhiteSpace(womRole) ? "Unknown" : womRole,
                 ToPromotionUpdateTargetLabel(candidateType),
                 discordGuess,
-                BuildStatsSummary(c.Latest?.Ehb, c.Latest?.Ehp, c.Latest?.Collections, c.ManualPetOverride ?? c.StoredPetCount),
+                statsSummary,
                 c.Reason,
                 FormatSwedishTime(c.LastSynced));
             var owner = reviewCases!.Get(c.PlayerId);
@@ -446,7 +448,7 @@ public class DiscordPromotionBotWorker(
                 DiscordRankActionTargetUserId = exactDiscordMatch?.UserId,
                 ReviewVersion = owner.Version,
                 RenameCandidates = renameCandidates.Select(x => new { x.Id, x.Username, x.CurrentRank, x.Status, Version = reviewCases.Get(x.Id)?.Version }).ToArray(),
-                Stats = BuildStatsSummary(c.Latest?.Ehb, c.Latest?.Ehp, c.Latest?.Collections, c.ManualPetOverride ?? c.StoredPetCount),
+                Stats = statsSummary,
                 c.Reason,
                 LastSynced = FormatSwedishTime(c.LastSynced)
             });
@@ -5216,7 +5218,7 @@ public class DiscordPromotionBotWorker(
             .Select(x => new
             {
                 x.Username,
-                Pets = Math.Max(x.StoredPetCount, x.ManualPetOverride ?? 0)
+                Pets = RankRules.EffectivePetCount(x.StoredPetCount, x.ManualPetOverride)
             })
             .Where(x => x.Pets >= 10)
             .OrderByDescending(x => x.Pets)
@@ -6412,6 +6414,7 @@ public class DiscordPromotionBotWorker(
                 ct);
             var discordGuess = await GuessDiscordMemberForPlayerAsync(db, player.Id, player.Username, ct);
 
+            var pets = RankRules.EffectivePetCount(player.StoredPetCount, player.ManualPetOverride);
             var embedBuilder = new EmbedBuilder()
                 .WithTitle("Temple Membership Missing")
                 .WithColor(new Color(245, 158, 11))
@@ -6420,7 +6423,7 @@ public class DiscordPromotionBotWorker(
                 .AddField("Status", player.Status.ToString(), true)
                 .AddField("Temple", "Missing", true)
                 .AddField("WiseOldMan", FormatWomMembership(womAdded), true)
-                .AddField("Pets", (player.ManualPetOverride ?? player.StoredPetCount) > 0 ? (player.ManualPetOverride ?? player.StoredPetCount).ToString() : "N/A", true);
+                .AddField("Pets", pets > 0 ? pets.ToString() : "N/A", true);
             AddDiscordGuessField(embedBuilder, "Player", discordGuess);
             var embed = embedBuilder
                 .AddField("Last Synced (Swedish Time)", FormatSwedishTime(player.LastSynced), false)
@@ -6437,7 +6440,7 @@ public class DiscordPromotionBotWorker(
                 Temple = "Missing",
                 Wom = FormatWomMembership(womAdded),
                 DiscordGuess = FormatDiscordGuessForFingerprint(discordGuess),
-                Pets = player.ManualPetOverride ?? player.StoredPetCount,
+                Pets = pets,
                 LastSynced = FormatSwedishTime(player.LastSynced)
             });
 
@@ -6650,6 +6653,7 @@ public class DiscordPromotionBotWorker(
             }
             var discordGuess = await GuessDiscordMemberForPlayerAsync(db, player.Id, player.Username, ct);
 
+            var pets = RankRules.EffectivePetCount(player.StoredPetCount, player.ManualPetOverride);
             var embedBuilder = new EmbedBuilder()
                 .WithTitle("WiseOldMan Membership Missing")
                 .WithColor(new Color(249, 115, 22))
@@ -6658,7 +6662,7 @@ public class DiscordPromotionBotWorker(
                 .AddField("Status", player.Status.ToString(), true)
                 .AddField("Temple", templeAdded is true ? "Added" : "Missing", true)
                 .AddField("WiseOldMan", "Missing", true)
-                .AddField("Pets", (player.ManualPetOverride ?? player.StoredPetCount) > 0 ? (player.ManualPetOverride ?? player.StoredPetCount).ToString() : "N/A", true);
+                .AddField("Pets", pets > 0 ? pets.ToString() : "N/A", true);
             AddDiscordGuessField(embedBuilder, "Player", discordGuess);
             var embed = embedBuilder
                 .AddField("Last Synced (Swedish Time)", FormatSwedishTime(player.LastSynced), false)
@@ -6675,7 +6679,7 @@ public class DiscordPromotionBotWorker(
                 Temple = templeAdded is true ? "Added" : "Missing",
                 Wom = "Missing",
                 DiscordGuess = FormatDiscordGuessForFingerprint(discordGuess),
-                Pets = player.ManualPetOverride ?? player.StoredPetCount,
+                Pets = pets,
                 LastSynced = FormatSwedishTime(player.LastSynced)
             });
 
@@ -9236,9 +9240,15 @@ public class DiscordPromotionBotWorker(
                 var isRankUpgradeExcludedRole = await ReevaluatePlayerForManualPetsAsync(petDb, petWom, petsPlayer);
                 await petDb.SaveChangesAsync();
 
-                await RespondAndAutoDeleteAsync(command, isRankUpgradeExcludedRole
-                    ? $"Manual pets set: `{petsPlayer.Username}` -> `{petCount}`. Player has a non-clan WiseOldMan role and is excluded from rank upgrades."
-                    : $"Manual pets set: `{petsPlayer.Username}` -> `{petCount}`. Rank eligibility has been re-evaluated.", ephemeral: false);
+                var confirmation = $"Manual pets set: `{petsPlayer.Username}` -> `{petCount}`.";
+                var effectivePets = RankRules.EffectivePetCount(petsPlayer.StoredPetCount, petsPlayer.ManualPetOverride);
+                if (effectivePets > petCount)
+                    confirmation += $" The higher stored Temple count (`{effectivePets}`) still applies.";
+                if (isRankUpgradeExcludedRole)
+                    confirmation += " Player has a non-clan WiseOldMan role and is excluded from rank upgrades.";
+                else if (petsPlayer.Snapshots.Count > 0)
+                    confirmation += " Rank eligibility has been re-evaluated.";
+                await RespondAndAutoDeleteAsync(command, confirmation, ephemeral: false);
                 return;
             }
 
@@ -9505,7 +9515,8 @@ public class DiscordPromotionBotWorker(
                     x.CurrentRank,
                     x.EligibleRank,
                     x.Status,
-                    Pets = x.ManualPetOverride ?? x.StoredPetCount,
+                    x.StoredPetCount,
+                    x.ManualPetOverride,
                     x.LastSynced,
                     Latest = x.Snapshots
                         .OrderByDescending(s => s.Timestamp)
@@ -9526,6 +9537,7 @@ public class DiscordPromotionBotWorker(
                 return;
             }
 
+            var pets = RankRules.EffectivePetCount(player.StoredPetCount, player.ManualPetOverride);
             var lookupTempleGroupId = TempleRoster.GetGroupId(configuration);
             var lookupWomGroupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
             var templeMembership = await IsPlayerInTempleGroupAsync(player.Username, lookupTempleGroupId, CancellationToken.None);
@@ -9544,7 +9556,7 @@ public class DiscordPromotionBotWorker(
                 .AddField("EHB", player.Latest is null ? "N/A" : player.Latest.Ehb.ToString("0.0", CultureInfo.InvariantCulture), true)
                 .AddField("EHP", player.Latest is null ? "N/A" : player.Latest.Ehp.ToString("0.0", CultureInfo.InvariantCulture), true)
                 .AddField("Collections", player.Latest?.Collections.ToString() ?? "N/A", true)
-                .AddField("Pets", player.Pets > 0 ? player.Pets.ToString() : "N/A", true)
+                .AddField("Pets", pets > 0 ? pets.ToString() : "N/A", true)
                 .AddField("Temple", templeMembership is null ? "Unknown" : templeMembership.Value ? "Added" : "Missing", true)
                 .AddField("WiseOldMan", FormatWomMembership(womAdded), true)
                 .AddField("Last Synced (Swedish Time)", FormatSwedishTime(player.LastSynced), false)
@@ -13012,7 +13024,7 @@ Shows all currently ignored players in:
             Ehb = latest.Ehb,
             Ehp = latest.Ehp,
             Collections = latest.Collections,
-            PetCount = player.ManualPetOverride ?? player.StoredPetCount
+            PetCount = RankRules.EffectivePetCount(player.StoredPetCount, player.ManualPetOverride)
         };
         if (!snapshot.HasSameStats(latest))
         {
