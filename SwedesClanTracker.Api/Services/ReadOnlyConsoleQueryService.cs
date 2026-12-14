@@ -347,15 +347,19 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         string? source,
         string? correlationId,
         int take,
-        CancellationToken ct)
+        CancellationToken ct,
+        DateTimeOffset? before = null)
     {
         var now = DateTimeOffset.UtcNow;
         take = Math.Clamp(take <= 0 ? 100 : take, 1, 300);
         var query = db.LifecycleEvents.AsNoTracking().Where(x => x.EventType != AppStatusConstants.EventType);
         if (!string.IsNullOrWhiteSpace(eventType)) query = query.Where(x => x.EventType == eventType.Trim());
         if (!string.IsNullOrWhiteSpace(status)) query = query.Where(x => x.Status == status.Trim());
-        if (from.HasValue) query = query.Where(x => x.CreatedAt >= from.Value);
-        if (to.HasValue) query = query.Where(x => x.CreatedAt <= to.Value);
+        // PostgreSQL timestamptz parameters must use offset zero. Preserve existing
+        // inclusive timestamp bounds; the date picker sends its next midnight separately.
+        if (from?.ToUniversalTime() is { } start) query = query.Where(x => x.CreatedAt >= start);
+        if (to?.ToUniversalTime() is { } end) query = query.Where(x => x.CreatedAt <= end);
+        if (before?.ToUniversalTime() is { } exclusiveEnd) query = query.Where(x => x.CreatedAt < exclusiveEnd);
 
         var events = await query
             .OrderByDescending(x => x.CreatedAt)

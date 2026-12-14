@@ -5,8 +5,31 @@ import { humanize, mapActivityToViewModel } from "../data/viewModels/consoleView
 import { useConsoleRequest } from "../app/useConsoleRequest";
 import { fetchConsoleActivity } from "../data/appDataApi";
 
+// The displayed timestamps and date inputs share the browser's local calendar.
+// Advance to the next local midnight, not 24 elapsed hours across a DST change.
+function localBoundary(value, nextDay = false) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const date = new Date(`${value}T00:00:00`);
+  const [year, month, day] = value.split("-").map(Number);
+  if (!year || date.getFullYear() !== year || date.getMonth() + 1 !== month || date.getDate() !== day) return null;
+  if (nextDay) date.setHours(24, 0, 0, 0);
+  return date.toISOString();
+}
+
+function activityRequestQuery(routeQuery) {
+  const params = new URLSearchParams(routeQuery);
+  const from = localBoundary(params.get("from"));
+  const before = localBoundary(params.get("to"), true);
+  if (from) params.set("from", from);
+  if (before) {
+    params.delete("to");
+    params.set("before", before);
+  }
+  return params.toString();
+}
+
 export function ConsoleActivitySurface({ route, onNavigate }) {
-  const queryString = route.query.toString();
+  const queryString = activityRequestQuery(route.query);
   const [player, setPlayer] = useState(route.query.get("player") ?? "");
   const request = useConsoleRequest(`activity:${queryString}`, (signal) => fetchConsoleActivity(queryString, { signal }));
   const data = mapActivityToViewModel(request.data);
@@ -20,7 +43,7 @@ export function ConsoleActivitySurface({ route, onNavigate }) {
     onNavigate(`/activity${query.toString() ? `?${query.toString()}` : ""}`);
   }
 
-  return <PageFrame eyebrow="Activity log" title="Activity" description="Chronological lifecycle facts with optional event, status, player, source, and date filters." actions={<ConsoleLink href="/" onNavigate={onNavigate} className="outline-link"><IconGlyph name="dashboard" size={15} />Overview</ConsoleLink>}>
+  return <PageFrame eyebrow="Activity log" title="Activity" description="Dates include the entire selected day in your local time." actions={<ConsoleLink href="/" onNavigate={onNavigate} className="outline-link"><IconGlyph name="dashboard" size={15} />Overview</ConsoleLink>}>
     {request.stale ? <StaleNotice /> : null}
     <Panel className="filter-panel" title="Activity filters" eyebrow="No audit fields are invented" icon="filter">
       <form className="filter-form activity-filter-form" onSubmit={(event) => { event.preventDefault(); updateQuery({ player, page: undefined }); }}>
