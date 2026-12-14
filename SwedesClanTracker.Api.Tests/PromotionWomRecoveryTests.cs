@@ -11,7 +11,7 @@ using SwedesClanTracker.Core.Tests.Postgres;
 
 namespace SwedesClanTracker.Api.Tests;
 
-public sealed class PromotionWomRecoveryTests
+public sealed partial class PromotionWomRecoveryTests
 {
     private const string Attempt = "PROMOTION_WOM_WRITE_ATTEMPT";
 
@@ -278,6 +278,18 @@ public sealed class PromotionWomRecoveryTests
         Assert.Equal("next", applied.GetProperty("HandledBy").GetString());
         Assert.Equal("Commander", applied.GetProperty("PreviousWomRole").GetString());
         Assert.False(applied.GetProperty("Skipped").GetBoolean());
+
+        // The old hold can be closed explicitly without recreating that
+        // proposal, lowering the rank or attributing either external write.
+        wom.Role = "Captain";
+        var recovery = new PromotionWomRecovery(db, wom);
+        var review = Assert.Single(await recovery.ListAsync(default));
+        Assert.Equal(original.Id, review.AttemptId);
+        Assert.True((await recovery.ReconcileAsync(original.Id, review.ReviewVersion!, "reviewer", default)).Reconciled);
+        Assert.Equal(2, wom.Writes);
+        Assert.Equal("Captain", (await db.Players.AsNoTracking().SingleAsync()).CurrentRank);
+        Assert.Empty(await recovery.ListAsync(default));
+        Assert.Equal(original.MetadataJson, (await db.LifecycleEvents.AsNoTracking().SingleAsync(e => e.Id == original.Id)).MetadataJson);
     }
 
     [Fact]
@@ -396,9 +408,9 @@ public sealed class PromotionWomRecoveryTests
 
     private static JsonElement Meta(LifecycleEvent row) => JsonSerializer.Deserialize<JsonElement>(row.MetadataJson);
 
-    private static async Task<int> SeedAsync(TrackerDbContext db)
+    private static async Task<int> SeedAsync(TrackerDbContext db, string name = "Synthetic")
     {
-        var player = new Player { Username = "Synthetic", Status = PlayerStatus.ACTIVE, EligibleRank = "Commander" };
+        var player = new Player { Username = name, Status = PlayerStatus.ACTIVE, EligibleRank = "Commander" };
         player.Snapshots.Add(new PlayerSnapshot { TotalLevel = 2200, Timestamp = DateTimeOffset.UtcNow });
         var candidate = new PromotionCandidate
         {
@@ -433,13 +445,15 @@ public sealed class PromotionWomRecoveryTests
         public string? ReportedRole;
         public bool Timeout;
         public bool Rejected;
+        public Func<string, Task>? OnRead;
         public Func<Task>? OnWrite;
         public LifecycleEvent? BeforeWrite;
 
-        public Task<string?> GetMemberRoleFreshAsync(string username, CancellationToken ct)
+        public async Task<string?> GetMemberRoleFreshAsync(string username, CancellationToken ct)
         {
             Reads++;
-            return Task.FromResult(Role);
+            if (OnRead is not null) await OnRead(username);
+            return Role;
         }
 
         public async Task<WomRoleUpdateResult> UpdateMemberRoleAsync(
@@ -457,6 +471,6 @@ public sealed class PromotionWomRecoveryTests
         public Task<IReadOnlyDictionary<string, string>> GetMemberRolesAsync(CancellationToken ct) => throw new NotSupportedException();
         public Task<bool> IsImpAccountAsync(string u, CancellationToken ct) => throw new NotSupportedException();
         public Task<(bool Success, string Details)> RemoveMemberAsync(string u, CancellationToken ct) => throw new NotSupportedException();
-        public Task InvalidateCacheAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task InvalidateCacheAsync(CancellationToken ct) => Task.CompletedTask;
     }
 }

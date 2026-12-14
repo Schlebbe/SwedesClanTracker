@@ -41,6 +41,7 @@ public class StatusController(TrackerDbContext db) : ControllerBase
         "WOM_ROLE_UPDATE_APPLIED",
         "PROMOTION_CANDIDATE_CREATED",
         LifecycleActionHistory.PromotionWriteAttempt,
+        PromotionWomRecovery.ReconciledEvent,
         "PROMOTION_DISCORD_POSTED",
         "PROMOTION_SUPERSEDED_BY_MERGE",
         "PROMOTION_DISCORD_ACTION_APPLIED",

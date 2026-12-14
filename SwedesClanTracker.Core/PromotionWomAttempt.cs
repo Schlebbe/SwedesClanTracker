@@ -8,16 +8,18 @@ namespace SwedesClanTracker.Core;
 internal sealed record PromotionWomAttempt(
     int CandidateId, int PlayerId, string Player, string OldRank, string RequestedRole,
     string? PreviousWomRole, string HandledBy, string Source,
-    string Outcome = "Unknown", int? HttpStatus = null)
+    string Outcome = "Unknown", int? HttpStatus = null, Guid? AttemptKey = null)
 {
     internal const string EventType = "PROMOTION_WOM_WRITE_ATTEMPT";
+    internal static readonly JsonSerializerOptions EvidenceJson = new() { AllowDuplicateProperties = false };
     internal const string Verify =
         "A previous promotion may already have changed Wise Old Man. No further write was sent. " +
-        "Verify the player and role in Wise Old Man and resolve any discrepancy manually before retrying.";
+        "Verify the player and role. An admin can review outstanding holds at /api/promotions/wom-attempts.";
 
-    internal sealed record Pending(int? HighestTarget, List<LifecycleEvent> Matching, string? Error = null)
+    internal sealed record Pending(int? HighestTarget, List<LifecycleEvent> Matching, string? Error = null,
+        int? ObservedFloor = null)
     {
-        internal bool RequiresVerification => HighestTarget.HasValue;
+        internal bool RequiresVerification => HighestTarget.HasValue || ObservedFloor.HasValue;
         internal bool BlocksWrite(string? observed) =>
             HighestTarget is int rank && RankRules.RankOrder(observed ?? "") < rank;
     }
@@ -29,16 +31,33 @@ internal sealed record PromotionWomAttempt(
         TrackerDbContext db, PromotionCandidate? candidate, int? playerId, string username, CancellationToken ct)
     {
         var matching = new List<LifecycleEvent>();
-        int? highestTarget = null;
+        int? highestTarget = null, observedFloor = null;
+        var approving = candidate is not null;
         // A transferred candidate may no longer be under its original owner.
         // Open attempts are exceptional; read only those, not applied history.
-        var attempts = await db.LifecycleEvents.Where(e =>
-            e.EventType == EventType && e.Status == "OPEN").ToListAsync(ct);
+        var attempts = await db.LifecycleEvents.Where(e => e.Status == "OPEN" &&
+            (e.EventType == EventType ||
+             (approving && e.EventType == PromotionWomRecovery.ReconciledEvent && e.PlayerId == playerId))).ToListAsync(ct);
         foreach (var row in attempts)
         {
-            PromotionWomAttempt? previous;
-            try { previous = JsonSerializer.Deserialize<PromotionWomAttempt>(row.MetadataJson); }
-            catch (JsonException) { previous = null; }
+            if (row.EventType == PromotionWomRecovery.ReconciledEvent)
+            {
+                // A verified observation is not an unresolved write. It protects
+                // ordinary proposals (including replacements) against a later
+                // lagging read, but never blocks a separate admin role command.
+                if (!PromotionWomRecovery.IsSubject(row, username)) continue;
+                if (!LifecycleMetadataMatcher.TryGetStringProperty(row.MetadataJson, "ObservedRole", out var role) ||
+                    !RankRules.IsKnownClanRank(role))
+                    return new(null, [], "The previous role observation is incomplete. Verify the roster.");
+                if (candidate is not null && LifecycleMetadataMatcher.HasIntProperty(row.MetadataJson, "CandidateId", candidate.Id) &&
+                    (!LifecycleMetadataMatcher.HasIntProperty(row.MetadataJson, "OriginalPlayerId", candidate.PlayerId) ||
+                     !LifecycleMetadataMatcher.HasStringProperty(row.MetadataJson, "Player", username, StringComparison.Ordinal)))
+                    return new(null, [], "The original proposal changed owners or names. Dismiss it and request a new one.");
+                observedFloor = Math.Max(observedFloor ?? 0, RankRules.RankOrder(role));
+                matching.Add(row);
+                continue;
+            }
+            var previous = Read(row);
             var sameName = previous is not null && UsernameRules.SameWomRoleSubject(previous.Player, username);
             var sameCandidate = candidate is not null && previous?.CandidateId == candidate.Id;
             var samePlayer = playerId is not null && (row.PlayerId == playerId || previous?.PlayerId == playerId);
@@ -51,8 +70,9 @@ internal sealed record PromotionWomAttempt(
             // Merge transfers both candidates and events. Never resume the
             // original request with a different owner, name or transition.
             var sameOwner = row.PlayerId == playerId && previous.PlayerId == playerId && previous.Player == username;
+            if (candidate is not null && !sameOwner) return new(null, [], Verify);
             if (sameCandidate && candidate is not null &&
-                (!sameOwner || previous.OldRank != candidate.OldRank || previous.RequestedRole != candidate.NewRank))
+                (previous.OldRank != candidate.OldRank || previous.RequestedRole != candidate.NewRank))
                 return new(null, [], "The promotion changed after a Wise Old Man attempt. Verify the player and replace the stale proposal.");
 
             // Changing eligibility or replacing a card must not turn a lagging
@@ -62,7 +82,22 @@ internal sealed record PromotionWomAttempt(
             if (sameOwner && candidate is not null && RankRules.IsExactKnownClanRankMatch(previous.RequestedRole, candidate.NewRank))
                 matching.Add(row);
         }
-        return new(highestTarget, matching);
+        return new(highestTarget, matching, ObservedFloor: observedFloor);
+    }
+
+    internal static PromotionWomAttempt? Read(LifecycleEvent row)
+    {
+        try { return JsonSerializer.Deserialize<PromotionWomAttempt>(row.MetadataJson, EvidenceJson); }
+        catch (JsonException) { return null; }
+    }
+
+    internal static bool IsTimeout(Exception ex)
+    {
+        // EF may wrap a provider cancellation or a command/connection deadline.
+        for (Exception? cause = ex; cause is not null; cause = cause.InnerException)
+            if (cause is OperationCanceledException or TimeoutException or
+                Npgsql.PostgresException { SqlState: Npgsql.PostgresErrorCodes.QueryCanceled }) return true;
+        return false;
     }
 
     internal async Task<LifecycleEvent> StartAsync(TrackerDbContext journal, CancellationToken ct)
@@ -75,6 +110,34 @@ internal sealed record PromotionWomAttempt(
         journal.Add(row);
         await journal.SaveChangesAsync(ct);
         return row;
+    }
+
+    // Called only on the stack that created this nonce and knows that there
+    // was no dispatch. A cancelled INSERT can already have committed. Never infer
+    // a non-send from the candidate, player, timestamp or a subsequent roster.
+    internal async Task<bool> TryCloseUnsentAsync(TrackerDbContext db)
+    {
+        if (AttemptKey is null) return false;
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        try
+        {
+            await using var cleanup = db.CreatePromotionJournal();
+            if (cleanup.Database.IsNpgsql()) await cleanup.Database.OpenConnectionAsync(budget.Token);
+            var exact = JsonUtil.Serialize(this);
+            var row = await cleanup.LifecycleEvents.SingleOrDefaultAsync(e =>
+                e.EventType == EventType && e.PlayerId == PlayerId && e.Status == "OPEN" &&
+                e.MetadataJson == exact, budget.Token);
+            if (row is null) return false;
+            row.MetadataJson = JsonUtil.Serialize(this with { Outcome = "NotSent" });
+            row.Status = "DONE";
+            await cleanup.SaveChangesAsync(budget.Token);
+            return true;
+        }
+        catch (Exception ex) when (IsTimeout(ex) || ex is System.Data.Common.DbException or DbUpdateException)
+        {
+            // If cleanup is inconclusive, the durable hold still wins on retry.
+            return false;
+        }
     }
 
     internal async Task RecordAsync(TrackerDbContext journal, LifecycleEvent row, WomRoleUpdateResult? result)

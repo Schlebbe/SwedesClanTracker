@@ -1021,6 +1021,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
 
     private static Dictionary<string, string> ReadActivityMetadata(LifecycleEvent row)
     {
+        if (row.EventType == PromotionWomRecovery.ReconciledEvent) return [];
         if (row.EventType != LifecycleActionHistory.PromotionWriteAttempt) return ReadMetadata(row.MetadataJson);
         // Action facts come from the journal projection, not free-form response data.
         return LifecycleMetadataMatcher.TryGetStringProperty(row.MetadataJson, "Source", out var source) &&

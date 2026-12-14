@@ -1,9 +1,12 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Xml.Linq;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.DataProtection.Repositories;
@@ -22,6 +25,7 @@ public sealed class HttpHostContractTests
 {
     private const string Roster = "/api/app/console/roster";
     private const string RunOnce = "/api/sync/run-once";
+    private const string Attempts = "/api/promotions/wom-attempts";
     private static string ManualPets(int id) => $"/api/players/{id}/manual-pets";
 
     [Fact]
@@ -172,6 +176,7 @@ public sealed class HttpHostContractTests
 
             var wom = Assert.IsType<RunSyncContractTests.Rosters>(app.Services.GetRequiredService<IWiseOldManClient>());
             await AssertProtectedPromotionsAsync(client, session, player.Id, wom);
+            await AssertReconciliationAsync(app, client, session, player.Id, wom);
 
             using var logout = await client.PostAsync("/api/auth/logout", null);
             Assert.Equal(HttpStatusCode.OK, logout.StatusCode);
@@ -190,6 +195,75 @@ public sealed class HttpHostContractTests
             using var shutdown = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             await app.StopAsync(shutdown.Token);
         }
+    }
+
+    private static async Task AssertReconciliationAsync(
+        WebApplication app, HttpClient client, TrackerDbContext db, int playerId, RunSyncContractTests.Rosters wom)
+    {
+        var proposal = await db.PromotionCandidates.SingleAsync();
+        using var dismissal = await client.PostAsync($"/api/promotions/{proposal.Id}/dismiss", null);
+        Assert.Equal(HttpStatusCode.OK, dismissal.StatusCode);
+        var attempt = new LifecycleEvent
+        {
+            PlayerId = playerId, EventType = LifecycleActionHistory.PromotionWriteAttempt, CreatedAt = DateTimeOffset.UtcNow,
+            MetadataJson = JsonUtil.Serialize(new
+            {
+                CandidateId = proposal.Id, PlayerId = playerId, Player = "Existing", OldRank = "Brassican",
+                RequestedRole = "Commander", Outcome = "Unknown", HandledBy = "previous", Source = "discord"
+            })
+        };
+        db.Add(attempt);
+        await db.SaveChangesAsync();
+        var url = $"{Attempts}/{attempt.Id}/reconcile";
+        var displayed = Assert.Single((await client.GetFromJsonAsync<WomAttemptReview[]>(Attempts))!);
+        Assert.Equal(attempt.Id, displayed.AttemptId);
+        Assert.NotNull(displayed.ReviewVersion);
+        var body = new { displayed.ReviewVersion, confirmObservation = true };
+        var settings = app.Services.GetRequiredService<IOptionsMonitor<CookieAuthenticationOptions>>()
+            .Get(CookieAuthenticationDefaults.AuthenticationScheme);
+        var user = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "reader")], "Cookies"));
+        var cookie = settings.TicketDataFormat.Protect(new AuthenticationTicket(user, "Cookies"));
+        using var reader = new HttpClient(new HttpClientHandler
+        {
+            UseCookies = false, AllowAutoRedirect = false, UseProxy = false
+        }) { BaseAddress = client.BaseAddress };
+        reader.DefaultRequestHeaders.Add("Cookie", $"{settings.Cookie.Name}={cookie}");
+        using var privateList = await reader.GetAsync(Attempts);
+        using var forbidden = await reader.PostAsJsonAsync(url, body);
+        Assert.Equal(HttpStatusCode.Forbidden, privateList.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+
+        using var empty = await client.PostAsync(url, null);
+        using var unconfirmed = await client.PostAsJsonAsync(url, new { displayed.ReviewVersion });
+        using var missing = await client.PostAsJsonAsync(url, new { confirmObservation = true });
+        using var stale = await client.PostAsJsonAsync(url, new { reviewVersion = "stale", confirmObservation = true });
+        Assert.Equal(HttpStatusCode.UnsupportedMediaType, empty.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, unconfirmed.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, missing.StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+        wom.FreshRole = "Brassican";
+        using var lower = await client.PostAsJsonAsync(url, body);
+        Assert.Equal(HttpStatusCode.Conflict, lower.StatusCode);
+        wom.FreshRole = null;
+        using var unavailable = await client.PostAsJsonAsync(url, body);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, unavailable.StatusCode);
+        Assert.Equal("OPEN", (await db.LifecycleEvents.AsNoTracking().SingleAsync(e => e.Id == attempt.Id)).Status);
+        wom.FreshRole = "Captain";
+        using var reconciled = await client.PostAsJsonAsync(url, body);
+        Assert.Equal(HttpStatusCode.OK, reconciled.StatusCode);
+        Assert.Equal("Captain", (await reconciled.Content.ReadFromJsonAsync<WomReconciliationResult>())!.ObservedRole);
+        using var replay = await client.PostAsJsonAsync(url, body);
+        Assert.Equal(HttpStatusCode.Conflict, replay.StatusCode);
+        Assert.Empty((await client.GetFromJsonAsync<WomAttemptReview[]>(Attempts))!);
+        var saved = await db.LifecycleEvents.AsNoTracking().SingleAsync(e => e.Id == attempt.Id);
+        Assert.Equal("DONE", saved.Status);
+        Assert.Equal(attempt.MetadataJson, saved.MetadataJson);
+        var audit = await db.LifecycleEvents.AsNoTracking().SingleAsync(e => e.EventType == PromotionWomRecovery.ReconciledEvent);
+        Assert.True(LifecycleMetadataMatcher.HasStringProperty(audit.MetadataJson, "HandledBy", "contract-user"));
+        Assert.True(LifecycleMetadataMatcher.HasIntProperty(audit.MetadataJson, "AttemptId", attempt.Id));
+        Assert.False(await db.LifecycleEvents.AnyAsync(e => e.EventType == "WOM_ROLE_UPDATE_APPLIED"));
+        Assert.Equal(PromotionStatus.DISMISSED, (await db.PromotionCandidates.AsNoTracking().SingleAsync()).Status);
+        Assert.Equal("Brassican", (await db.Players.AsNoTracking().SingleAsync(p => p.Id == playerId)).CurrentRank);
     }
 
     private static async Task AssertProtectedPromotionsAsync(
@@ -358,6 +432,10 @@ public sealed class HttpHostContractTests
 
     private static async Task AssertSignedOutAsync(HttpClient client, int playerId)
     {
+        using var attempts = await client.GetAsync(Attempts);
+        using var confirm = await client.PostAsJsonAsync($"{Attempts}/1/reconcile", new { });
+        Assert.Equal(HttpStatusCode.Unauthorized, attempts.StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, confirm.StatusCode);
         using var session = await client.GetAsync("/api/auth/session");
         using var roster = await client.GetAsync(Roster);
         using var sync = await client.PostAsync(RunOnce, null);

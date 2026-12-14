@@ -223,6 +223,10 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
             }
         }
 
+        // A dismissed or superseded proposal might no longer be present.
+        // Bind open WOM holds directly to this transfer, not just its cards.
+        var transferredWomAttemptIds = lifecycle.Where(e => e.PlayerId == newPlayer.Id &&
+            e.EventType == PromotionWomAttempt.EventType && e.Status == "OPEN").Select(e => e.Id).Order().ToArray();
         foreach (var ev in lifecycle)
         {
             var owner = ev.PlayerId == newPlayer.Id ? review : selected;
@@ -246,6 +250,10 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
                 PreviousPlayer = previousUsername,
                 NewPlayer = finalUsername,
                 CanonicalPlayer = oldPlayer.Username,
+                CanonicalPlayerId = oldPlayer.Id,
+                TransferredPlayerId = newPlayer.Id,
+                TransferredPlayer = newPlayer.Username,
+                TransferredWomAttemptIds = transferredWomAttemptIds,
                 TransferredPendingCandidateIds = transferredPendingCandidateIds,
                 DismissedTransferredCandidateIds = dismissedTransferredCandidateIds,
                 HandledBy = handledBy,

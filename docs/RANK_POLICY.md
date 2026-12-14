@@ -101,6 +101,15 @@ approval commits. If the approval rolls back, the attempt survives. Its
 changed. `Unknown` covers both a lost response and a stop before dispatch.
 A known non-send or an explicit 4xx rejection (except 408) closes the attempt.
 
+The 10-second approval budget covers the fresh read, intent and possible
+PUT. A deadline opening or writing the independent journal is retryable
+(HTTP 503, a failed item in `approve-all`, or feedback on the Discord card).
+Before dispatch, a bounded lookup can mark only that request's exact nonce
+and unchanged intent as `NotSent`, even if its INSERT committed before the
+timeout. If cleanup fails, an open record still blocks replay. Once dispatch
+is possible, a timeout cannot certify a non-send. Caller cancellation is
+not a provider timeout and never approves the promotion.
+
 When a write is unresolved, even a replacement card or changed target requires
 a fresh check. A lower observation is **not** permission to repeat the PUT
 or write a lesser rank. Only a write-capable proposal for a strictly higher
@@ -115,6 +124,43 @@ mismatch card. Correct WOM separately only if appropriate.
 Retry approval after verification, or dismiss an obsolete proposal. A renamed
 or transferred original proposal must be replaced rather than resumed.
 There is no background replay.
+
+### Reconcile an orphaned WOM attempt
+
+Use the existing **Admin** login cookie. This is a separate, read-only WOM
+check, not a forced unlock. It also works after dismissal, replacement or
+deletion of the proposal.
+
+1. `GET /api/promotions/wom-attempts`. Check the attempted name, original
+   player ID, current owner, transfer receipts and requested role in WOM.
+   A null `reviewVersion` means the listed `blockedReason` must be resolved
+   first. Never edit the journal or approve an unrelated card to clear it.
+2. To confirm only that observation, send
+   `POST /api/promotions/wom-attempts/{attemptId}/reconcile` with
+   `Content-Type: application/json` and the selected row's version:
+
+   ```json
+   { "reviewVersion": "<reviewVersion from GET>", "confirmObservation": true }
+   ```
+
+The server rechecks the exact attempt and unique, active identity under lock.
+It requires a fresh, unique entry for the **original** WOM name at the
+requested clan rank or higher. A transfer needs a continuous merge-receipt
+chain binding the attempt ID and both owners at every step. An unrelated
+new name, old receipt listing only candidate IDs, competing rename, missing
+member, lower role or protected role leaves the hold in place. On 409 check
+the roster and reload the list. On 503 wait and retry the check. Do not
+change a correct external role just to satisfy this check.
+
+Success closes only that attempt, keeps its original actor and outcome,
+and logs the verifier and observed rank separately. It sends **no PUT**
+and changes neither standing nor proposal. Other open attempts still apply.
+If standing trails the observation, the new reconciliation record stays
+`OPEN` for ordinary promotions only: even replacement cards cannot act on
+a later lower read. It becomes `DONE` when standing catches up through
+approval or import, or a separate authorized WOM role write succeeds.
+**Set WOM to (rank)** and `/wom-role-update` still require their own fresh
+role checks; the observation is not authorization for those actions.
 
 ## WOM and legacy values
 

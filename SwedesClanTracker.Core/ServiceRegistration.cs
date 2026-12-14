@@ -17,6 +17,7 @@ public static class ServiceRegistration
         services.AddScoped<ITrackerSyncService, TrackerSyncService>();
         services.AddScoped<IMergeReviewService, MergeReviewService>();
         services.AddScoped<IPromotionApprovalService, PromotionApprovalService>();
+        services.AddScoped<PromotionWomRecovery>();
         return services;
     }
 }

@@ -138,6 +138,29 @@ public sealed class ActionHistoryTests
 
     private const string Attempt = "PROMOTION_WOM_WRITE_ATTEMPT";
 
+    [Fact]
+    public async Task Reconciliation_describes_an_observation_without_following_a_later_candidate()
+    {
+        await using var db = await HistoryAsync(PromotionWomRecovery.ReconciledEvent, JsonUtil.Serialize(new
+        {
+            CandidateId = 7, OwnerId = 1, Player = "Original", RequestedRole = "Commander",
+            ObservedRole = "Captain", HandledBy = "Verifier", Details = "private response"
+        }));
+        var service = new ReadOnlyConsoleQueryService(db, Config);
+        var entry = Assert.Single((await service.GetActivityAsync(null, null, null, null, null, null, null, 10, default)).Items);
+        Assert.Equal("Original", entry.PlayerName);
+        Assert.Null(entry.PlayerId);
+        Assert.Equal("Verifier", entry.Actor);
+        Assert.Contains("observation only", entry.Label);
+        Assert.Contains(entry.Evidence, x => x.Label == "Observed role" && x.Value == "Captain");
+        Assert.DoesNotContain(entry.Evidence, x => x.Value is { } value &&
+            (value.Contains("General") || value.Contains("private response")));
+        var legacy = Assert.Single(Value<IEnumerable<ActivityEventDto>>(await new ActivityController(db).Get(null, null, default)));
+        Assert.Null(legacy.SubjectPlayerId);
+        Assert.Equal(entry.Label, legacy.Title);
+        Assert.DoesNotContain(legacy.Details, x => x.Value.Contains("private response") || x.Value == "General");
+    }
+
     [Theory]
     [InlineData("Rejected", 403, "DONE", "rejected")]
     [InlineData("NotSent", null, "DONE", "not sent")]

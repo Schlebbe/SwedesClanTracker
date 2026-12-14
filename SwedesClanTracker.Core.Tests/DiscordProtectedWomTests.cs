@@ -1,4 +1,6 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
 using SwedesClanTracker.Core.Tests.Postgres;
 using SwedesClanTracker.Worker;
 
@@ -6,6 +8,59 @@ namespace SwedesClanTracker.Core.Tests;
 
 public sealed partial class DiscordMissingActionBehaviorTests
 {
+    [Fact]
+    public async Task Discord_approval_reports_a_journal_deadline_without_handling_the_card()
+    {
+        await using var db = new TrackerDbContext(new DbContextOptionsBuilder<TrackerDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).AddInterceptors(new DeadlineOnIntent()).Options);
+        var player = new Player { Username = "Synthetic", Status = PlayerStatus.ACTIVE, EligibleRank = "Commander" };
+        player.Snapshots.Add(new PlayerSnapshot { TotalLevel = 2200, Timestamp = DateTimeOffset.UtcNow });
+        var candidate = new PromotionCandidate
+        {
+            Player = player, OldRank = "Brassican", NewRank = "Commander", WomRoleAtEvaluation = "Brassican",
+            CandidateType = PromotionCandidateType.needs_wom_rank_update
+        };
+        db.Add(candidate);
+        await db.SaveChangesAsync();
+        db.Add(new LifecycleEvent
+        {
+            PlayerId = player.Id, EventType = "PROMOTION_DISCORD_POSTED", Status = "DONE",
+            MetadataJson = JsonUtil.Serialize(new
+            {
+                CandidateId = candidate.Id, PlayerName = player.Username, PostedPlayerId = player.Id,
+                ChannelId = 321, DiscordMessageId = 900, DiscordMatchCandidates = Array.Empty<object>()
+            })
+        });
+        await db.SaveChangesAsync();
+        var wom = new FakeWiseOldManClient(new Dictionary<string, string?> { [player.Username] = "Brassican" });
+        var responses = new List<string>();
+        await using var services = new ServiceCollection().AddSingleton(db)
+            .AddSingleton<IPromotionApprovalService>(new PromotionApprovalService(db, wom)).BuildServiceProvider();
+        using var worker = CreateWorker(services, new RecordingHttpClientFactory(), new()
+        {
+            RespondToComponentAsync = (_, text, _) => { responses.Add(text); return Task.CompletedTask; },
+            UpdateComponentMessageAsync = (_, _) => throw new InvalidOperationException("Unexpected Discord edit")
+        });
+        await InvokeHandlerAsync(worker, "ProcessButtonActionAsync", CreateComponent(), ["promo", "approve", candidate.Id.ToString()]);
+        Assert.Contains("timed out", Assert.Single(responses));
+        Assert.Equal(0, wom.Writes);
+        Assert.Single(await db.LifecycleEvents.AsNoTracking().ToListAsync());
+        Assert.Equal(PromotionStatus.PENDING, candidate.Status);
+        Assert.Equal("Brassican", player.CurrentRank);
+    }
+
+    private sealed class DeadlineOnIntent : SaveChangesInterceptor
+    {
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (eventData.Context!.ChangeTracker.Entries<LifecycleEvent>()
+                .Any(e => e.State == EntityState.Added && e.Entity.EventType == LifecycleActionHistory.PromotionWriteAttempt))
+                throw new TimeoutException();
+            return ValueTask.FromResult(result);
+        }
+    }
+
     [Theory]
     [InlineData(" mEmBeR ")]
     [InlineData("Imp")]
@@ -49,6 +104,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
     [InlineData("duplicate")]
     [InlineData("dash-duplicate")]
     [InlineData("open-attempt")]
+    [InlineData("reconciled", "Commander", true)]
     [InlineData("merge-during-read")]
     [InlineData("rank-during-read")]
     [InlineData("requeue-during-read")]
@@ -76,7 +132,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
     {
         var (player, required) = reuse
             ? (await db.Players.SingleAsync(), await db.LifecycleEvents.SingleAsync(x => x.EventType == "WOM_RANK_MISMATCH_REQUIRED"))
-            : await SeedMismatchAsync(db, "Captain", "Brassican");
+            : await SeedMismatchAsync(db, "Captain", change == "reconciled" ? "Commander" : "Brassican");
         var state = new FakeMessageState();
         var channel = CreateFakeMessageChannel(state, 321UL, 900UL);
         var responses = new List<string>();
@@ -105,19 +161,27 @@ public sealed partial class DiscordMissingActionBehaviorTests
         if (change == "renamed") player.Username = "Someone Else";
         if (change == "duplicate") db.Add(new Player { Username = "test_player" });
         if (change == "dash-duplicate") db.Add(new Player { Username = "test-player" });
-        if (change == "open-attempt")
+        if (change is "open-attempt" or "reconciled")
             db.Add(new LifecycleEvent
             {
                 PlayerId = player.Id, EventType = "PROMOTION_WOM_WRITE_ATTEMPT",
                 MetadataJson = JsonUtil.Serialize(new
                 {
                     CandidateId = 987, PlayerId = player.Id, Player = player.Username,
-                    OldRank = "Brassican", RequestedRole = "General", Outcome = "Unknown"
+                    OldRank = "Brassican", RequestedRole = change == "reconciled" ? "Commander" : "General", Outcome = "Unknown"
                 })
             });
         await db.SaveChangesAsync();
         var standing = player.CurrentRank;
         db.ChangeTracker.Clear();
+        if (change == "reconciled")
+        {
+            var recovery = new PromotionWomRecovery(db, wom);
+            var review = Assert.Single(await recovery.ListAsync(default));
+            Assert.True((await recovery.ReconcileAsync(review.AttemptId, review.ReviewVersion!, "operator", default)).Reconciled);
+            Assert.Equal(0, wom.Writes);
+            db.ChangeTracker.Clear();
+        }
         wom.DuringRoleRead = async _ =>
         {
             if (change == "offline") throw new HttpRequestException();
@@ -144,6 +208,6 @@ public sealed partial class DiscordMissingActionBehaviorTests
         Assert.Equal(allowed ? 1 : 0, await db.LifecycleEvents.CountAsync(x => x.EventType == "WOM_RANK_MISMATCH_ACTION_APPLIED"));
         var description = (state.ModifiedEmbed ?? state.SentEmbed)!.Description;
         Assert.Contains("Set WOM to Captain", description);
-        Assert.Contains("Set tracker to Brassican", description);
+        Assert.Contains(change == "reconciled" ? "Set tracker to Commander" : "Set tracker to Brassican", description);
     }
 }

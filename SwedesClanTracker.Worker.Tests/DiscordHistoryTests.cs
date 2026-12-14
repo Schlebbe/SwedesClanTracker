@@ -29,6 +29,20 @@ public sealed class DiscordHistoryTests
     }
 
     [Fact]
+    public void Hold_review_is_an_observation_not_a_role_write_or_candidate_approval()
+    {
+        var field = Render(PromotionWomRecovery.ReconciledEvent,
+            """{"Player":"Original","RequestedRole":"Commander","ObservedRole":"Captain","HandledBy":"Verifier"}""");
+        Assert.Contains("observation only", field.Name);
+        Assert.Contains("Observed role: Captain", field.Value);
+        Assert.Contains("Original", field.Value);
+        Assert.Contains("Verifier", field.Value);
+        Assert.DoesNotContain("Carrier", field.Value);
+        Assert.DoesNotContain("General", field.Value);
+        Assert.DoesNotContain("approved", field.Value);
+    }
+
+    [Fact]
     public void History_embed_keeps_the_original_target_of_a_rejected_role_request()
     {
         var field = Render("PROMOTION_WOM_WRITE_ATTEMPT",

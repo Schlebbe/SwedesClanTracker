@@ -389,7 +389,7 @@ public class ActivityController(TrackerDbContext db) : ControllerBase
         var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         // Only the allowlisted history facts belong to a write attempt. Never
         // flatten provider responses or merge in a candidate's later status.
-        if (eventType == LifecycleActionHistory.PromotionWriteAttempt) return values;
+        if (eventType is LifecycleActionHistory.PromotionWriteAttempt or PromotionWomRecovery.ReconciledEvent) return values;
         try
         {
             using var doc = JsonDocument.Parse(metadataJson);

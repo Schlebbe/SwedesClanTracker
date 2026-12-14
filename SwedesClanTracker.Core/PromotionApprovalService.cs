@@ -193,6 +193,9 @@ public sealed class PromotionApprovalService(
             if (!check.CanWrite)
                 return new(false, false, candidate.CandidateType,
                     "The current Wise Old Man role is missing or protected. Check the roster before approving.");
+            if (pending.ObservedFloor is int floor && RankRules.RankOrder(womRoleBefore!) < floor)
+                return new(false, false, candidate.CandidateType,
+                    "Wise Old Man shows a lower role than the admin verified. Check the roster before using a separate role action.");
             if (RankRules.RankOrder(womRoleBefore ?? "") > RankRules.RankOrder(candidate.NewRank))
                 return new(false, false, candidate.CandidateType,
                     "Wise Old Man already shows a higher role than this promotion. Review the role separately.");
@@ -214,30 +217,49 @@ public sealed class PromotionApprovalService(
                 if (pending.BlocksWrite(womRoleBefore))
                     return new(false, false, candidateType, PromotionWomAttempt.Verify);
 
-                // Commit evidence outside the approval transaction. Never release
-                // the row locks to persist the intent or reuse their connection.
-                await using var journal = db.CreatePromotionJournal();
-                if (db.Database.IsNpgsql())
-                {
-                    if (System.Transactions.Transaction.Current is not null ||
-                        ReferenceEquals(db.Database.GetDbConnection(), journal.Database.GetDbConnection()))
-                        return Unavailable(candidateType, "An independent role-write record is unavailable.");
-                    await journal.Database.OpenConnectionAsync(timeout.Token);
-                }
                 var attempt = new PromotionWomAttempt(candidate.Id, player.Id, player.Username,
-                    candidate.OldRank, candidate.NewRank, womRoleBefore, handledBy, source);
-                write = await attempt.StartAsync(journal, timeout.Token);
-                rejection = await CheckEligibilityAsync(candidate, player, ct, pending.RequiresVerification);
-                if (rejection is not null || timeout.IsCancellationRequested)
+                    candidate.OldRank, candidate.NewRank, womRoleBefore, handledBy, source, AttemptKey: Guid.NewGuid());
+                bool inserting = false, dispatchStarted = false;
+                try
                 {
-                    await attempt.RecordAsync(journal, write, null);
-                    ct.ThrowIfCancellationRequested();
-                    return rejection is null ? Unavailable(candidateType, "The role check timed out.") :
-                        new(false, false, candidateType, rejection);
-                }
+                    // Commit evidence outside the approval transaction. Never release
+                    // the row locks to persist the intent or reuse their connection.
+                    await using var journal = db.CreatePromotionJournal();
+                    if (db.Database.IsNpgsql())
+                    {
+                        if (System.Transactions.Transaction.Current is not null ||
+                            ReferenceEquals(db.Database.GetDbConnection(), journal.Database.GetDbConnection()))
+                            return Unavailable(candidateType, "An independent role-write record is unavailable.");
+                        await journal.Database.OpenConnectionAsync(timeout.Token);
+                    }
+                    inserting = true;
+                    write = await attempt.StartAsync(journal, timeout.Token);
+                    rejection = await CheckEligibilityAsync(candidate, player, ct, pending.RequiresVerification);
+                    if (rejection is not null || timeout.IsCancellationRequested)
+                    {
+                        await attempt.RecordAsync(journal, write, null);
+                        ct.ThrowIfCancellationRequested();
+                        return rejection is null ? Unavailable(candidateType, "The role check timed out. No update was sent.") :
+                            new(false, false, candidateType, rejection);
+                    }
 
-                womUpdate = await check.UpdateAsync(candidate.NewRank, timeout.Token);
-                await attempt.RecordAsync(journal, write, womUpdate);
+                    // From here even a timeout while recording the response may
+                    // follow an applied PUT. Never compensate it as NotSent.
+                    dispatchStarted = true;
+                    womUpdate = await check.UpdateAsync(candidate.NewRank, timeout.Token);
+                    await attempt.RecordAsync(journal, write, womUpdate);
+                    ct.ThrowIfCancellationRequested();
+                }
+                catch (Exception ex) when (PromotionWomAttempt.IsTimeout(ex))
+                {
+                    var possibleDispatch = dispatchStarted && womUpdate?.NotSent != true;
+                    var closed = !inserting || (!possibleDispatch && await attempt.TryCloseUnsentAsync(db));
+                    ct.ThrowIfCancellationRequested();
+                    if (possibleDispatch)
+                        return Unavailable(candidateType, "Confirmation timed out. Wise Old Man may have changed. Verify the roster first.");
+                    return Unavailable(candidateType, "The role-write record timed out. No update was sent." +
+                        (closed ? "" : " If a hold remains, check /api/promotions/wom-attempts."));
+                }
                 if (!womUpdate.Success)
                     return new(false, IsRetryableWomFailure(womUpdate), candidateType,
                         "Wise Old Man did not confirm the role update. The promotion remains pending. Retry to recheck the role.",
@@ -264,8 +286,8 @@ public sealed class PromotionApprovalService(
             ? "Wise Old Man already matched the candidate when it was evaluated; database rank updated without a Wise Old Man request."
             : "A fresh Wise Old Man check matched the target. Database rank updated without a role write.");
 
-        // Close only exact owner/target matches. Keep the prior actor and
-        // outcome separate, even if a different promotion is approved later.
+        // Close only exact attempt matches and observations the tracker has
+        // caught up to. The prior actor and outcome remain separate.
         foreach (var previous in pending.Matching) previous.Status = "DONE";
         var applied = write ?? new LifecycleEvent { PlayerId = player.Id };
         if (write is null) db.Add(applied);
@@ -307,8 +329,9 @@ public sealed class PromotionApprovalService(
         {
             return (await wiseOldManClient.CheckRoleForUpdateAsync(username, timeout), null);
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        catch (Exception ex) when (PromotionWomAttempt.IsTimeout(ex))
         {
+            ct.ThrowIfCancellationRequested();
             return (null, Unavailable(type, "Wise Old Man did not respond in time."));
         }
         catch (WiseOldManRateLimitException)

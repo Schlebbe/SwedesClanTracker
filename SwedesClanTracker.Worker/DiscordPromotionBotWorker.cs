@@ -92,6 +92,7 @@ public class DiscordPromotionBotWorker(
     [
         "PROMOTION_CANDIDATE_CREATED",
         LifecycleActionHistory.PromotionWriteAttempt,
+        PromotionWomRecovery.ReconciledEvent,
         "PROMOTION_DISCORD_ACTION_APPLIED",
         "PROMOTION_DISCORD_RANK_ACTION_APPLIED",
         "NEW_PLAYER",
@@ -3831,6 +3832,8 @@ public class DiscordPromotionBotWorker(
                 womDisplayName = womUpdate.DisplayName;
                 womRankAfter = updatedRole ?? requestedRole;
             }
+            await PromotionWomRecovery.RetireObservationsAsync(
+                db, player.Id, player.Username, importing ? player.CurrentRank : null, CancellationToken.None);
             await CloseOpenLifecycleEventsAsync(db, player.Id, "WOM_RANK_MISMATCH_IGNORED");
         }
         foreach (var ev in matchingOpenMismatches) ev.Status = "DONE";
@@ -11260,7 +11263,7 @@ public class DiscordPromotionBotWorker(
     private static string? GetHistoryPlayerName(HistoryEventRow row)
     {
         // A slash command or WOM-only event may use an unrelated player as its storage FK.
-        if (row.EventType is LifecycleActionHistory.PromotionWriteAttempt or
+        if (row.EventType is LifecycleActionHistory.PromotionWriteAttempt or PromotionWomRecovery.ReconciledEvent or
             "WOM_ROLE_UPDATE_APPLIED" or "WOM_RANK_MISMATCH_ACTION_APPLIED" or "WOM_ONLY_ACTION_APPLIED")
             return row.History?.Target;
 
@@ -11309,7 +11312,8 @@ public class DiscordPromotionBotWorker(
     private static bool IsDiscordActionHistoryEvent(string eventType)
     {
         return eventType.EndsWith("_ACTION_APPLIED", StringComparison.OrdinalIgnoreCase) ||
-            eventType is LifecycleActionHistory.PromotionWriteAttempt or "WOM_ROLE_UPDATE_APPLIED" or "DISCORD_MARK_RENAME_SUSPECT";
+            eventType is LifecycleActionHistory.PromotionWriteAttempt or PromotionWomRecovery.ReconciledEvent or
+                "WOM_ROLE_UPDATE_APPLIED" or "DISCORD_MARK_RENAME_SUSPECT";
     }
 
     private static string FormatHistoryEventName(string eventType)
@@ -12469,7 +12473,7 @@ Shows all currently ignored players in:
                 (recheck is not null && !await recheck(ct)) || !await SameOwnerAsync())
                 return WomRoleUpdateResult.Blocked(ReviewCases.Stale);
             if (await PromotionApprovalService.HasUnresolvedWomAttemptAsync(db, owner?.Id, name, ct))
-                return WomRoleUpdateResult.Blocked("A prior promotion may already have changed Wise Old Man. Verify its role and reconcile the promotion first. No update was sent.");
+                return WomRoleUpdateResult.Blocked("A prior promotion may already have changed Wise Old Man. Have an admin verify it at /api/promotions/wom-attempts. No update was sent.");
             return await check.UpdateAsync(target, ct);
         }
         catch (Exception ex) when (ex is HttpRequestException or WiseOldManRateLimitException or
@@ -12732,6 +12736,9 @@ Shows all currently ignored players in:
                 await db.Database.ExecuteSqlInterpolatedAsync(
                     $"""SELECT 1 FROM "Players" WHERE "Id" = {owner!.Id} FOR UPDATE""");
             update = await UpdateCheckedWomRoleAsync(db, wom, name, role, owner);
+            if (update.Success && owner is not null &&
+                await PromotionWomRecovery.RetireObservationsAsync(db, owner.Id, owner.Username, null, CancellationToken.None))
+                await db.SaveChangesAsync();
             if (tx is not null) await tx.CommitAsync();
         }
 

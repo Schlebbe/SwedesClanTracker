@@ -112,6 +112,7 @@ public class PromotionsController(
                 c.PlayerId,
                 p.Username,
                 Success = approval.Approved,
+                approval.Retryable,
                 approval.Details,
                 UpdatedRole = approval.WomUpdate?.UpdatedRole,
                 approval.CandidateType

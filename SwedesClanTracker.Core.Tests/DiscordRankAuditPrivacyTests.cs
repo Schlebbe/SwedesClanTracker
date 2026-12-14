@@ -298,10 +298,12 @@ public sealed class DiscordRankAuditPrivacyTests
     [Theory]
     [InlineData("open-attempt", false)]
     [InlineData("open-alias", false)]
+    [InlineData("reconciled", true)]
     [InlineData("resolved", true)]
     public async Task Manual_role_command_cannot_bypass_an_unresolved_promotion(string attempt, bool allowed)
     {
-        var trace = await DispatchAsync("wom-role-update", current: "Brassican", identity: attempt);
+        var trace = await DispatchAsync("wom-role-update", current: attempt == "reconciled" ? "Commander" : "Brassican", identity: attempt);
+        if (attempt == "reconciled") Assert.Equal(["fresh", "fresh", "put:captain"], trace.Wom.Calls);
         Assert.Equal(allowed, trace.Wom.Calls.Contains("put:captain"));
         var audit = trace.RoleAudit!.Value;
         Assert.Equal(allowed, audit.GetProperty("Success").GetBoolean());
@@ -378,7 +380,7 @@ public sealed class DiscordRankAuditPrivacyTests
             });
             await db.SaveChangesAsync();
         }
-        if (identity is "open-attempt" or "open-alias" or "resolved")
+        if (identity is "open-attempt" or "open-alias" or "resolved" or "reconciled")
         {
             var ownerId = identity == "open-alias" ? 99 : (await db.Players.SingleAsync()).Id;
             db.Add(new LifecycleEvent
@@ -388,12 +390,18 @@ public sealed class DiscordRankAuditPrivacyTests
                 MetadataJson = JsonUtil.Serialize(new
                 {
                     CandidateId = 123, PlayerId = ownerId, Player = identity == "open-alias" ? "fixture-" : "Fixture",
-                    OldRank = "Brassican", RequestedRole = "General", Outcome = "Unknown"
+                    OldRank = "Brassican", RequestedRole = identity == "reconciled" ? "Commander" : "General", Outcome = "Unknown"
                 })
             });
             await db.SaveChangesAsync();
         }
 
+        if (identity == "reconciled")
+        {
+            var recovery = new PromotionWomRecovery(db, recorder.Wom);
+            var review = Assert.Single(await recovery.ListAsync(default));
+            Assert.True((await recovery.ReconcileAsync(review.AttemptId, review.ReviewVersion!, "operator", default)).Reconciled);
+        }
         var scopes = services.GetRequiredService<IServiceScopeFactory>();
         using var worker = new DiscordPromotionBotWorker(
             scopes, new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
@@ -416,6 +424,9 @@ public sealed class DiscordRankAuditPrivacyTests
         }
         var dispatch = typeof(DiscordPromotionBotWorker).GetMethod("HandleSlashCommandAsync", Instance)!;
         await (Task)dispatch.Invoke(worker, [command])!;
+        if (identity == "reconciled")
+            Assert.Equal("DONE", (await db.LifecycleEvents.AsNoTracking()
+                .SingleAsync(e => e.EventType == PromotionWomRecovery.ReconciledEvent)).Status);
         Assert.All(recorder.Endpoints, endpoint =>
         {
             Assert.Contains("/synthetic-interaction", endpoint);

@@ -32,6 +32,7 @@ public sealed record LifecycleActionHistory(
         {
             PriorityUpdateRequest.EventType => "Priority update",
             PromotionWriteAttempt => "Wise Old Man role request",
+            PromotionWomRecovery.ReconciledEvent => "Wise Old Man hold review",
             "PROMOTION_DISCORD_ACTION_APPLIED" => "Promotion",
             "PROMOTION_DISCORD_RANK_ACTION_APPLIED" => "Discord rank update",
             "WOM_ROLE_UPDATE_APPLIED" => "Wise Old Man role update",
@@ -72,6 +73,16 @@ public sealed record LifecycleActionHistory(
                 _ => null
             });
             return Result($"{category} failed");
+        }
+
+        if (eventType == PromotionWomRecovery.ReconciledEvent)
+        {
+            if (Text("RequestedRole") is not { } requested || !RankRules.IsKnownClanRank(requested) ||
+                Text("ObservedRole") is not { } observed || !RankRules.IsKnownClanRank(observed) ||
+                RankRules.RankOrder(observed) < RankRules.RankOrder(requested)) return Unknown();
+            Fact("Requested role", requested);
+            Fact("Observed role", observed);
+            return Result("Wise Old Man hold reconciled (observation only)");
         }
 
         if (eventType == PromotionWriteAttempt)

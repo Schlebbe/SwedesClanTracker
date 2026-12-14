@@ -53,12 +53,13 @@ internal readonly record struct ActivitySubject(int? PlayerId, string? Name, Pro
         // carry the FK, including a rename-guard cleanup of a WOM-only card.
         if (NoPlayerEvents.Contains(row.EventType)) return default;
 
-        if (row.EventType == LifecycleActionHistory.PromotionWriteAttempt)
+        if (row.EventType is LifecycleActionHistory.PromotionWriteAttempt or PromotionWomRecovery.ReconciledEvent)
         {
             // Merges transfer the candidate and the event FK, not the original request.
             var target = LifecycleActionHistory.Read(row.EventType, row.MetadataJson)?.Target;
             var known = target != null && row.PlayerId > 0 &&
-                        LifecycleMetadataMatcher.HasIntProperty(row.MetadataJson, "PlayerId", row.PlayerId) &&
+                        LifecycleMetadataMatcher.HasIntProperty(row.MetadataJson,
+                            row.EventType == PromotionWomRecovery.ReconciledEvent ? "OwnerId" : "PlayerId", row.PlayerId) &&
                         string.Equals(target, row.Owner, StringComparison.OrdinalIgnoreCase);
             return new(known ? row.PlayerId : null, target);
         }
@@ -86,7 +87,7 @@ internal readonly record struct ActivitySubject(int? PlayerId, string? Name, Pro
 
     private static int CandidateId(ActivitySource row)
     {
-        if (row.EventType == LifecycleActionHistory.PromotionWriteAttempt) return 0;
+        if (row.EventType is LifecycleActionHistory.PromotionWriteAttempt or PromotionWomRecovery.ReconciledEvent) return 0;
         if (!row.EventType.StartsWith("PROMOTION_", StringComparison.Ordinal) &&
             row.EventType != "DISCORD_MARK_RENAME_SUSPECT") return 0;
         var json = row.MetadataJson;
