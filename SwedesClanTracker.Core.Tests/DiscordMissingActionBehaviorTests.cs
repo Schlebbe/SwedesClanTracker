@@ -334,6 +334,10 @@ public sealed partial class DiscordMissingActionBehaviorTests
             messageState,
             ExpectedMissingButtonIds(cardType, originalPrevious.Id, await VersionAsync(db, originalPrevious.Id)));
 
+        var remove = Assert.Single(ReadMessageButtons(messageState.Message!), x => x.CustomId.Contains(":remove:"));
+        Assert.Equal(isWomCard ? "Remove from Temple (keep history)" : "Remove from WOM (keep history)", remove.Label);
+        Assert.Equal("Danger", remove.Style);
+
         // Open the merge review and run the same suppression path used by the
         // worker before a merge card is posted.
         db.LifecycleEvents.AddRange(
@@ -1587,7 +1591,9 @@ public sealed partial class DiscordMissingActionBehaviorTests
         if (customIdProperty?.GetValue(component) is string customId && !string.IsNullOrWhiteSpace(customId))
         {
             var disabled = component.GetType().GetProperty("IsDisabled")?.GetValue(component) is bool value && value;
-            yield return new DiscordButtonState(customId, disabled);
+            var label = component.GetType().GetProperty("Label")?.GetValue(component) as string;
+            var style = component.GetType().GetProperty("Style")?.GetValue(component)?.ToString();
+            yield return new DiscordButtonState(customId, disabled, label, style);
         }
 
         var childrenProperty = component.GetType().GetProperty("Components");
@@ -1605,7 +1611,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         return document.RootElement.GetProperty(propertyName).GetUInt64();
     }
 
-    private sealed record DiscordButtonState(string CustomId, bool IsDisabled);
+    private sealed record DiscordButtonState(string CustomId, bool IsDisabled, string? Label, string? Style);
 
     private static void CaptureComponentCollection(FakeMessageState state, object? messageComponent, bool supplied)
     {

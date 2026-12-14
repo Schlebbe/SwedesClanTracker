@@ -1665,7 +1665,7 @@ public class DiscordPromotionBotWorker(
             if (choice?.Player.Username != candidate.Username || choice.Player.Status != candidate.Status) continue;
             var label = ShortenHistoryText($"{candidate.Username} ({candidate.CurrentRank})", 100);
             var description = candidate.Status == PlayerStatus.REMOVED_CONFIRMED
-                ? "Removed tracker record"
+                ? "Marked removed; history kept"
                 : "Missing from current roster";
             menu.AddOption(
                 label,
@@ -6557,7 +6557,7 @@ public class DiscordPromotionBotWorker(
             var buttons = new ComponentBuilder()
                 .WithButton("Add back to Temple", $"missing:add:{player.Id}:{review.Version}", ButtonStyle.Success)
                 .WithButton("Review rename", $"missingrename:choose:{player.Id}:{review.Version}", ButtonStyle.Primary)
-                .WithButton("Remove from DB", $"missing:remove:{player.Id}:{review.Version}", ButtonStyle.Danger);
+                .WithButton("Remove from WOM (keep history)", $"missing:remove:{player.Id}:{review.Version}", ButtonStyle.Danger);
 
             var postedEvent = await db.LifecycleEvents
                 .Where(x => x.EventType == "TEMPLE_MISSING_DISCORD_POSTED" && x.PlayerId == ev.PlayerId)
@@ -6795,7 +6795,7 @@ public class DiscordPromotionBotWorker(
             var buttons = new ComponentBuilder()
                 .WithButton("Reinstate in WiseOldMan", $"wommissing:reinstate:{player.Id}:{review.Version}", ButtonStyle.Success)
                 .WithButton("Review rename", $"missingrename:choose:{player.Id}:{review.Version}", ButtonStyle.Primary)
-                .WithButton("Remove from Temple + DB", $"wommissing:remove:{player.Id}:{review.Version}", ButtonStyle.Danger);
+                .WithButton("Remove from Temple (keep history)", $"wommissing:remove:{player.Id}:{review.Version}", ButtonStyle.Danger);
 
             var postedEvent = await db.LifecycleEvents
                 .Where(x => x.EventType == "WOM_MISSING_DISCORD_POSTED" && x.PlayerId == ev.PlayerId)
@@ -12177,7 +12177,7 @@ Shows all currently ignored players in:
             $"Previous name: `{previousUsername}`\n" +
             $"New name: `{newUsername}`\n\n" +
             "Next step: manually confirm/update the name change on TempleOSRS so the new profile receives the old Temple history.\n\n" +
-            "Do not remove the player from DB or add/remove plain group membership as the primary fix.";
+            "Do not mark the player removed or change group membership as the primary fix.";
 
         var builder = new EmbedBuilder()
             .WithTitle("Temple Name Change Needed")

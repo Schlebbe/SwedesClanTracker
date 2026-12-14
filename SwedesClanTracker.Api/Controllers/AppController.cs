@@ -186,7 +186,7 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
             var recommendedAction = isMerge ? "Confirm suggested previous player" : "Validate identity before add/remove";
             var alternatives = isMerge
                 ? new[] { "Pick different previous", "Abort rename" }
-                : new[] { "Add back to Temple", "Remove from DB" };
+                : new[] { "Add back to Temple", "Mark removed in tracker" };
 
             var evidence = new List<string>
             {
@@ -219,7 +219,7 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
                 alternatives,
                 isMerge
                     ? "Abort rename can create duplicate player timelines."
-                    : "Remove from DB permanently drops snapshots and lifecycle history.");
+                    : "Removal can also change group membership. The tracker keeps snapshots and lifecycle history.");
 
             return Ok(detail);
         }

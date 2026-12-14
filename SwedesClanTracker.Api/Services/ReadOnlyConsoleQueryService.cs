@@ -659,7 +659,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
                 observations.Add($"Temple membership review signal is open for {subjectName}.");
                 actions = Actions(
                     ("add-temple", "Add back to Temple and ensure WOM membership", "safe", false),
-                    ("remove-wom-delete", "Remove from WOM and permanently delete the tracker record", "danger", true));
+                    ("remove-wom-delete", "Remove from WOM and mark removed in tracker (history kept)", "danger", true));
                 break;
             case "wom-missing":
                 AddEvidence(evidence, "Temple membership", Pick(metadata, "InTemple", "TempleMembership"), lifecycle.CreatedAt);
@@ -667,7 +667,7 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
                 observations.Add($"Wise Old Man membership review signal is open for {subjectName}.");
                 actions = Actions(
                     ("reinstate-wom", "Reinstate in WOM", "safe", false),
-                    ("remove-temple-delete", "Remove from Temple and permanently delete the tracker record", "danger", true));
+                    ("remove-temple-delete", "Remove from Temple and mark removed in tracker (history kept)", "danger", true));
                 break;
             case "wom-only":
                 AddEvidence(evidence, "WOM role", Pick(metadata, "ActualWomRole"), lifecycle.CreatedAt);
