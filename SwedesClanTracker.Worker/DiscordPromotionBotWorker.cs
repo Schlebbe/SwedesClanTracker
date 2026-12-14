@@ -822,11 +822,6 @@ public class DiscordPromotionBotWorker(
         }
         if (parts[0] == "womrank")
         {
-            if (parts.Length is not (3 or 4))
-            {
-                await RespondToComponentAsync(component, "Unknown action.", ephemeral: true);
-                return;
-            }
             await HandleWomRankMismatchButtonAsync(component, parts);
             return;
         }
@@ -3657,9 +3652,17 @@ public class DiscordPromotionBotWorker(
             await RespondToComponentAsync(component, "Unknown action.", ephemeral: true);
             return;
         }
+        // Unversioned cards cannot prove which role the operator saw. The next
+        // posting pass patches them in place. Other actions retain their format.
+        var importing = action == "sync_wom_to_db";
+        if (importing ? parts.Length != 5 : parts.Length is not (3 or 4))
+        {
+            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
+            return;
+        }
         if (!int.TryParse(parts[2], out var playerId)) return;
         int? requiredEventId = null;
-        if (parts.Length == 4)
+        if (parts.Length >= 4)
         {
             if (!int.TryParse(parts[3], out var parsedRequiredEventId))
             {
@@ -3672,6 +3675,18 @@ public class DiscordPromotionBotWorker(
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
         var wiseOldMan = scope.ServiceProvider.GetRequiredService<IWiseOldManClient>();
+
+        // A roster scan may replace the role on the same open row. Read both
+        // sides under the same locks used for other review decisions.
+        await using var tx = importing && db.Database.IsNpgsql()
+            ? await db.Database.BeginTransactionAsync() : null;
+        if (tx is not null)
+        {
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                SELECT 1 FROM "Players" WHERE "Id" = {playerId} FOR UPDATE;
+                SELECT 1 FROM "LifecycleEvents" WHERE "PlayerId" = {playerId} AND "Id" = {requiredEventId} FOR UPDATE;
+                """);
+        }
 
         var player = await db.Players.FirstOrDefaultAsync(x => x.Id == playerId);
         var openMismatches = await db.LifecycleEvents
@@ -3698,11 +3713,7 @@ public class DiscordPromotionBotWorker(
             return;
         }
 
-        var metadataSource = matchingOpenMismatches.LastOrDefault() ??
-            openMismatches.LastOrDefault() ??
-            clickedPostedEvent ??
-            latestPostedEvent;
-        var metadata = ReadLifecycleMetadata(metadataSource?.MetadataJson ?? "{}");
+        var metadata = ReadLifecycleMetadata(matchingOpenMismatches[^1].MetadataJson);
         var playerName = player?.Username ?? PickLifecycleValue(metadata, "Player", "Username") ?? "Unknown player";
         var expectedRank = PickLifecycleValue(metadata, "ExpectedRank") ?? player?.CurrentRank ?? "Unknown";
         var actualWomRole = PickLifecycleValue(metadata, "ActualWomRole") ?? "Unknown";
@@ -3717,6 +3728,23 @@ public class DiscordPromotionBotWorker(
         var womRankBefore = actualWomRole;
         var womRankAfter = actualWomRole;
         var closedRequiredEventIds = matchingOpenMismatches.Select(x => x.Id).ToArray();
+        if (importing)
+        {
+            if (requiredEventId is not int id || player is null ||
+                GetWomRankImport(player, id, metadata) is not { } import || import.Version != parts[4] ||
+                clickedPostedEvent is null || clickedPostedEvent != latestPostedEvent ||
+                ExtractInt(clickedPostedEvent.MetadataJson, "RequiredEventId") != id ||
+                ExtractUlong(clickedPostedEvent.MetadataJson, "ChannelId") != component.Channel.Id ||
+                GetWomRankImport(player, id, ReadLifecycleMetadata(clickedPostedEvent.MetadataJson)) != import)
+            {
+                await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
+                return;
+            }
+
+            player.CurrentRank = import.Rank;
+            dbRankAfter = player.CurrentRank;
+            await CloseOpenLifecycleEventsAsync(db, player.Id, "WOM_RANK_MISMATCH_IGNORED");
+        }
         var shouldCloseMismatch = action is not "sync_db_to_wom";
         foreach (var ev in matchingOpenMismatches)
         {
@@ -3727,21 +3755,7 @@ public class DiscordPromotionBotWorker(
         }
         var closedActiveMismatch = shouldCloseMismatch && closedRequiredEventIds.Length > 0;
 
-        if (action == "sync_wom_to_db")
-        {
-            if (player is null)
-            {
-                await RespondToComponentAsync(component, "Player not found.", ephemeral: true);
-                return;
-            }
-
-            player.CurrentRank = actualWomRole;
-            dbRankAfter = player.CurrentRank;
-
-            // Re-enable mismatch tracking after an explicit sync decision.
-            await CloseOpenLifecycleEventsAsync(db, player.Id, "WOM_RANK_MISMATCH_IGNORED");
-        }
-        else if (action == "sync_db_to_wom")
+        if (action == "sync_db_to_wom")
         {
             var womUpdate = await ExecuteWomRoleUpdateForPlayerAsync(playerName, requestedRole);
             womHttpStatus = womUpdate.HttpStatus;
@@ -3837,6 +3851,7 @@ public class DiscordPromotionBotWorker(
 
         await wiseOldMan.InvalidateCacheAsync(CancellationToken.None);
         await db.SaveChangesAsync();
+        if (tx is not null) await tx.CommitAsync();
 
         var handled = (action, closedActiveMismatch) switch
         {
@@ -7132,11 +7147,13 @@ public class DiscordPromotionBotWorker(
             var actualWomRole = PickLifecycleValue(metadata, "ActualWomRole") ?? "Unknown";
             var direction = GetWomRankMismatchDirection(expectedRank, actualWomRole);
             var discordGuess = await GuessDiscordMemberForPlayerAsync(db, player.Id, player.Username, ct);
-            var embed = BuildWomRankMismatchEmbed(player.Username, expectedRank, actualWomRole, direction, discordGuess);
-            var components = BuildWomRankMismatchComponents(player.Id, ev.Id, expectedRank, actualWomRole);
+            var import = GetWomRankImport(player, ev.Id, metadata);
+            var embed = BuildWomRankMismatchEmbed(player.Username, expectedRank, actualWomRole, direction, discordGuess, import);
+            var components = BuildWomRankMismatchComponents(player.Id, ev.Id, expectedRank, import);
             var renderFingerprint = ComputeRenderFingerprint(new
             {
                 Type = "wom-rank-mismatch-card",
+                ImportVersion = import?.Version,
                 EventId = ev.Id,
                 PlayerId = player.Id,
                 player.Username,
@@ -12213,12 +12230,36 @@ Shows all currently ignored players in:
             .Build();
     }
 
+    private sealed record WomRankImport(string Rank, string Version);
+
+    private static WomRankImport? GetWomRankImport(Player player, int requiredId, Dictionary<string, string> metadata)
+    {
+        var subject = NormalizeUsername(PickLifecycleValue(metadata, "Username", "Player") ?? "");
+        var expected = RankRules.NormalizeRankName(PickLifecycleValue(metadata, "ExpectedRank") ?? "");
+        var actual = RankRules.NormalizeRankName(PickLifecycleValue(metadata, "ActualWomRole") ?? "");
+        var rank = RankRules.AssignableClanRanks.FirstOrDefault(x => string.Equals(x, actual, StringComparison.OrdinalIgnoreCase));
+        if (rank is null || player.Status != PlayerStatus.ACTIVE ||
+            subject.Length == 0 || !string.Equals(subject, NormalizeUsername(player.Username), StringComparison.OrdinalIgnoreCase) ||
+            expected.Length == 0 || !string.Equals(expected, RankRules.NormalizeRankName(player.CurrentRank), StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(expected, rank, StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        // Only the incoming rank must be assignable: a legacy DB rank can still be repaired.
+        // Do not bind to DetectedAt, which changes on every scan.
+        var version = ReviewCases.Fingerprint(new
+        {
+            player.Id, requiredId, Subject = subject.ToUpperInvariant(), Expected = expected.ToUpperInvariant(), rank
+        });
+        return new WomRankImport(rank, version);
+    }
+
     private static Embed BuildWomRankMismatchEmbed(
         string playerName,
         string expectedRank,
         string actualWomRole,
         string direction,
-        DiscordMemberGuessResult discordGuess)
+        DiscordMemberGuessResult discordGuess,
+        WomRankImport? import)
     {
         var directionText = direction switch
         {
@@ -12232,9 +12273,11 @@ Shows all currently ignored players in:
             "lower" => "lower",
             _ => "different"
         };
+        var syncOptions = import is null
+            ? "The WOM role can't be imported into the tracker. Only a current mismatch with an assignable clan rank can be imported."
+            : $"Select \"Sync to WOM ({import.Rank})\" to set both to {import.Rank}, or \"Sync to database ({expectedRank})\" to set both to {expectedRank}.";
         var description =
-            $"**Ingame (WOM)** is {rankMismatchLabel} than **database**.\n\n" +
-            $"Select \"Sync to WOM ({actualWomRole})\" to set both to {actualWomRole}, or \"Sync to database ({expectedRank})\" to set both to {expectedRank}.\n\n" +
+            $"**Ingame (WOM)** is {rankMismatchLabel} than **database**.\n\n{syncOptions}\n\n" +
             "Use **Dismiss** to review later, or **Ignore** to permanently allow this mismatch for this player.";
 
         var builder = new EmbedBuilder()
@@ -12251,12 +12294,15 @@ Shows all currently ignored players in:
             .Build();
     }
 
-    private static MessageComponent BuildWomRankMismatchComponents(int playerId, int requiredEventId, string expectedRank, string actualWomRole)
+    private static MessageComponent BuildWomRankMismatchComponents(int playerId, int requiredEventId, string expectedRank, WomRankImport? import)
     {
-        var womRankLabel = string.IsNullOrWhiteSpace(actualWomRole) ? "Unknown" : actualWomRole.Trim();
         var dbRankLabel = string.IsNullOrWhiteSpace(expectedRank) ? "Unknown" : expectedRank.Trim();
-        return new ComponentBuilder()
-            .WithButton($"Sync to WOM ({womRankLabel})", $"womrank:sync_wom_to_db:{playerId}:{requiredEventId}", ButtonStyle.Primary)
+        var builder = new ComponentBuilder();
+        if (import is not null)
+        {
+            builder.WithButton($"Sync to WOM ({import.Rank})", $"womrank:sync_wom_to_db:{playerId}:{requiredEventId}:{import.Version}", ButtonStyle.Primary);
+        }
+        return builder
             .WithButton($"Sync to database ({dbRankLabel})", $"womrank:sync_db_to_wom:{playerId}:{requiredEventId}", ButtonStyle.Primary)
             .WithButton("Dismiss", $"womrank:dismiss:{playerId}:{requiredEventId}", ButtonStyle.Secondary)
             .WithButton("Ignore tracking for this player", $"womrank:ignore:{playerId}:{requiredEventId}", ButtonStyle.Danger)

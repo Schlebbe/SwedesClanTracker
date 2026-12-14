@@ -1127,6 +1127,163 @@ public sealed class DiscordMissingActionBehaviorTests
         Assert.False(db.ChangeTracker.HasChanges());
     }
 
+    [Theory]
+    [InlineData("Member")]
+    [InlineData("  mEmBeR ")]
+    [InlineData("Imp")]
+    [InlineData("Recruit")]
+    [InlineData("Unknown")]
+    [InlineData("")]
+    [InlineData(null)]
+    public async Task Wom_rank_card_hides_non_clan_import_but_keeps_review_actions(string? role)
+    {
+        await using var db = CreateDbContext();
+        var (_, required) = await SeedMismatchAsync(db, "Brassican", role);
+        var state = new FakeMessageState();
+        var channel = CreateFakeMessageChannel(state, 321UL, 900UL);
+        await using var provider = BuildProvider(db, new FakeWiseOldManClient());
+        var worker = CreateWorker(provider, new RecordingHttpClientFactory(), new DiscordPromotionBotWorkerTestHooks
+        {
+            ResolveMessageChannelAsync = _ => Task.FromResult<object?>(channel)
+        });
+        SetWorkerDiscordState(worker, 321UL);
+
+        await InvokePrivateAsync(worker, "PostWomRankMismatchMessages", CancellationToken.None);
+
+        var suffix = $"{required.PlayerId}:{required.Id}";
+        AssertActualButtons(state, [$"womrank:sync_db_to_wom:{suffix}", $"womrank:dismiss:{suffix}", $"womrank:ignore:{suffix}"]);
+        Assert.Contains("can't be imported", state.Description);
+        Assert.DoesNotContain("Sync to WOM", state.Description);
+        Assert.Equal("OPEN", required.Status);
+    }
+
+    [Theory]
+    [InlineData("timestamp", "Brassican", true)]
+    [InlineData("timestamp", "Member", true)]
+    [InlineData("timestamp", "General", true)]
+    [InlineData("patched", "Brassican", false)]
+    [InlineData("different-message", "Brassican", false)]
+    [InlineData("missing-expected", "Brassican", false)]
+    [InlineData("role", "Brassican", false)]
+    [InlineData("member", "Brassican", false)]
+    [InlineData("expected", "Brassican", false)]
+    [InlineData("standing", "Brassican", false)]
+    [InlineData("name", "Brassican", false)]
+    [InlineData("renamed", "Brassican", false)]
+    [InlineData("inactive", "Brassican", false)]
+    [InlineData("closed", "Brassican", false)]
+    [InlineData("legacy", "Brassican", false)]
+    [InlineData("legacy-member", "Brassican", false)]
+    [InlineData("wrong-event", "Brassican", false)]
+    public async Task Wom_rank_import_requires_current_card_and_assignable_role(string change, string rank, bool accepted)
+    {
+        await using var db = CreateDbContext();
+        var (player, required) = await SeedMismatchAsync(db, rank, " cApTaIn ");
+        var state = new FakeMessageState();
+        var channel = CreateFakeMessageChannel(state, 321UL, 900UL);
+        var responses = new List<string>();
+        var http = new RecordingHttpClientFactory();
+        var wom = new FakeWiseOldManClient();
+        var edits = 0;
+        await using var provider = BuildProvider(db, wom);
+        var worker = CreateWorker(provider, http, new DiscordPromotionBotWorkerTestHooks
+        {
+            ResolveMessageChannelAsync = _ => Task.FromResult<object?>(channel),
+            RespondToComponentAsync = (_, text, _) => { responses.Add(text); return Task.CompletedTask; },
+            UpdateComponentMessageAsync = (_, _) => { edits++; return Task.CompletedTask; }
+        });
+        SetWorkerDiscordState(worker, 321UL);
+        await InvokePrivateAsync(worker, "PostWomRankMismatchMessages", CancellationToken.None);
+        var import = Assert.Single(ReadMessageButtons(state.Message!), x => x.CustomId.StartsWith("womrank:sync_wom_to_db:"));
+        Assert.InRange(import.CustomId.Length, 1, 100);
+        var parts = import.CustomId.Split(':');
+
+        // Roster sync rewrites metadata in place, even if only DetectedAt changed.
+        if (change == "standing") player.CurrentRank = "General";
+        if (change == "renamed") player.Username = "Other";
+        if (change == "inactive") player.Status = PlayerStatus.MISSING_PENDING_REVIEW;
+        if (change == "closed") required.Status = "DONE";
+        required.MetadataJson = JsonUtil.Serialize(new
+        {
+            Username = change == "name" ? "Other" : "test_player",
+            ExpectedRank = change switch { "expected" => "General", "missing-expected" => null, _ => rank },
+            ActualWomRole = change switch { "member" or "legacy-member" => "Member", "role" or "patched" => "General", _ => " cApTaIn " },
+            DetectedAt = DateTimeOffset.UtcNow
+        });
+        if (change == "patched")
+        {
+            // Even the stored post now describes the new role. A queued click on the old button must still fail.
+            await db.SaveChangesAsync();
+            var poster = CreateWorker(provider, http, new DiscordPromotionBotWorkerTestHooks
+            {
+                ResolveMessageChannelAsync = _ => Task.FromResult<object?>(channel)
+            });
+            SetWorkerDiscordState(poster, 321UL);
+            await InvokePrivateAsync(poster, "PostWomRankMismatchMessages", CancellationToken.None);
+            Assert.Equal(1, state.ModifyCalls);
+            Assert.DoesNotContain(ReadMessageButtons(state.Message!), x => x.CustomId == import.CustomId);
+        }
+        if (change == "different-message")
+        {
+            var post = await db.LifecycleEvents.SingleAsync(x => x.EventType == "WOM_RANK_MISMATCH_DISCORD_POSTED");
+            post.MetadataJson = post.MetadataJson.Replace("\"DiscordMessageId\":900", "\"DiscordMessageId\":901");
+        }
+        var unrelated = new LifecycleEvent
+        {
+            PlayerId = player.Id, EventType = required.EventType, MetadataJson = required.MetadataJson, Status = "OPEN"
+        };
+        db.LifecycleEvents.Add(unrelated);
+        await db.SaveChangesAsync();
+        if (change == "legacy") parts = parts[..3];
+        if (change == "legacy-member") parts = parts[..4];
+        if (change == "wrong-event") parts[3] = unrelated.Id.ToString();
+        var rankBefore = player.CurrentRank;
+        var saves = 0;
+        db.SavingChanges += (_, _) => saves++;
+        db.ChangeTracker.Clear();
+
+        await InvokeHandlerAsync(worker, "ProcessButtonActionAsync", CreateComponent(), parts);
+
+        Assert.Equal(0, http.RequestCount);
+        Assert.Equal(accepted ? 1 : 0, wom.Invalidations);
+        Assert.Equal(accepted ? 1 : 0, edits);
+        Assert.Equal(accepted ? 0 : 1, responses.Count);
+        if (!accepted)
+        {
+            Assert.Equal(0, saves);
+            Assert.False(db.ChangeTracker.HasChanges());
+        }
+        db.ChangeTracker.Clear();
+        Assert.Equal(accepted ? "Captain" : rankBefore, (await db.Players.SingleAsync()).CurrentRank);
+        Assert.Equal(accepted ? "DONE" : required.Status, (await db.LifecycleEvents.SingleAsync(x => x.Id == required.Id)).Status);
+        Assert.Equal("OPEN", (await db.LifecycleEvents.SingleAsync(x => x.Id == unrelated.Id)).Status);
+        var actions = await db.LifecycleEvents.Where(x => x.EventType == "WOM_RANK_MISMATCH_ACTION_APPLIED").ToListAsync();
+        if (!accepted) Assert.Empty(actions);
+        else
+        {
+            using var audit = JsonDocument.Parse(Assert.Single(actions).MetadataJson);
+            Assert.Equal("Captain", audit.RootElement.GetProperty("DbRankAfter").GetString());
+            Assert.Equal(required.Id, audit.RootElement.GetProperty("RequiredEventId").GetInt32());
+        }
+    }
+
+    private static async Task<(Player, LifecycleEvent)> SeedMismatchAsync(TrackerDbContext db, string rank, string? role)
+    {
+        var player = new Player { Username = "Test Player", CurrentRank = rank, Status = PlayerStatus.ACTIVE };
+        db.Players.Add(player);
+        await db.SaveChangesAsync();
+        var required = new LifecycleEvent
+        {
+            PlayerId = player.Id,
+            EventType = "WOM_RANK_MISMATCH_REQUIRED",
+            MetadataJson = JsonUtil.Serialize(new { player.Username, ExpectedRank = rank, ActualWomRole = role }),
+            CreatedAt = DateTimeOffset.UtcNow
+        };
+        db.LifecycleEvents.Add(required);
+        await db.SaveChangesAsync();
+        return (player, required);
+    }
+
     private static DiscordPromotionBotWorker CreateWorker(
         IServiceProvider provider,
         IHttpClientFactory httpClientFactory,
@@ -1399,6 +1556,7 @@ public sealed class DiscordMissingActionBehaviorTests
         public object? ComponentCollection { get; set; }
         public bool ComponentsWereSupplied { get; set; }
         public int GetCalls { get; set; }
+        public string Description { get; set; } = "";
         public int SendCalls { get; set; }
         public int ModifyCalls { get; set; }
         public int DeleteCalls { get; set; }
@@ -1421,6 +1579,8 @@ public sealed class DiscordMissingActionBehaviorTests
             if (targetMethod.Name == "SendMessageAsync")
             {
                 State.SendCalls++;
+                if (args is { Length: > 2 } && args[2] is Discord.Embed embed)
+                    State.Description = embed.Description;
                 if (args is { Length: > 6 })
                 {
                     CaptureComponentCollection(State, args[6], supplied: args[6] is not null);
@@ -1586,7 +1746,12 @@ public sealed class DiscordMissingActionBehaviorTests
             Task.FromResult(new WomRoleUpdateResult(true, 200, "ok", role, null, username));
         public Task<(bool Success, string Details)> RemoveMemberAsync(string username, CancellationToken ct) =>
             Task.FromResult((true, "ok"));
-        public Task InvalidateCacheAsync(CancellationToken ct) => Task.CompletedTask;
+        public int Invalidations { get; private set; }
+        public Task InvalidateCacheAsync(CancellationToken ct)
+        {
+            Invalidations++;
+            return Task.CompletedTask;
+        }
     }
 
     [Fact]
