@@ -52,19 +52,35 @@ public sealed class DiscordRankAuditPrivacyTests
         Assert.Equal(["DISCORD_SLASH_COMMAND_USED"], trace.Events);
     }
 
-    [Fact]
-    public async Task Previously_acknowledged_interaction_never_inherits_a_potentially_public_deferral()
+    [Theory]
+    [InlineData(991)] // Admin
+    [InlineData(992)] // Denied member
+    public async Task Previously_acknowledged_interaction_never_inherits_a_potentially_public_deferral(int configuredRole)
     {
-        var trace = await DispatchAsync(acknowledged: true);
+        var trace = await DispatchAsync(configuredRole: (ulong)configuredRole, scenario: Scenario.PublicDeferral);
 
         Assert.Empty(trace.Packets);
         Assert.Null(trace.Csv);
     }
 
+    [Theory]
+    [InlineData(991, InteractionResponseType.DeferredChannelMessageWithSource)]
+    [InlineData(992, InteractionResponseType.ChannelMessageWithSource)]
+    public async Task Lost_acknowledgement_never_sends_a_followup(int configuredRole, InteractionResponseType expected)
+    {
+        var trace = await DispatchAsync(configuredRole: (ulong)configuredRole, scenario: Scenario.LostAcknowledgement);
+
+        var request = Assert.Single(trace.Packets);
+        Assert.Equal((int)expected, request.GetProperty("type").GetInt32());
+        Assert.True(IsPrivate(request.GetProperty("data")));
+        Assert.Null(trace.Csv);
+        Assert.Equal(["DISCORD_SLASH_COMMAND_USED"], trace.Events);
+    }
+
     [Fact]
     public async Task Failed_attachment_does_not_fall_back_to_a_public_report()
     {
-        var trace = await DispatchAsync(rejectFile: true);
+        var trace = await DispatchAsync(scenario: Scenario.RejectedUpload);
 
         Assert.Equal(3, trace.Packets.Count);
         Assert.True(IsPrivate(trace.Packets[0].GetProperty("data")));
@@ -93,9 +109,10 @@ public sealed class DiscordRankAuditPrivacyTests
 
     private const BindingFlags Instance = BindingFlags.Instance | BindingFlags.NonPublic;
 
+    private enum Scenario { Normal, PublicDeferral, LostAcknowledgement, RejectedUpload }
+
     private static async Task<Recorder> DispatchAsync(
-        string name = "discord-rank-audit", ulong configuredRole = 991, bool member = true, bool rejectFile = false,
-        bool acknowledged = false)
+        string name = "discord-rank-audit", ulong configuredRole = 991, bool member = true, Scenario scenario = Scenario.Normal)
     {
         var database = Guid.NewGuid().ToString();
         await using var services = new ServiceCollection()
@@ -113,13 +130,13 @@ public sealed class DiscordRankAuditPrivacyTests
             NullLogger<DiscordPromotionBotWorker>.Instance);
         typeof(DiscordPromotionBotWorker).GetField("_options", Instance)!.SetValue(worker,
             new DiscordBotOptions { GuildId = 123, ChannelId = 456, AdminRoleId = configuredRole });
-        var recorder = new Recorder(rejectFile);
+        var recorder = new Recorder(scenario);
         using var client = new DiscordSocketClient(new DiscordSocketConfig { RestClientProvider = _ => recorder });
         // No gateway connection: only the local IRestClient recorder is installed.
         await client.LoginAsync(TokenType.Bot, "fixture-only");
         var command = CreateCommand(client, name, member);
         Assert.Equal(456UL, command.ChannelId);
-        if (acknowledged)
+        if (scenario == Scenario.PublicDeferral)
         {
             await command.DeferAsync(ephemeral: false);
             recorder.Packets.Clear();
@@ -172,7 +189,7 @@ public sealed class DiscordRankAuditPrivacyTests
         return (SocketSlashCommand)create.Invoke(null, [client, data, channel, user])!;
     }
 
-    private sealed class Recorder(bool rejectFile) : IRestClient
+    private sealed class Recorder(Scenario scenario) : IRestClient
     {
         public List<JsonElement> Packets { get; } = [];
         public List<string> Endpoints { get; } = [];
@@ -209,8 +226,13 @@ public sealed class DiscordRankAuditPrivacyTests
                 {"id":"333","channel_id":"456","author":{"id":"888","username":"FakeBot","discriminator":"0000","bot":true},
                  "content":"","type":0,"timestamp":"2026-01-01T00:00:00Z","embeds":[],"attachments":[],"mentions":[],"mention_roles":[]}
                 """;
-            if (endpoint.Contains("/callback")) status = HttpStatusCode.NoContent;
-            else if (rejectFile && Packets[^1].TryGetProperty("attachments", out _))
+            if (endpoint.Contains("/callback"))
+            {
+                if (scenario == Scenario.LostAcknowledgement)
+                    throw new InvalidOperationException("Synthetic failure after the callback was sent.");
+                status = HttpStatusCode.NoContent;
+            }
+            else if (scenario == Scenario.RejectedUpload && Packets[^1].TryGetProperty("attachments", out _))
             {
                 status = HttpStatusCode.BadRequest;
                 response = """{"code":50035,"message":"synthetic rejection"}""";

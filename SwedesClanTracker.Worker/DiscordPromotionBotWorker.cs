@@ -9181,6 +9181,8 @@ public class DiscordPromotionBotWorker(
     private async Task HandleSlashCommandAsync(SocketSlashCommand command)
     {
         var sw = Stopwatch.StartNew();
+        var isDiscordRankAudit = string.Equals(command.Data.Name, DiscordRankAuditCommandName, StringComparison.OrdinalIgnoreCase);
+        var deferredPrivately = false;
         logger.LogInformation("Discord slash start: {Command} by {User}", command.Data.Name, command.User.Username);
         try
         {
@@ -9188,25 +9190,27 @@ public class DiscordPromotionBotWorker(
             var allowed = !adminLocked || HasDiscordAdminRole(command.User);
             await LogSlashCommandAsync(command, adminLocked, allowed);
 
-            if (!allowed)
+            // The first followup can inherit a public deferral. Don't send even a denial or
+            // error as an audit followup unless we confirmed our own private deferral.
+            var alreadyAcknowledged = command.HasResponded;
+            if (isDiscordRankAudit && alreadyAcknowledged)
             {
-                await DenySlashCommandAsync(command);
+                logger.LogWarning("Skipping an already acknowledged Discord rank audit.");
                 return;
             }
 
-            var isDiscordRankAudit = string.Equals(command.Data.Name, DiscordRankAuditCommandName, StringComparison.OrdinalIgnoreCase);
-            var deferEphemeral = IsEphemeralSlashCommand(command.Data.Name);
-            if (!command.HasResponded)
+            if (!allowed)
             {
-                await command.DeferAsync(ephemeral: deferEphemeral);
-                logger.LogInformation("Discord slash deferred: {Command} ephemeral={Ephemeral}", command.Data.Name, deferEphemeral);
-            }
-            else if (isDiscordRankAudit)
-            {
-                // A first followup can inherit the original deferral's visibility. Only send the
-                // report if we made the private deferral ourselves.
-                logger.LogWarning("Skipping an already acknowledged Discord rank audit.");
+                await DenySlashCommandAsync(command, alreadyAcknowledged);
                 return;
+            }
+
+            if (!alreadyAcknowledged)
+            {
+                var deferEphemeral = IsEphemeralSlashCommand(command.Data.Name);
+                await command.DeferAsync(ephemeral: deferEphemeral);
+                deferredPrivately = deferEphemeral;
+                logger.LogInformation("Discord slash deferred: {Command} ephemeral={Ephemeral}", command.Data.Name, deferEphemeral);
             }
 
             if (string.Equals(command.Data.Name, "update", StringComparison.OrdinalIgnoreCase))
@@ -9438,7 +9442,7 @@ public class DiscordPromotionBotWorker(
 
             if (isDiscordRankAudit)
             {
-                await HandleDiscordRankAuditSlashCommandAsync(command);
+                if (deferredPrivately) await HandleDiscordRankAuditSlashCommandAsync(command);
                 return;
             }
 
@@ -9577,6 +9581,7 @@ public class DiscordPromotionBotWorker(
         catch (Exception ex)
         {
             logger.LogError(ex, "Failed handling /{Command}.", command.Data.Name);
+            if (isDiscordRankAudit && !deferredPrivately) return;
             await RespondAndAutoDeleteAsync(
                 command,
                 DiscordCommandErrorMessages.Format(ex),
@@ -11684,10 +11689,10 @@ Shows all currently ignored players in:
         await component.RespondAsync(text: message, ephemeral: true);
     }
 
-    private static async Task DenySlashCommandAsync(SocketSlashCommand command)
+    private static async Task DenySlashCommandAsync(SocketSlashCommand command, bool alreadyAcknowledged)
     {
         const string message = "You need the Swedes admin Discord role to use this command.";
-        if (command.HasResponded)
+        if (alreadyAcknowledged)
         {
             await command.FollowupAsync(text: message, ephemeral: true);
             return;
