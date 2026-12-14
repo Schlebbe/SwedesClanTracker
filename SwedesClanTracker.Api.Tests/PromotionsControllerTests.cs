@@ -101,6 +101,7 @@ public sealed class PromotionsControllerTests
         Assert.Equal("PROMOTION_DISCORD_ACTION_APPLIED", action.EventType);
         using var metadata = JsonDocument.Parse(action.MetadataJson);
         Assert.Equal("dismiss", metadata.RootElement.GetProperty("Action").GetString());
+        Assert.Equal(JsonValueKind.Null, metadata.RootElement.GetProperty("AcceptedRank").ValueKind);
     }
 
     [Theory]
@@ -306,6 +307,8 @@ public sealed class PromotionsControllerTests
         {
             using var metadata = JsonDocument.Parse(ev.MetadataJson);
             Assert.Equal(higherId, metadata.RootElement.GetProperty("CandidateId").GetInt32());
+            if (ev.EventType == "PROMOTION_DISCORD_ACTION_APPLIED")
+                Assert.Equal("Captain", metadata.RootElement.GetProperty("AcceptedRank").GetString());
         });
     }
 

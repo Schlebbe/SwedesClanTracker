@@ -465,7 +465,8 @@ public sealed class ReadOnlyConsoleQueryServiceTests
         Assert.Contains(rename.Evidence, x => x.Label == "New name" && x.Value == "Stonehall");
         Assert.Contains(rename.Evidence, x => x.Label == "Handled by" && x.Value == "OfficerOne");
         Assert.Equal("OfficerTwo", promotion.Actor);
-        Assert.Contains(promotion.Evidence, x => x.Label == "Accepted rank" && x.Value == "General");
+        Assert.Contains("rank unknown", promotion.Label);
+        Assert.DoesNotContain(promotion.Evidence, x => x.Label == "Accepted rank");
         Assert.Contains(promotion.Evidence, x => x.Label == "Handled by" && x.Value == "OfficerTwo");
         Assert.Contains(activity.Items, x => x.EventType == "MERGE_ACTION_APPLIED" && x.Evidence.Any(e => e.Label == "Observation" && e.Value!.Contains("Ironhold -> Stonehall", StringComparison.Ordinal)));
     }

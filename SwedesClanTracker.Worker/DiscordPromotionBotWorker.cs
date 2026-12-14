@@ -11002,7 +11002,8 @@ public class DiscordPromotionBotWorker(
                     x.Status,
                     x.CreatedAt,
                     candidate?.OldRank,
-                    candidate?.NewRank);
+                    candidate?.NewRank,
+                    LifecycleActionHistory.Read(x.EventType, x.MetadataJson));
             })
             .Where(x => !IsHistoryCommandLog(x))
             .Take(limit)
@@ -11027,7 +11028,7 @@ public class DiscordPromotionBotWorker(
         foreach (var row in rows)
         {
             builder.AddField(
-                ShortenHistoryText($"{FormatDiscordRelativeTime(row.CreatedAt)} | {FormatHistoryEventLabel(row.EventType)}", 256),
+                ShortenHistoryText($"{FormatDiscordRelativeTime(row.CreatedAt)} | {row.History?.Title ?? FormatHistoryEventLabel(row.EventType)}", 256),
                 BuildHistoryFieldValue(row),
                 false);
         }
@@ -11059,22 +11060,17 @@ public class DiscordPromotionBotWorker(
     {
         var player = GetHistoryPlayerName(row);
         var playerText = string.IsNullOrWhiteSpace(player) ? "Player" : $"`{EscapeInlineCode(player)}`";
-        var action = PickLifecycleValue(row.Metadata, "Action");
+        if (row.History is { } history)
+            return $"{playerText}: {EscapeHistoryText(history.Summary)}.";
         var commandName = PickLifecycleValue(row.Metadata, "Command", "CommandName");
         var commandTarget = GetHistoryCommandTarget(row);
         var actor = GetHistoryActor(row);
         var newPlayer = PickLifecycleValue(row.Metadata, "NewPlayer", "Username", "Player");
         var previousPlayer = PickLifecycleValue(row.Metadata, "SuggestedPrevious", "PreviousPlayer", "PreviousUsername");
-        var newRank = PickLifecycleValue(row.Metadata, "NewRank", "AcceptedRank", "RequestedRank") ?? row.CandidateNewRank;
+        var newRank = PickLifecycleValue(row.Metadata, "NewRank") ?? row.CandidateNewRank;
         var oldRank = PickLifecycleValue(row.Metadata, "OldRank", "PreviousRank") ?? row.CandidateOldRank;
         var expectedRank = PickLifecycleValue(row.Metadata, "ExpectedRank");
         var actualWomRole = PickLifecycleValue(row.Metadata, "ActualWomRole");
-        var requestedRole = PickLifecycleValue(row.Metadata, "RequestedRole");
-        var updatedRole = PickLifecycleValue(row.Metadata, "UpdatedRole");
-        var dbRankBefore = PickLifecycleValue(row.Metadata, "DbRankBefore");
-        var dbRankAfter = PickLifecycleValue(row.Metadata, "DbRankAfter");
-        var womRankBefore = PickLifecycleValue(row.Metadata, "WomRankBefore");
-        var womRankAfter = PickLifecycleValue(row.Metadata, "WomRankAfter");
 
         return row.EventType switch
         {
@@ -11084,23 +11080,14 @@ public class DiscordPromotionBotWorker(
             "PRIORITY_UPDATE_REQUEST" => $"{playerText} was queued for immediate sync.",
             "MERGE_SUGGESTED" => $"Possible rename: `{EscapeInlineCode(newPlayer ?? "new player")}` may be `{EscapeInlineCode(previousPlayer ?? "previous player")}`.",
             "MERGE_ACTION_REQUIRED" => $"Rename review opened for `{EscapeInlineCode(newPlayer ?? player ?? "player")}`.",
-            "MERGE_ACTION_APPLIED" => $"Rename review resolved: `{EscapeInlineCode(previousPlayer ?? "previous name unavailable")}` -> `{EscapeInlineCode(PickLifecycleValue(row.Metadata, "CanonicalPlayer", "NewPlayer") ?? "new name unavailable")}` (`{EscapeInlineCode(action ?? "unknown")}`).",
             "TEMPLE_MISSING_ACTION_REQUIRED" => $"{playerText} needs a Temple decision.",
-            "TEMPLE_MISSING_ACTION_APPLIED" => $"{playerText} Temple review resolved: `{EscapeInlineCode(action ?? "unknown")}`.",
-            "TEMPLE_NAME_CHANGE_ACTION_APPLIED" => $"{playerText} Temple name-change review resolved: `{EscapeInlineCode(action ?? "unknown")}`.",
             "WOM_MISSING_ACTION_REQUIRED" => $"{playerText} needs a Wise Old Man decision.",
-            "WOM_MISSING_ACTION_APPLIED" => $"{playerText} Wise Old Man review resolved: `{EscapeInlineCode(action ?? "unknown")}`.",
             "WOM_ONLY_ACTION_REQUIRED" => $"{playerText} is in Wise Old Man only.",
-            "WOM_ONLY_ACTION_APPLIED" => $"{playerText} Wise Old Man only review resolved: `{EscapeInlineCode(action ?? "unknown")}`.",
             "WOM_RANK_MISMATCH_REQUIRED" => $"{playerText} rank mismatch: tracker `{EscapeInlineCode(expectedRank ?? "unknown")}`, WOM `{EscapeInlineCode(actualWomRole ?? "unknown")}`.",
-            "WOM_RANK_MISMATCH_ACTION_APPLIED" => $"{playerText} rank mismatch resolved: `{EscapeInlineCode(action ?? "unknown")}`{FormatRankOutcome(action, dbRankBefore, dbRankAfter, womRankBefore, womRankAfter, requestedRole, updatedRole)}.",
-            "WOM_ROLE_UPDATE_APPLIED" => $"{playerText} WOM role update: `{EscapeInlineCode(requestedRole ?? "unknown")}` -> `{EscapeInlineCode(updatedRole ?? "unknown")}`.",
             "PROMOTION_CANDIDATE_CREATED" => oldRank is null || newRank is null
                 ? $"{playerText} is ready for promotion."
                 : $"{playerText} is ready for promotion: `{EscapeInlineCode(oldRank)}` -> `{EscapeInlineCode(newRank)}`.",
             "PROMOTION_DISCORD_POSTED" => $"{playerText} promotion card was posted.",
-            "PROMOTION_DISCORD_ACTION_APPLIED" => $"{playerText} promotion resolved: `{EscapeInlineCode(action ?? "unknown")}`{FormatAcceptedRankOutcome(action, newRank, oldRank)}.",
-            "PROMOTION_DISCORD_RANK_ACTION_APPLIED" => $"{playerText} Discord rank action: `{EscapeInlineCode(action ?? "set")}`{FormatAcceptedRankOutcome(action, newRank, oldRank)}.",
             "DISCORD_MARK_RENAME_SUSPECT" => $"{playerText} promotion flagged as possible rename.",
             "DISCORD_REVIEW_REQUEUE_REQUESTED" => $"{playerText} review card was requeued.",
             "DISCORD_POSTED_MESSAGE_MISSING" => $"{playerText} Discord review card is missing.",
@@ -11143,6 +11130,10 @@ public class DiscordPromotionBotWorker(
 
     private static string? GetHistoryPlayerName(HistoryEventRow row)
     {
+        // A slash command or WOM-only event may use an unrelated player as its storage FK.
+        if (row.EventType is "WOM_ROLE_UPDATE_APPLIED" or "WOM_RANK_MISMATCH_ACTION_APPLIED" or "WOM_ONLY_ACTION_APPLIED")
+            return row.History?.Target;
+
         if (string.Equals(row.EventType, "MISSING_IN_ROSTER", StringComparison.OrdinalIgnoreCase))
         {
             // A merge may later transfer this event to the canonical player
@@ -11182,61 +11173,13 @@ public class DiscordPromotionBotWorker(
 
     private static string? GetHistoryActor(HistoryEventRow row)
     {
-        return PickLifecycleValue(row.Metadata, "HandledBy", "RequestedBy", "User", "IgnoredBy");
+        return row.History is { } action ? action.Actor : PickLifecycleValue(row.Metadata, "HandledBy", "RequestedBy", "User", "IgnoredBy");
     }
 
     private static bool IsDiscordActionHistoryEvent(string eventType)
     {
         return eventType.EndsWith("_ACTION_APPLIED", StringComparison.OrdinalIgnoreCase) ||
             eventType is "WOM_ROLE_UPDATE_APPLIED" or "DISCORD_MARK_RENAME_SUSPECT";
-    }
-
-    private static string FormatAcceptedRankOutcome(string? action, string? newRank, string? oldRank)
-    {
-        if (!string.Equals(action, "approve", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(action, "set", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(action, "sync_db_to_wom", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(action, "sync_wom_to_db", StringComparison.OrdinalIgnoreCase))
-        {
-            return "";
-        }
-
-        if (string.IsNullOrWhiteSpace(newRank)) return " (accepted rank unavailable)";
-        return string.IsNullOrWhiteSpace(oldRank)
-            ? $" (accepted rank `{EscapeInlineCode(newRank)}`)"
-            : $" (accepted rank `{EscapeInlineCode(oldRank)}` -> `{EscapeInlineCode(newRank)}`)";
-    }
-
-    private static string FormatRankOutcome(
-        string? action,
-        string? dbRankBefore,
-        string? dbRankAfter,
-        string? womRankBefore,
-        string? womRankAfter,
-        string? requestedRole,
-        string? updatedRole)
-    {
-        if (string.Equals(action, "sync_wom_to_db", StringComparison.OrdinalIgnoreCase))
-        {
-            return string.IsNullOrWhiteSpace(dbRankAfter)
-                ? " (accepted database rank unavailable)"
-                : $" (accepted database rank `{EscapeInlineCode(dbRankBefore ?? "unknown")}` -> `{EscapeInlineCode(dbRankAfter)}`)";
-        }
-
-        if (string.Equals(action, "sync_db_to_wom", StringComparison.OrdinalIgnoreCase))
-        {
-            var accepted = updatedRole ?? womRankAfter ?? requestedRole;
-            return string.IsNullOrWhiteSpace(accepted)
-                ? " (accepted Wise Old Man rank unavailable)"
-                : $" (accepted Wise Old Man rank `{EscapeInlineCode(womRankBefore ?? "unknown")}` -> `{EscapeInlineCode(accepted)}`)";
-        }
-
-        if (string.Equals(action, "ignore", StringComparison.OrdinalIgnoreCase))
-        {
-            return $" (mismatch allowed; database `{EscapeInlineCode(dbRankAfter ?? dbRankBefore ?? "unknown")}`, WOM `{EscapeInlineCode(womRankAfter ?? womRankBefore ?? "unknown")}`)";
-        }
-
-        return string.IsNullOrWhiteSpace(updatedRole) ? "" : $" (final role `{EscapeInlineCode(updatedRole)}`)";
     }
 
     private static string FormatHistoryEventName(string eventType)
@@ -11250,20 +11193,11 @@ public class DiscordPromotionBotWorker(
         return eventType switch
         {
             "PROMOTION_CANDIDATE_CREATED" => "Promotion ready",
-            "PROMOTION_DISCORD_ACTION_APPLIED" => "Promotion resolved",
-            "PROMOTION_DISCORD_RANK_ACTION_APPLIED" => "Discord rank applied",
             "NEW_PLAYER" => "New member",
             "MISSING_IN_ROSTER" => "Missing member",
             "STATUS_UPDATED" => "Status changed",
             "MERGE_SUGGESTED" => "Possible rename",
-            "MERGE_ACTION_APPLIED" => "Rename resolved",
-            "TEMPLE_NAME_CHANGE_ACTION_APPLIED" => "Name change resolved",
-            "TEMPLE_MISSING_ACTION_APPLIED" => "Temple resolved",
-            "WOM_MISSING_ACTION_APPLIED" => "WOM resolved",
-            "WOM_ONLY_ACTION_APPLIED" => "WOM-only resolved",
             "WOM_RANK_MISMATCH_REQUIRED" => "Rank mismatch",
-            "WOM_RANK_MISMATCH_ACTION_APPLIED" => "Rank fixed",
-            "WOM_ROLE_UPDATE_APPLIED" => "WOM role update",
             "PLAYER_SNAPSHOT_CONTAMINATION_REQUIRED" => "Snapshot warning",
             _ => FormatHistoryEventName(eventType)
         };
@@ -11299,7 +11233,8 @@ public class DiscordPromotionBotWorker(
         string Status,
         DateTimeOffset CreatedAt,
         string? CandidateOldRank,
-        string? CandidateNewRank);
+        string? CandidateNewRank,
+        LifecycleActionHistory? History);
 
     private async Task HandleShowIgnoredSlashCommandAsync(SocketSlashCommand command)
     {

@@ -78,3 +78,22 @@ it("resets the submitted player field on Back and shows only matching stale data
   expect(screen.getByText("No matching activity")).toBeVisible();
   expect(screen.getByRole("textbox")).toHaveValue("First");
 });
+
+it("distinguishes a completed record from a successful Discord rank update", async () => {
+  fetch.mockResolvedValueOnce(Response.json({ items: [{
+    eventId: "8",
+    eventType: "PROMOTION_DISCORD_RANK_ACTION_APPLIED",
+    status: "DONE",
+    label: "Discord rank update failed",
+    evidence: [
+      { label: "Observation", value: "Stone: Discord rank update failed: Requested rank: General." },
+      { label: "Action", value: "set" },
+      { label: "Requested rank", value: "General" },
+    ],
+  }] }));
+  renderActivity("");
+  expect(await screen.findByText("Discord rank update failed")).toBeVisible();
+  expect(screen.getByText("Record: Done")).toBeVisible();
+  expect(screen.queryByText("Done")).not.toBeInTheDocument();
+  expect(screen.queryByText(/Accepted rank/i)).not.toBeInTheDocument();
+});

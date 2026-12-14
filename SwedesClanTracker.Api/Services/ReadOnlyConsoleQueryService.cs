@@ -809,11 +809,13 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         var caseId = cases.FirstOrDefault(x => x.CaseId == CaseIdForEvent(lifecycle, family))?.CaseId;
         var evidence = new List<ConsoleEvidenceResponse>();
         AddEvidence(evidence, "Source", Pick(metadata, "Source", "Channel"), lifecycle.CreatedAt);
-        AddEvidence(evidence, "Observation", ObservationForEvent(lifecycle.EventType, username, metadata), lifecycle.CreatedAt);
+        var history = LifecycleActionHistory.Read(lifecycle.EventType, lifecycle.MetadataJson);
+        AddEvidence(evidence, "Observation", history?.Describe(username) ?? ObservationForEvent(lifecycle.EventType, username), lifecycle.CreatedAt);
+        AddActionEvidence(evidence, history, lifecycle.CreatedAt);
         return new ConsoleLifecycleEventResponse(
             lifecycle.Id.ToString(CultureInfo.InvariantCulture),
             lifecycle.EventType,
-            HumanizeEventType(lifecycle.EventType),
+            history?.Title ?? HumanizeEventType(lifecycle.EventType),
             lifecycle.Status,
             lifecycle.CreatedAt,
             Pick(metadata, "Source", "Channel"),
@@ -865,19 +867,26 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         var metadata = ReadMetadata(lifecycle.MetadataJson);
         var family = FamilyForEvent(lifecycle.EventType);
         var caseId = hasLiveCase ? CaseIdForEvent(lifecycle, family) : null;
-        var actor = Pick(metadata, "HandledBy", "RequestedBy", "User", "IgnoredBy");
-        var candidate = subject.Candidate;
-        var observation = ObservationForEvent(lifecycle.EventType, subject.Name ?? "Unknown subject", metadata, candidate);
+        var history = LifecycleActionHistory.Read(lifecycle.EventType, lifecycle.MetadataJson);
+        var actor = history is null ? Pick(metadata, "HandledBy", "RequestedBy", "User", "IgnoredBy") : history.Actor;
+        var name = subject.Name ?? "Unknown subject";
+        var observation = history?.Describe(name) ?? ObservationForEvent(lifecycle.EventType, name);
+
         var evidence = new List<ConsoleEvidenceResponse>
         {
             new("Observation", observation, "observed", lifecycle.CreatedAt),
             new("Source", Pick(metadata, "Source", "Channel"), Pick(metadata, "Source", "Channel") is null ? "unknown" : "observed", lifecycle.CreatedAt)
         };
-        AddActionEvidence(evidence, lifecycle.EventType, metadata, candidate, actor, lifecycle.CreatedAt);
+        AddActionEvidence(evidence, history, lifecycle.CreatedAt);
+        if (lifecycle.EventType == "DISCORD_MARK_RENAME_SUSPECT")
+        {
+            AddEvidence(evidence, "Handled by", actor, lifecycle.CreatedAt);
+            AddEvidence(evidence, "Action", Pick(metadata, "Action"), lifecycle.CreatedAt);
+        }
         return new ConsoleActivityEventResponse(
             lifecycle.Id.ToString(CultureInfo.InvariantCulture),
             lifecycle.EventType,
-            HumanizeEventType(lifecycle.EventType),
+            history?.Title ?? HumanizeEventType(lifecycle.EventType),
             lifecycle.Status,
             lifecycle.CreatedAt,
             subject.PlayerId,
@@ -925,110 +934,27 @@ public sealed class ReadOnlyConsoleQueryService(TrackerDbContext db, IConfigurat
         _ => $"Lifecycle review signal is open for {subject}."
     };
 
-    private static string ObservationForEvent(
-        string eventType,
-        string? username,
-        IReadOnlyDictionary<string, string> metadata,
-        PromotionActivityInfo? candidate = null)
+    private static string ObservationForEvent(string eventType, string subject) => eventType switch
     {
-        var subject = username ?? Pick(metadata, "Username", "Player", "NewPlayer") ?? "the subject";
-        var actor = Pick(metadata, "HandledBy", "RequestedBy", "User", "IgnoredBy");
-        var actorText = string.IsNullOrWhiteSpace(actor) ? "An operator" : actor;
-        var action = Pick(metadata, "Action") ?? "updated";
-        var previousName = Pick(metadata, "PreviousPlayer", "SuggestedPrevious", "PreviousUsername");
-        var newName = Pick(metadata, "CanonicalPlayer", "NewPlayer", "NewUsername", "Username") ?? subject;
-        var oldRank = candidate?.OldRank ?? Pick(metadata, "OldRank", "PreviousRank", "DbRankBefore");
-        var newRank = candidate?.NewRank ?? Pick(metadata, "AcceptedRank", "NewRank", "RequestedRank", "UpdatedRole", "DbRankAfter", "WomRankAfter");
-        return eventType switch
-        {
-            "NEW_PLAYER" => $"{subject} was recorded as a new player.",
-            "MISSING_IN_ROSTER" => $"{subject} was observed missing from a roster source.",
-            "TEMPLE_MISSING_ACTION_REQUIRED" => $"Temple membership review signal was recorded for {subject}.",
-            "WOM_MISSING_ACTION_REQUIRED" => $"Wise Old Man membership review signal was recorded for {subject}.",
-            "WOM_ONLY_ACTION_REQUIRED" => $"{subject} was observed in Wise Old Man data without a tracker record.",
-            "MERGE_ACTION_REQUIRED" => $"Rename/merge review signal was recorded for {subject}.",
-            "TEMPLE_NAME_CHANGE_REQUIRED" => $"Temple name-change follow-up was recorded for {subject}.",
-            "WOM_RANK_MISMATCH_REQUIRED" => $"Rank mismatch observation was recorded for {subject}.",
-            "MERGE_ACTION_APPLIED" => $"{actorText} resolved the rename: {previousName ?? "previous name unavailable"} -> {newName} ({action}).",
-            "TEMPLE_NAME_CHANGE_ACTION_APPLIED" => $"{actorText} handled the Temple name change for {subject}: {previousName ?? "previous name unavailable"} -> {newName} ({action}).",
-            "PROMOTION_DISCORD_ACTION_APPLIED" => $"{actorText} selected promotion action {action} for {subject}{FormatRankTransition(oldRank, newRank)}.",
-            "PROMOTION_DISCORD_RANK_ACTION_APPLIED" => $"{actorText} applied the Discord rank{FormatRankTransition(oldRank, newRank)} for {subject}.",
-            "WOM_RANK_MISMATCH_ACTION_APPLIED" => $"{actorText} resolved the rank mismatch for {subject}: {FormatRankResolution(action, metadata)}.",
-            "WOM_ROLE_UPDATE_APPLIED" => $"{actorText} handled the Wise Old Man role update for {subject}: {FormatRoleResolution(metadata)}.",
-            "TEMPLE_MISSING_ACTION_APPLIED" => $"{actorText} handled the Temple review for {subject}: {action}.",
-            "WOM_MISSING_ACTION_APPLIED" => $"{actorText} handled the Wise Old Man review for {subject}: {action}.",
-            "WOM_ONLY_ACTION_APPLIED" => $"{actorText} handled the Wise Old Man-only review for {subject}: {action}.",
-            _ => HumanizeEventType(eventType)
-        };
-    }
+        "NEW_PLAYER" => $"{subject} was recorded as a new player.",
+        "MISSING_IN_ROSTER" => $"{subject} was observed missing from a roster source.",
+        "TEMPLE_MISSING_ACTION_REQUIRED" => $"Temple membership review signal was recorded for {subject}.",
+        "WOM_MISSING_ACTION_REQUIRED" => $"Wise Old Man membership review signal was recorded for {subject}.",
+        "WOM_ONLY_ACTION_REQUIRED" => $"{subject} was observed in Wise Old Man data without a tracker record.",
+        "MERGE_ACTION_REQUIRED" => $"Rename/merge review signal was recorded for {subject}.",
+        "TEMPLE_NAME_CHANGE_REQUIRED" => $"Temple name-change follow-up was recorded for {subject}.",
+        "WOM_RANK_MISMATCH_REQUIRED" => $"Rank mismatch observation was recorded for {subject}.",
+        _ => HumanizeEventType(eventType)
+    };
 
     private static void AddActionEvidence(
-        List<ConsoleEvidenceResponse> evidence,
-        string eventType,
-        IReadOnlyDictionary<string, string> metadata,
-        PromotionActivityInfo? candidate,
-        string? actor,
-        DateTimeOffset observedAt)
+        List<ConsoleEvidenceResponse> evidence, LifecycleActionHistory? history, DateTimeOffset observedAt)
     {
-        var isAction = eventType.EndsWith("_ACTION_APPLIED", StringComparison.OrdinalIgnoreCase) ||
-            eventType is "WOM_ROLE_UPDATE_APPLIED" or "DISCORD_MARK_RENAME_SUSPECT";
-        if (!isAction) return;
-
-        AddEvidence(evidence, "Handled by", actor, observedAt);
-        AddEvidence(evidence, "Action", Pick(metadata, "Action"), observedAt);
-
-        if (eventType is "MERGE_ACTION_APPLIED" or "TEMPLE_NAME_CHANGE_ACTION_APPLIED")
-        {
-            AddEvidence(evidence, "Previous name", Pick(metadata, "PreviousPlayer", "SuggestedPrevious", "PreviousUsername"), observedAt);
-            AddEvidence(evidence, "New name", Pick(metadata, "CanonicalPlayer", "NewPlayer", "NewUsername", "Username"), observedAt);
-        }
-
-        if (eventType is "PROMOTION_DISCORD_ACTION_APPLIED" or "PROMOTION_DISCORD_RANK_ACTION_APPLIED")
-        {
-            AddEvidence(evidence, "Previous rank", candidate?.OldRank ?? Pick(metadata, "OldRank", "PreviousRank"), observedAt);
-            AddEvidence(evidence, "Accepted rank", candidate?.NewRank ?? Pick(metadata, "AcceptedRank", "NewRank", "RequestedRank"), observedAt);
-        }
-
-        if (eventType == "WOM_RANK_MISMATCH_ACTION_APPLIED")
-        {
-            AddEvidence(evidence, "Database rank after", Pick(metadata, "DbRankAfter"), observedAt);
-            AddEvidence(evidence, "Wise Old Man rank after", Pick(metadata, "WomRankAfter", "UpdatedRole"), observedAt);
-        }
-
-        if (eventType == "WOM_ROLE_UPDATE_APPLIED")
-        {
-            AddEvidence(evidence, "Requested role", Pick(metadata, "RequestedRole"), observedAt);
-            AddEvidence(evidence, "Accepted role", Pick(metadata, "UpdatedRole"), observedAt);
-        }
-    }
-
-    private static string FormatRankTransition(string? oldRank, string? newRank)
-    {
-        if (string.IsNullOrWhiteSpace(newRank)) return ": accepted rank unavailable";
-        return string.IsNullOrWhiteSpace(oldRank)
-            ? $": accepted rank {newRank}"
-            : $": accepted rank {oldRank} -> {newRank}";
-    }
-
-    private static string FormatRankResolution(string action, IReadOnlyDictionary<string, string> metadata)
-    {
-        var dbAfter = Pick(metadata, "DbRankAfter", "DbRankBefore");
-        var womAfter = Pick(metadata, "WomRankAfter", "UpdatedRole", "ActualWomRole");
-        return action switch
-        {
-            "sync_wom_to_db" => $"accepted database rank {dbAfter ?? "unavailable"}",
-            "sync_db_to_wom" => $"accepted Wise Old Man rank {womAfter ?? "unavailable"}",
-            "ignore" => $"mismatch allowed (database {dbAfter ?? "unavailable"}, WOM {womAfter ?? "unavailable"})",
-            _ => action
-        };
-    }
-
-    private static string FormatRoleResolution(IReadOnlyDictionary<string, string> metadata)
-    {
-        var requested = Pick(metadata, "RequestedRole") ?? "unavailable";
-        var updated = Pick(metadata, "UpdatedRole") ?? "unavailable";
-        var success = string.Equals(Pick(metadata, "Success"), "true", StringComparison.OrdinalIgnoreCase);
-        return success ? $"accepted role {requested} -> {updated}" : $"failed for requested role {requested}";
+        if (history is null) return;
+        AddEvidence(evidence, "Handled by", history.Actor, observedAt);
+        AddEvidence(evidence, "Action", history.Action, observedAt);
+        foreach (var (label, value) in history.Facts)
+            AddEvidence(evidence, label, value, observedAt);
     }
 
     private static string HumanizeEventType(string eventType)

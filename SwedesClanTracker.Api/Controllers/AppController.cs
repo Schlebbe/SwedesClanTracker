@@ -63,7 +63,7 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
         var subjects = await ActivitySubject.ResolveAsync(db, meaningfulChanges.Select(x =>
             new ActivitySource(x.Id, x.PlayerId, x.EventType, x.MetadataJson, x.Player)), ct);
         var meaningful = meaningfulChanges
-            .Select(x => ToMeaningfulChange(x.Id, x.EventType, subjects[x.Id].Name, x.CreatedAt, now))
+            .Select(x => ToMeaningfulChange(x.Id, x.EventType, subjects[x.Id].Name, x.CreatedAt, now, LifecycleActionHistory.Read(x.EventType, x.MetadataJson)))
             .Where(x => x is not null)
             .Take(6)
             .Cast<HomeMeaningfulChangeDto>()
@@ -304,7 +304,7 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
         var history = await ActivitySubject.PlayerHistoryAsync(db, id, player.Username, 8, ct);
         var recentEvents = history.Select(x => new PlayerProfileRecentEventDto(
             x.Id,
-            HumanizeEventType(x.EventType),
+            LifecycleActionHistory.Read(x.EventType, x.MetadataJson)?.Title ?? HumanizeEventType(x.EventType),
             x.CreatedAt,
             HumanizeAge(DateTimeOffset.UtcNow - x.CreatedAt))).ToArray();
 
@@ -372,7 +372,12 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
         foreach (var item in events)
         {
             var metadata = ReadMetadata(item.MetadataJson);
-            var projection = ToClanLogProjection(item.EventType, subjects[item.Id].Name ?? "Unknown subject", metadata);
+            var subject = subjects[item.Id].Name ?? "Unknown subject";
+            var history = LifecycleActionHistory.Read(item.EventType, item.MetadataJson);
+            var projection = history is null
+                ? ToClanLogProjection(item.EventType, subject, metadata)
+                : new ClanLogProjection(item.EventType.StartsWith("PROMOTION_", StringComparison.Ordinal) ? "Promotion" : "Review",
+                    history.Title, history.Describe(subject), false);
             if (projection is null)
             {
                 continue;
@@ -506,7 +511,7 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
             .ToList();
     }
 
-    private static HomeMeaningfulChangeDto? ToMeaningfulChange(int id, string eventType, string? player, DateTimeOffset createdAt, DateTimeOffset now)
+    private static HomeMeaningfulChangeDto? ToMeaningfulChange(int id, string eventType, string? player, DateTimeOffset createdAt, DateTimeOffset now, LifecycleActionHistory? history)
     {
         if (eventType.Contains("DELETE_SCHEDULED", StringComparison.OrdinalIgnoreCase)) return null;
 
@@ -518,7 +523,7 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
                     ? "Roster"
                     : "System";
 
-        var tone = category switch
+        var tone = history is not null ? "info" : category switch
         {
             "Promotion" => "success",
             "Review" => "warning",
@@ -526,9 +531,8 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
             _ => "warning"
         };
 
-        var title = player is null
-            ? HumanizeEventType(eventType)
-            : $"{HumanizeEventType(eventType)}: {player}";
+        var label = history?.Title ?? HumanizeEventType(eventType);
+        var title = player is null ? label : $"{label}: {player}";
 
         return new HomeMeaningfulChangeDto(id, category, tone, title, HumanizeAge(now - createdAt));
     }
@@ -653,11 +657,9 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
     private static ClanLogProjection? ToClanLogProjection(string eventType, string? player, Dictionary<string, string> metadata)
     {
         var evt = eventType.ToUpperInvariant();
-        var actor = Pick(metadata, "HandledBy", "RequestedBy", "User", "IgnoredBy");
-        var action = Pick(metadata, "Action");
         var status = Pick(metadata, "Status");
         var oldRank = Pick(metadata, "OldRank");
-        var newRank = Pick(metadata, "AcceptedRank", "NewRank", "RequestedRank", "UpdatedRole");
+        var newRank = Pick(metadata, "NewRank");
         var suggestedPrevious = Pick(metadata, "SuggestedPrevious", "PreviousPlayer");
         var reason = Pick(metadata, "Reason");
         if (eventType.Contains("DELETE_SCHEDULED", StringComparison.OrdinalIgnoreCase))
@@ -682,27 +684,6 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
                 false);
         }
 
-        if (evt == "PROMOTION_DISCORD_ACTION_APPLIED")
-        {
-            var handledBy = string.IsNullOrWhiteSpace(actor) ? "an officer" : actor;
-            var actionText = string.IsNullOrWhiteSpace(action) ? "updated" : action.ToLowerInvariant();
-            return new ClanLogProjection(
-                "Promotion",
-                "Promotion decision applied",
-                $"{handledBy} selected {actionText} for {playerName}'s promotion review{(string.IsNullOrWhiteSpace(newRank) ? "" : $"; accepted rank {newRank}")}.",
-                false);
-        }
-
-        if (evt == "PROMOTION_DISCORD_RANK_ACTION_APPLIED")
-        {
-            var handledBy = string.IsNullOrWhiteSpace(actor) ? "an officer" : actor;
-            return new ClanLogProjection(
-                "Promotion",
-                "Discord rank action applied",
-                $"{handledBy} applied the Discord rank for {playerName}{(string.IsNullOrWhiteSpace(newRank) ? "" : $"; accepted rank {newRank}")}.",
-                false);
-        }
-
         if (evt.Contains("PROMOTION", StringComparison.Ordinal))
         {
             var why = string.IsNullOrWhiteSpace(reason) ? "Promotion workflow progressed." : $"Reason: {reason}.";
@@ -720,30 +701,6 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
                 "Review",
                 "Possible rename detected",
                 $"{playerName} may match {previous}. Officer review is needed to prevent duplicate timelines.",
-                false);
-        }
-
-        if (evt == "MERGE_ACTION_APPLIED")
-        {
-            var handledBy = string.IsNullOrWhiteSpace(actor) ? "an officer" : actor;
-            var previous = Pick(metadata, "PreviousPlayer", "SuggestedPrevious", "PreviousUsername") ?? "previous name unavailable";
-            var current = Pick(metadata, "CanonicalPlayer", "NewPlayer", "Username") ?? playerName;
-            return new ClanLogProjection(
-                "Review",
-                "Rename review handled",
-                $"{handledBy} resolved the rename: {previous} -> {current} ({action ?? "unknown"}). This preserves correct player history continuity.",
-                false);
-        }
-
-        if (evt == "TEMPLE_NAME_CHANGE_ACTION_APPLIED")
-        {
-            var handledBy = string.IsNullOrWhiteSpace(actor) ? "an officer" : actor;
-            var previous = Pick(metadata, "PreviousUsername", "PreviousPlayer", "SuggestedPrevious") ?? "previous name unavailable";
-            var current = Pick(metadata, "NewUsername", "NewPlayer", "CanonicalPlayer") ?? playerName;
-            return new ClanLogProjection(
-                "Review",
-                "Temple name change handled",
-                $"{handledBy} resolved the Temple name change: {previous} -> {current} ({action ?? "unknown"}).",
                 false);
         }
 
@@ -777,22 +734,6 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
 
         if (evt.Contains("RANK_MISMATCH", StringComparison.Ordinal))
         {
-            if (evt == "WOM_RANK_MISMATCH_ACTION_APPLIED")
-            {
-                var handledBy = string.IsNullOrWhiteSpace(actor) ? "an officer" : actor;
-                var accepted = action switch
-                {
-                    "sync_wom_to_db" => Pick(metadata, "DbRankAfter", "ActualWomRole"),
-                    "sync_db_to_wom" => Pick(metadata, "WomRankAfter", "UpdatedRole", "RequestedRole"),
-                    _ => null
-                };
-                return new ClanLogProjection(
-                    "Review",
-                    "Rank mismatch resolved",
-                    $"{handledBy} resolved {playerName}'s rank mismatch{(string.IsNullOrWhiteSpace(accepted) ? "" : $"; accepted rank {accepted}")} ({action ?? "unknown"}).",
-                    false);
-            }
-
             return new ClanLogProjection(
                 "Review",
                 "Rank mismatch flagged",

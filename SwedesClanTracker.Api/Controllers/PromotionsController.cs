@@ -44,7 +44,7 @@ public class PromotionsController(
         var p = await db.Players.FirstOrDefaultAsync(x => x.Id == c.PlayerId, ct);
         if (p is null) return Conflict("The player is no longer available.");
         var approval = await promotionApprovalService.ApproveAsync(
-            c, p, GetHandledBy(), "web", ct, _ => QueueDiscordMessageUpdate(c.PlayerId, c.Id, "approve"));
+            c, p, GetHandledBy(), "web", ct, _ => QueueDiscordMessageUpdate(c.PlayerId, c.Id, "approve", p.CurrentRank));
         if (!approval.Approved)
         {
             var statusCode = approval.Retryable
@@ -103,7 +103,7 @@ public class PromotionsController(
                 handledBy,
                 "web-approve-all",
                 ct,
-                _ => QueueDiscordMessageUpdate(c.PlayerId, c.Id, "approve"));
+                _ => QueueDiscordMessageUpdate(c.PlayerId, c.Id, "approve", p.CurrentRank));
             if (approval.Approved) approved++;
 
             womUpdates.Add(new
@@ -123,7 +123,7 @@ public class PromotionsController(
 
     private string GetHandledBy() => User.FindFirstValue(ClaimTypes.Name) ?? "web-admin";
 
-    private void QueueDiscordMessageUpdate(int playerId, int candidateId, string action)
+    private void QueueDiscordMessageUpdate(int playerId, int candidateId, string action, string? acceptedRank = null)
     {
         var handledBy = GetHandledBy();
         db.LifecycleEvents.Add(new LifecycleEvent
@@ -134,6 +134,7 @@ public class PromotionsController(
             {
                 CandidateId = candidateId,
                 Action = action,
+                AcceptedRank = acceptedRank,
                 HandledBy = handledBy,
                 Source = "web"
             }),

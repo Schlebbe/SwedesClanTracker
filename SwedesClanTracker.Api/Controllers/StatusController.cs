@@ -43,6 +43,9 @@ public class StatusController(TrackerDbContext db) : ControllerBase
         "PROMOTION_DISCORD_POSTED",
         "PROMOTION_SUPERSEDED_BY_MERGE",
         "PROMOTION_DISCORD_ACTION_APPLIED",
+        "PROMOTION_DISCORD_RANK_ACTION_APPLIED",
+        "WOM_MISSING_ACTION_APPLIED",
+        "TEMPLE_NAME_CHANGE_ACTION_APPLIED",
         "DISCORD_MARK_RENAME_SUSPECT",
         "DISCORD_SLASH_COMMAND_USED",
         "PET_HISCORES_DISCORD_POSTED",
@@ -96,7 +99,9 @@ public class StatusController(TrackerDbContext db) : ControllerBase
         {
             var subjects = await ActivitySubject.ResolveAsync(db, [new ActivitySource(
                 latestActivity.Id, latestActivity.PlayerId, latestActivity.EventType, latestActivity.MetadataJson, latestActivity.Player)], ct);
-            components.Add(ToRecentActivityStatus(latestActivity.EventType, subjects[latestActivity.Id].Name, latestActivity.CreatedAt, now));
+            var label = LifecycleActionHistory.Read(latestActivity.EventType, latestActivity.MetadataJson)?.Title
+                ?? HumanizeKey(latestActivity.EventType);
+            components.Add(ToRecentActivityStatus(label, subjects[latestActivity.Id].Name, latestActivity.CreatedAt, now));
         }
 
         components.Insert(0, new LiveStatusDto(
@@ -115,7 +120,7 @@ public class StatusController(TrackerDbContext db) : ControllerBase
     }
 
     private static LiveStatusDto ToRecentActivityStatus(
-        string eventType,
+        string label,
         string? currentPlayer,
         DateTimeOffset createdAt,
         DateTimeOffset now)
@@ -123,8 +128,8 @@ public class StatusController(TrackerDbContext db) : ControllerBase
         var age = Math.Max(0, (int)(now - createdAt).TotalSeconds);
         return new LiveStatusDto(
             "Recent Event",
-            HumanizeKey(eventType),
-            $"Recent event: {HumanizeKey(eventType)}.",
+            label,
+            $"Recent event: {label}.",
             currentPlayer,
             createdAt,
             createdAt,
@@ -133,7 +138,7 @@ public class StatusController(TrackerDbContext db) : ControllerBase
             age > 600,
             new Dictionary<string, string>
             {
-                ["Last Event"] = HumanizeKey(eventType)
+                ["Last Event"] = label
             });
     }
 
