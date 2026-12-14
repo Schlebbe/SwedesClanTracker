@@ -24,6 +24,8 @@ public interface IWiseOldManClient
     // Implementations with stale fallback must override these defaults.
     Task<IReadOnlyDictionary<string, string>> GetMemberRolesForReconciliationAsync(CancellationToken ct) =>
         GetMemberRolesAsync(ct);
+    Task<string?> GetMemberRoleForReconciliationAsync(string username, CancellationToken ct) =>
+        GetMemberRoleAsync(username, ct);
     async Task<bool> IsMemberForReconciliationAsync(string username, CancellationToken ct) =>
         !string.IsNullOrWhiteSpace(await GetMemberRoleAsync(username, ct));
     Task<bool> IsImpAccountAsync(string username, CancellationToken ct);
@@ -139,6 +141,12 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
     {
         var roles = await GetRolesAsync(ct, RosterRead.Reconciliation);
         return new Dictionary<string, string>(roles, StringComparer.OrdinalIgnoreCase);
+    }
+
+    public async Task<string?> GetMemberRoleForReconciliationAsync(string username, CancellationToken ct)
+    {
+        var roles = await GetRolesAsync(ct, RosterRead.Reconciliation);
+        return roles.GetValueOrDefault(NormalizeUsername(username));
     }
 
     public async Task<bool> IsMemberForReconciliationAsync(string username, CancellationToken ct)

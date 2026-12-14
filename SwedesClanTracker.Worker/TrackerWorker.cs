@@ -14,6 +14,8 @@ public class TrackerWorker(
     {
         var clock = timeProvider ?? TimeProvider.System;
         var nextRosterSyncUtc = clock.GetUtcNow();
+        var roster = new WorkerRosterPass(clock);
+        var rosterReady = false;
         var attemptedRequests = new HashSet<int>();
         await statusReporter.ReportAsync("Tracker", "Starting", "Tracker worker is starting.", stoppingToken);
 
@@ -33,37 +35,59 @@ public class TrackerWorker(
 
                 if (clock.GetUtcNow() >= nextRosterSyncUtc)
                 {
-                    await statusReporter.ReportAsync("Tracker", "Syncing roster", "Checking the Temple roster and queueing player updates.", stoppingToken);
+                    rosterReady = false;
+                    await statusReporter.ReportAsync("Tracker", roster.StatsOnly ? "Error" : "Syncing roster",
+                        roster.StatsOnly ? DegradedMessage : "Checking the Temple roster and queueing player updates.", stoppingToken);
                     await RecoverPriorityRequestsAsync(db, templeClient, attemptedRequests, stoppingToken);
 
-                    var queued = await QueueRosterAsync(sync, db, queue, stoppingToken);
-                    logger.LogInformation("Queued {Count} players for sync", queued);
-                    await statusReporter.ReportAsync("Tracker", "Roster synced", $"Queued {queued} players for sync.", stoppingToken, new { QueuedPlayers = queued });
+                    var queued = await QueueRosterAsync(sync, db, queue, stoppingToken, roster);
+                    rosterReady = true;
                     nextRosterSyncUtc = clock.GetUtcNow().AddMinutes(1);
+                    if (roster.StatsOnly) await ReportDegradedAsync();
+                    else
+                    {
+                        logger.LogInformation("Queued {Count} players for sync", queued);
+                        await statusReporter.ReportAsync("Tracker", "Roster synced", $"Queued {queued} players for sync.", stoppingToken, new { QueuedPlayers = queued });
+                    }
+                }
+
+                if (!rosterReady)
+                {
+                    // A failed Temple pass must not replay a prior roster or
+                    // spin on an already-signalled queue.
+                    var remaining = nextRosterSyncUtc - clock.GetUtcNow();
+                    if (remaining > TimeSpan.Zero) await Task.Delay(remaining, stoppingToken);
+                    continue;
                 }
 
                 if (queue.TryDequeue(out var playerId, out var requestIds))
                 {
+                    attemptedRequests.UnionWith(requestIds);
+                    if (!roster.CanProcess(playerId)) continue; // durable requests recover on the next pass
                     var username = await db.Players
                         .Where(x => x.Id == playerId)
                         .Select(x => x.Username)
                         .FirstOrDefaultAsync(stoppingToken);
                     currentPlayerId = playerId;
                     currentUsername = username;
+                    var statsOnly = roster.StatsOnly;
                     await statusReporter.ReportAsync(
                         "Tracker",
-                        "Processing player",
-                        string.IsNullOrWhiteSpace(username) ? $"Syncing player #{playerId}." : $"Syncing {username}.",
+                        statsOnly ? "Error" : "Processing player",
+                        statsOnly ? DegradedMessage :
+                            string.IsNullOrWhiteSpace(username) ? $"Syncing player #{playerId}." : $"Syncing {username}.",
                         stoppingToken,
                         new { PlayerId = playerId, Username = username });
-                    attemptedRequests.UnionWith(requestIds);
-                    await sync.ProcessPlayerAsync(playerId, stoppingToken, requestIds);
+                    await sync.ProcessPlayerAsync(playerId, stoppingToken, requestIds, roster);
+                    if (!statsOnly && roster.StatsOnly) await ReportDegradedAsync();
                     await Task.Delay(playerDelay, stoppingToken);
                     continue;
                 }
 
                 var wait = nextRosterSyncUtc - clock.GetUtcNow();
-                await statusReporter.ReportAsync("Tracker", "Waiting", "Waiting for the next roster sync or queued player.", stoppingToken, new { NextRosterSyncUtc = nextRosterSyncUtc });
+                await statusReporter.ReportAsync("Tracker", roster.StatsOnly ? "Error" : "Waiting",
+                    roster.StatsOnly ? DegradedMessage : "Waiting for the next roster sync or queued player.",
+                    stoppingToken, new { NextRosterSyncUtc = nextRosterSyncUtc });
                 await queue.WaitForItemAsync(wait, stoppingToken);
             }
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
@@ -117,7 +141,17 @@ public class TrackerWorker(
                 await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
             }
         }
+
+        Task ReportDegradedAsync()
+        {
+            logger.LogWarning("Wise Old Man reconciliation unavailable ({Reason}); continuing Temple stats only. No WOM retry before {RetryAtUtc}.",
+                roster.WomFailure, roster.RetryWomAfterUtc);
+            return statusReporter.ReportAsync("Tracker", "Error", DegradedMessage, stoppingToken,
+                new { roster.WomFailure, roster.RetryWomAfterUtc });
+        }
     }
+
+    private const string DegradedMessage = "Wise Old Man unavailable. Refreshing Temple stats only; roster and rank reconciliation paused.";
 
     private async Task RecoverPriorityRequestsAsync(TrackerDbContext db, ITempleClient templeClient,
         HashSet<int> attempted, CancellationToken ct)
@@ -181,10 +215,11 @@ public class TrackerWorker(
     }
 
     public static async Task<int> QueueRosterAsync(
-        ITrackerSyncService sync, TrackerDbContext db, IPlayerUpdateQueue queue, CancellationToken ct)
+        ITrackerSyncService sync, TrackerDbContext db, IPlayerUpdateQueue queue, CancellationToken ct,
+        WorkerRosterPass? worker = null)
     {
         var discoveries = new HashSet<int>();
-        var ids = await sync.SyncRosterAndQueueAsync(ct, discoveries);
+        var ids = await sync.SyncRosterAndQueueAsync(ct, discoveries, worker);
         var queuedStatuses = await db.Players
             .Where(x => ids.Contains(x.Id))
             .Select(x => new { x.Id, x.Status })

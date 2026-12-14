@@ -71,6 +71,9 @@ internal sealed class SyncEvidence(List<LifecycleEvent> open, List<LifecycleEven
     public bool Matches(SyncEvidence current, Player player) =>
         rows[player.Id].SequenceEqual(current.rows[player.Id]) && Incoming(player).SequenceEqual(current.Incoming(player));
 
+    public bool IsUncontested(Player player) => !Incoming(player).Any() &&
+        !rows[player.Id].Any(row => ReviewCases.DecisionTypes.Contains(row.EventType));
+
     public async Task<LifecycleEvent?> MatchAutomaticRecoveryAsync(TrackerDbContext db, SyncEvidence current,
         Player player, int[] existingChecks, CancellationToken ct)
     {
