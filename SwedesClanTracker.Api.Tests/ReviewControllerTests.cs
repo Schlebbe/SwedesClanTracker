@@ -156,6 +156,26 @@ public sealed class ReviewControllerTests
         Assert.Equal(remove ? 1 : 2, http.Calls);
     }
 
+    [Theory]
+    [InlineData("<html>error</html>", false)]
+    [InlineData("username,role\nOther,officer\nBroken", false)]
+    [InlineData("Player,Role\nMissing,new-role", false)]
+    [InlineData("Player,Role,Experience\n", true)]
+    public async Task Failed_web_delete_requires_confirmed_absence(string csv, bool confirmed)
+    {
+        await using var db = CreateDbContext();
+        var (controller, http, player, required, pending, version) = await SeedMissingAsync(db);
+        http.Fail = true;
+        http.WomCsv = csv;
+        var result = await controller.RemoveFromDb(player.Id, default, version);
+        Assert.Equal(2, http.Calls);
+        if (confirmed) Assert.IsType<OkObjectResult>(result);
+        else Assert.IsType<BadRequestObjectResult>(result);
+        Assert.Equal(confirmed ? PlayerStatus.REMOVED_CONFIRMED : PlayerStatus.MISSING_PENDING_REVIEW, player.Status);
+        Assert.Equal(confirmed ? PromotionStatus.DISMISSED : PromotionStatus.PENDING, pending.Status);
+        Assert.Equal(confirmed ? "DONE" : "OPEN", required.Status);
+    }
+
     [Fact]
     public async Task Failed_provider_does_not_consume_case_or_dismiss_pending_candidate()
     {
@@ -250,12 +270,15 @@ public sealed class ReviewControllerTests
         public string? TempleReadQuery { get; private set; }
         public string? TempleWriteId { get; private set; }
         public bool Fail { get; set; }
+        public string? WomCsv { get; set; }
         public Func<Task>? DuringRequest { get; set; }
         public HttpClient CreateClient(string name) => new(this, disposeHandler: false);
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             Calls++;
             if (DuringRequest is not null) await DuringRequest();
+            if (WomCsv is not null && request.RequestUri!.AbsolutePath.EndsWith("/csv"))
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(WomCsv) };
             if (request.RequestUri!.AbsolutePath == "/api/groupmembers.php")
             {
                 TempleReadQuery = request.RequestUri.Query;

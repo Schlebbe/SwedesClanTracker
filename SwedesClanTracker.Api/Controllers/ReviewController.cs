@@ -322,14 +322,10 @@ public class ReviewController(TrackerDbContext db, IConfiguration config, IHttpC
     {
         try
         {
-            var csv = await client.GetStringAsync($"https://api.wiseoldman.net/v2/groups/{groupId}/csv", ct);
-            var lines = csv.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            for (var i = 1; i < lines.Length; i++)
-            {
-                var firstField = lines[i].Split(',', 2)[0].Trim().Trim('"');
-                if (string.Equals(firstField, username, StringComparison.OrdinalIgnoreCase)) return true;
-            }
-            return false;
+            using var response = await client.GetAsync($"https://api.wiseoldman.net/v2/groups/{groupId}/csv", ct);
+            if (response.StatusCode != System.Net.HttpStatusCode.OK) return null;
+            var csv = await response.Content.ReadAsStringAsync(ct);
+            return WiseOldManClient.ParseRoles(csv).ContainsKey(UsernameRules.NormalizeUsername(username));
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {

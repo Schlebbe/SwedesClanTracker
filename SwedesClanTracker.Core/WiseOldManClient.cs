@@ -1,5 +1,6 @@
 using System.Net;
 using Microsoft.Extensions.Configuration;
+using Microsoft.VisualBasic.FileIO;
 
 namespace SwedesClanTracker.Core;
 
@@ -15,6 +16,12 @@ public interface IWiseOldManClient
     Task<string?> GetMemberRoleFreshAsync(string username, CancellationToken ct) =>
         throw new NotSupportedException("Fresh Wise Old Man role observations are not supported by this client.");
     Task<IReadOnlyDictionary<string, string>> GetMemberRolesAsync(CancellationToken ct);
+    // Reconciliation may reuse a valid snapshot but not an expired snapshot on failure.
+    // Implementations with stale fallback must override these defaults.
+    Task<IReadOnlyDictionary<string, string>> GetMemberRolesForReconciliationAsync(CancellationToken ct) =>
+        GetMemberRolesAsync(ct);
+    async Task<bool> IsMemberForReconciliationAsync(string username, CancellationToken ct) =>
+        !string.IsNullOrWhiteSpace(await GetMemberRoleAsync(username, ct));
     Task<bool> IsImpAccountAsync(string username, CancellationToken ct);
     Task<WomRoleUpdateResult> UpdateMemberRoleAsync(string username, string role, CancellationToken ct, bool invalidateCache = true);
     Task<(bool Success, string Details)> RemoveMemberAsync(string username, CancellationToken ct);
@@ -42,6 +49,8 @@ public sealed class WiseOldManRateLimitException : Exception
 
 public class WiseOldManClient(HttpClient httpClient, IConfiguration configuration) : IWiseOldManClient
 {
+    private enum RosterRead { Passive, Reconciliation, Fresh }
+
     private sealed record RoleCacheSnapshot(
         int GroupId,
         DateTimeOffset ValidUntilUtc,
@@ -70,9 +79,21 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
     public async Task<string?> GetMemberRoleFreshAsync(string username, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(username)) return null;
-        var roles = await GetRolesAsync(ct, requireFresh: true);
+        var roles = await GetRolesAsync(ct, RosterRead.Fresh);
         var normalized = NormalizeUsername(username);
         return roles.TryGetValue(normalized, out var role) ? role : null;
+    }
+
+    public async Task<IReadOnlyDictionary<string, string>> GetMemberRolesForReconciliationAsync(CancellationToken ct)
+    {
+        var roles = await GetRolesAsync(ct, RosterRead.Reconciliation);
+        return new Dictionary<string, string>(roles, StringComparer.OrdinalIgnoreCase);
+    }
+
+    public async Task<bool> IsMemberForReconciliationAsync(string username, CancellationToken ct)
+    {
+        var roles = await GetRolesAsync(ct, RosterRead.Reconciliation);
+        return roles.ContainsKey(NormalizeUsername(username));
     }
 
     public async Task<IReadOnlyDictionary<string, string>> GetMemberRolesAsync(CancellationToken ct)
@@ -247,22 +268,17 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
 
     private async Task<IReadOnlyDictionary<string, string>> GetRolesAsync(
         CancellationToken ct,
-        bool requireFresh = false)
+        RosterRead mode = RosterRead.Passive)
     {
         var groupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
         if (groupId <= 0)
         {
-            if (requireFresh)
-            {
-                throw new InvalidOperationException("Wise Old Man group settings are missing for a fresh roster observation.");
-            }
-
-            return EmptyRoles;
+            throw new InvalidOperationException("Wise Old Man group settings are missing for a roster observation.");
         }
 
         var now = DateTimeOffset.UtcNow;
         var cache = Volatile.Read(ref _cache);
-        if (!requireFresh && cache.GroupId == groupId && now <= cache.ValidUntilUtc)
+        if (mode != RosterRead.Fresh && cache.GroupId == groupId && now <= cache.ValidUntilUtc)
         {
             return cache.Roles;
         }
@@ -272,14 +288,14 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
         {
             now = DateTimeOffset.UtcNow;
             cache = Volatile.Read(ref _cache);
-            if (!requireFresh && cache.GroupId == groupId && now <= cache.ValidUntilUtc)
+            if (mode != RosterRead.Fresh && cache.GroupId == groupId && now <= cache.ValidUntilUtc)
             {
                 return cache.Roles;
             }
 
             if (_retryGroupId == groupId && now < _retryNotBeforeUtc)
             {
-                if (!requireFresh && HasUsableCache(cache, groupId))
+                if (mode == RosterRead.Passive && HasUsableCache(cache, groupId))
                 {
                     return cache.Roles;
                 }
@@ -287,6 +303,14 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
                 throw new WiseOldManRateLimitException(
                     _retryNotBeforeUtc,
                     $"Wise Old Man fetch is cooling down until {_retryNotBeforeUtc:O}.");
+            }
+
+            // A forced check supersedes the prior evidence, even when the fetch
+            // later fails. Keep its values available for passive fallback only.
+            if (mode == RosterRead.Fresh && cache.GroupId == groupId && now <= cache.ValidUntilUtc)
+            {
+                RequestCacheInvalidation();
+                cache = Volatile.Read(ref _cache);
             }
 
             var fetchGeneration = cache.Generation;
@@ -300,7 +324,7 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
                     var responseReceivedAt = DateTimeOffset.UtcNow;
                     var retryAfter = GetRetryAfter(response, responseReceivedAt);
                     var retryAfterUtc = RegisterFetchFailure(groupId, responseReceivedAt, retryAfter);
-                    if (!requireFresh && HasUsableCache(cache, groupId))
+                    if (mode == RosterRead.Passive && HasUsableCache(cache, groupId))
                     {
                         return cache.Roles;
                     }
@@ -311,6 +335,8 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
                 }
 
                 response.EnsureSuccessStatusCode();
+                if (response.StatusCode != HttpStatusCode.OK)
+                    throw new HttpRequestException("Wise Old Man did not return a complete roster.");
                 var csv = await response.Content.ReadAsStringAsync(ct);
                 var newCache = ParseRoles(csv);
 
@@ -319,7 +345,9 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
                     DateTimeOffset.UtcNow.Add(CacheTtl),
                     newCache,
                     fetchGeneration);
-                Interlocked.CompareExchange(ref _cache, fetchedCache, cache);
+                var previous = Interlocked.CompareExchange(ref _cache, fetchedCache, cache);
+                if (mode != RosterRead.Passive && !ReferenceEquals(previous, cache))
+                    throw new InvalidOperationException("Wise Old Man roster was invalidated during the fetch.");
                 ResetFetchFailures(groupId);
                 return newCache;
             }
@@ -330,7 +358,7 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
             catch (HttpRequestException)
             {
                 RegisterFetchFailure(groupId, DateTimeOffset.UtcNow, null);
-                if (!requireFresh && HasUsableCache(cache, groupId))
+                if (mode == RosterRead.Passive && HasUsableCache(cache, groupId))
                 {
                     return cache.Roles;
                 }
@@ -344,21 +372,41 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
         }
     }
 
-    private static IReadOnlyDictionary<string, string> ParseRoles(string csv)
+    public static IReadOnlyDictionary<string, string> ParseRoles(string csv)
     {
-        var newCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var lines = csv.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        for (var i = 1; i < lines.Length; i++)
+        // A header-only export proves an empty group. An error document or a
+        // partial row cannot safely establish that some other member is absent.
+        using var parser = new TextFieldParser(new StringReader(csv.TrimStart('\uFEFF')));
+        parser.SetDelimiters(",");
+        var roles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
         {
-            var fields = ParseCsvLine(lines[i]);
-            if (fields.Count < 2) continue;
-            var username = NormalizeUsername(fields[0]);
-            var role = fields[1].Trim();
-            if (string.IsNullOrWhiteSpace(username)) continue;
-            newCache[username] = role;
+            var header = parser.ReadFields();
+            if (header is not [var nameColumn, var roleColumn, ..] ||
+                !(nameColumn.Equals("Player", StringComparison.OrdinalIgnoreCase) ||
+                  nameColumn.Equals("Username", StringComparison.OrdinalIgnoreCase)) ||
+                !roleColumn.Equals("Role", StringComparison.OrdinalIgnoreCase))
+                throw new HttpRequestException("Wise Old Man roster header is missing or invalid.");
+
+            while (parser.ReadFields() is { } fields)
+            {
+                if (fields.Length < 2 || string.IsNullOrWhiteSpace(fields[1]))
+                    throw new HttpRequestException("Wise Old Man roster has an incomplete member record.");
+
+                var username = NormalizeUsername(fields[0]);
+                var role = fields[1].Trim();
+                if (username.Length == 0 || username.IndexOfAny(['"', ',', '\r', '\n']) >= 0 ||
+                    (roles.TryGetValue(username, out var previous) && !role.Equals(previous, StringComparison.OrdinalIgnoreCase)))
+                    throw new HttpRequestException("Wise Old Man roster has an invalid or conflicting member record.");
+                roles[username] = role;
+            }
+        }
+        catch (MalformedLineException)
+        {
+            throw new HttpRequestException("Wise Old Man roster has a malformed CSV record.");
         }
 
-        return newCache;
+        return roles;
     }
 
     private static bool HasUsableCache(RoleCacheSnapshot cache, int groupId) =>
@@ -421,41 +469,6 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
                 return;
             }
         }
-    }
-
-    private static List<string> ParseCsvLine(string line)
-    {
-        var fields = new List<string>();
-        var sb = new System.Text.StringBuilder();
-        var inQuotes = false;
-        for (var i = 0; i < line.Length; i++)
-        {
-            var ch = line[i];
-            if (ch == '"')
-            {
-                if (inQuotes && i + 1 < line.Length && line[i + 1] == '"')
-                {
-                    sb.Append('"');
-                    i++;
-                }
-                else
-                {
-                    inQuotes = !inQuotes;
-                }
-                continue;
-            }
-
-            if (ch == ',' && !inQuotes)
-            {
-                fields.Add(sb.ToString());
-                sb.Clear();
-                continue;
-            }
-
-            sb.Append(ch);
-        }
-        fields.Add(sb.ToString());
-        return fields;
     }
 
     private static string NormalizeUsername(string input) =>

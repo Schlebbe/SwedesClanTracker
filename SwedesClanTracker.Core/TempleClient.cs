@@ -30,8 +30,11 @@ public class TempleClient(HttpClient httpClient, ILogger<TempleClient> logger, I
     {
         var groupId = TempleRoster.GetGroupId(configuration);
         if (groupId <= 0) throw new InvalidOperationException("TempleOsrs:GroupId must be a positive integer.");
-        var raw = await GetStringWithRetryAsync($"https://templeosrs.com/api/groupmembers.php?id={groupId}", ct);
-        return JsonSerializer.Deserialize<List<string>>(raw) ?? [];
+        using var response = await SendWithRetryAsync($"https://templeosrs.com/api/groupmembers.php?id={groupId}", ct);
+        response.EnsureSuccessStatusCode();
+        if (response.StatusCode != HttpStatusCode.OK)
+            throw new HttpRequestException("Temple did not return a complete roster.");
+        return TempleRoster.ParseMembers(await response.Content.ReadAsStringAsync(ct));
     }
 
     public async Task<PlayerStatsDto?> GetPlayerStatsAsync(string username, CancellationToken ct)

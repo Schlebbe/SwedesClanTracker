@@ -2186,7 +2186,7 @@ public class DiscordPromotionBotWorker(
                     womGroupId,
                     CancellationToken.None,
                     requireFresh: true);
-                if (!alreadyInWom)
+                if (alreadyInWom is not true)
                 {
                     await RespondToComponentAsync(component, "Temple add succeeded, but WiseOldMan add failed.", ephemeral: true);
                     return;
@@ -2228,7 +2228,7 @@ public class DiscordPromotionBotWorker(
                     womGroupId,
                     CancellationToken.None,
                     requireFresh: true);
-                if (stillInWom)
+                if (stillInWom is not false)
                 {
                     await RespondToComponentAsync(component, "Failed to remove player from WiseOldMan.", ephemeral: true);
                     return;
@@ -2339,7 +2339,7 @@ public class DiscordPromotionBotWorker(
                     womGroupId,
                     CancellationToken.None,
                     requireFresh: true);
-                if (!alreadyInWom)
+                if (alreadyInWom is not true)
                 {
                     await RespondToComponentAsync(component, "Failed to reinstate player in WiseOldMan.", ephemeral: true);
                     return;
@@ -6122,12 +6122,7 @@ public class DiscordPromotionBotWorker(
             return false;
         }
 
-        var womGroupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 7173;
-        var isInWom = await IsPlayerInWiseOldManGroupAsync(
-            wiseOldManClient,
-            normalizedUsername,
-            womGroupId,
-            ct);
+        var isInWom = await wiseOldManClient.IsMemberForReconciliationAsync(normalizedUsername, ct);
         if (!isInWom)
         {
             await CloseStaleWomOnlyRequirementAsync(
@@ -6512,7 +6507,7 @@ public class DiscordPromotionBotWorker(
                 continue;
             }
 
-            var womGroupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 7173;
+            var womGroupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
             var womAdded = await IsPlayerInWiseOldManGroupAsync(
                 wiseOldManClient,
                 player.Username,
@@ -6527,7 +6522,7 @@ public class DiscordPromotionBotWorker(
                 .AddField("Current Rank", player.CurrentRank, true)
                 .AddField("Status", player.Status.ToString(), true)
                 .AddField("Temple", "Missing", true)
-                .AddField("WiseOldMan", womAdded ? "Added" : "Missing", true)
+                .AddField("WiseOldMan", FormatWomMembership(womAdded), true)
                 .AddField("Pets", (player.ManualPetOverride ?? player.StoredPetCount) > 0 ? (player.ManualPetOverride ?? player.StoredPetCount).ToString() : "N/A", true);
             AddDiscordGuessField(embedBuilder, "Player", discordGuess);
             var embed = embedBuilder
@@ -6543,7 +6538,7 @@ public class DiscordPromotionBotWorker(
                 player.CurrentRank,
                 PlayerStatus = player.Status.ToString(),
                 Temple = "Missing",
-                Wom = womAdded ? "Added" : "Missing",
+                Wom = FormatWomMembership(womAdded),
                 DiscordGuess = FormatDiscordGuessForFingerprint(discordGuess),
                 Pets = player.ManualPetOverride ?? player.StoredPetCount,
                 LastSynced = FormatSwedishTime(player.LastSynced)
@@ -6656,7 +6651,6 @@ public class DiscordPromotionBotWorker(
             .ToListAsync(ct);
 
         // Self-heal: ensure WOM-missing players have actionable events.
-        var womGroupIdForSelfHeal = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 7173;
         var templeGroupIdForSelfHeal = TempleRoster.GetGroupId(configuration);
         var missingPlayers = await db.Players
             .Where(x => x.Status == PlayerStatus.MISSING_PENDING_REVIEW)
@@ -6672,11 +6666,7 @@ public class DiscordPromotionBotWorker(
 
             var inTemple = await IsPlayerInTempleGroupAsync(mp.Username, templeGroupIdForSelfHeal, ct);
             if (inTemple is not true) continue;
-            var inWom = await IsPlayerInWiseOldManGroupAsync(
-                wiseOldManClient,
-                mp.Username,
-                womGroupIdForSelfHeal,
-                ct);
+            var inWom = await wiseOldManClient.IsMemberForReconciliationAsync(mp.Username, ct);
             if (inWom) continue;
 
             var hasPendingAction = await db.LifecycleEvents.AnyAsync(x =>
@@ -6738,12 +6728,7 @@ public class DiscordPromotionBotWorker(
                 // requirement is resolved or that the player is active again.
                 continue;
             }
-            var womGroupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 7173;
-            var womAdded = await IsPlayerInWiseOldManGroupAsync(
-                wiseOldManClient,
-                player.Username,
-                womGroupId,
-                ct);
+            var womAdded = await wiseOldManClient.IsMemberForReconciliationAsync(player.Username, ct);
             if (womAdded)
             {
                 await CloseOpenLifecycleEventsAsync(db, player.Id, "WOM_MISSING_ACTION_REQUIRED");
@@ -9601,7 +9586,7 @@ public class DiscordPromotionBotWorker(
                 .AddField("Collections", player.Latest?.Collections.ToString() ?? "N/A", true)
                 .AddField("Pets", player.Pets > 0 ? player.Pets.ToString() : "N/A", true)
                 .AddField("Temple", templeMembership is null ? "Unknown" : templeMembership.Value ? "Added" : "Missing", true)
-                .AddField("WiseOldMan", womAdded ? "Added" : "Missing", true)
+                .AddField("WiseOldMan", FormatWomMembership(womAdded), true)
                 .AddField("Last Synced (Swedish Time)", FormatSwedishTime(player.LastSynced), false)
                 .WithTimestamp(DateTimeOffset.Now)
                 .Build();
@@ -12752,7 +12737,7 @@ Shows all currently ignored players in:
             await using var scope = scopeFactory.CreateAsyncScope();
             var wiseOldManClient = scope.ServiceProvider.GetRequiredService<IWiseOldManClient>();
             await wiseOldManClient.InvalidateCacheAsync(CancellationToken.None);
-            var roles = await wiseOldManClient.GetMemberRolesAsync(CancellationToken.None);
+            var roles = await wiseOldManClient.GetMemberRolesForReconciliationAsync(CancellationToken.None);
 
             logger.LogInformation(
                 "Wise Old Man roster cache refreshed by Discord slash command /{Command} from {User} ({UserId}); loaded {MemberCount} members.",
@@ -12835,27 +12820,16 @@ Shows all currently ignored players in:
             using var response = await client.GetAsync(
                 $"https://templeosrs.com/api/groupmembers.php?id={groupId}",
                 requestTimeout.Token);
-            if (!response.IsSuccessStatusCode)
+            if (response.StatusCode != System.Net.HttpStatusCode.OK)
             {
                 logger.LogDebug("Temple roster lookup returned HTTP {StatusCode} for group {GroupId}.", response.StatusCode, groupId);
                 return new TempleRosterLookupResult(false, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
             }
 
             var json = await response.Content.ReadAsStringAsync(requestTimeout.Token);
-            using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.ValueKind != JsonValueKind.Array)
-            {
-                logger.LogDebug("Temple roster lookup returned a non-array payload for group {GroupId}.", groupId);
-                return new TempleRosterLookupResult(false, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
-            }
-
-            var usernames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var element in doc.RootElement.EnumerateArray())
-            {
-                if (element.ValueKind != JsonValueKind.String) continue;
-                var username = NormalizeUsername(element.GetString() ?? "");
-                if (!string.IsNullOrWhiteSpace(username)) usernames.Add(username);
-            }
+            var usernames = TempleRoster.ParseMembers(json)
+                .Select(NormalizeUsername)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
             return new TempleRosterLookupResult(true, usernames);
         }
@@ -12882,14 +12856,17 @@ Shows all currently ignored players in:
         return roster.Usernames.Contains(NormalizeUsername(username));
     }
 
-    private static async Task<bool> IsPlayerInWiseOldManGroupAsync(
+    private static string FormatWomMembership(bool? member) =>
+        member switch { true => "Added", false => "Missing", null => "Unknown" };
+
+    private static async Task<bool?> IsPlayerInWiseOldManGroupAsync(
         IWiseOldManClient wiseOldManClient,
         string username,
         int groupId,
         CancellationToken ct,
         bool requireFresh = false)
     {
-        if (groupId <= 0) return false;
+        if (groupId <= 0) return null;
         var role = requireFresh
             ? await wiseOldManClient.GetMemberRoleFreshAsync(username, ct)
             : await wiseOldManClient.GetMemberRoleAsync(username, ct);

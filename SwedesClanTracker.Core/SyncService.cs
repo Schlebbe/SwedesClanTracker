@@ -72,7 +72,7 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
 
         // WOM-dependent status, rank, and review work remains unchanged and is
         // intentionally allowed to propagate its fetch failure to the worker.
-        var womRoles = await wiseOldManClient.GetMemberRolesAsync(ct);
+        var womRoles = await wiseOldManClient.GetMemberRolesForReconciliationAsync(ct);
         // Repair before evaluating ANY previous identity, regardless of iteration order.
         // A missing Temple subject will leave merge review below, so never open a new companion for it.
         await RepairMergeCompanionsAsync(existing.Where(p => p.Status == PlayerStatus.MERGE_SUGGESTED &&

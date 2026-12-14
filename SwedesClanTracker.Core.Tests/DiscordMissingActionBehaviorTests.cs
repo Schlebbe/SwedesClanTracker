@@ -170,8 +170,12 @@ public sealed partial class DiscordMissingActionBehaviorTests
         Assert.Equal(fresh.Id, metadata.RootElement.GetProperty("WomOnlyEventId").GetInt32());
     }
 
-    [Fact]
-    public async Task Unrelated_missing_identity_keeps_the_existing_remove_behavior()
+    [Theory]
+    [InlineData("[]", true)]
+    [InlineData("[null]", false)]
+    [InlineData("[\"Someone\", \"___\"]", false)]
+    [InlineData("[\"Someone\", 4]", false)]
+    public async Task Unrelated_missing_identity_requires_valid_temple_absence_for_removal(string json, bool confirmed)
     {
         await using var db = CreateDbContext();
         var player = new Player { Username = "Unrelated", Status = PlayerStatus.MISSING_PENDING_REVIEW };
@@ -186,14 +190,16 @@ public sealed partial class DiscordMissingActionBehaviorTests
             CreatedAt = DateTimeOffset.UtcNow
         });
         await db.SaveChangesAsync();
-        var http = new RecordingHttpClientFactory();
+        var http = new RecordingHttpClientFactory { RosterJson = json };
         await using var provider = BuildProvider(db, new FakeWiseOldManClient());
         var updates = 0;
+        var responses = new List<string>();
         var worker = CreateWorker(
             provider,
             http,
             new DiscordPromotionBotWorkerTestHooks
             {
+                RespondToComponentAsync = (_, text, _) => { responses.Add(text); return Task.CompletedTask; },
                 UpdateComponentMessageAsync = (_, _) =>
                 {
                     updates++;
@@ -209,6 +215,14 @@ public sealed partial class DiscordMissingActionBehaviorTests
 
         db.ChangeTracker.Clear();
         Assert.Equal(2, http.RequestCount);
+        if (!confirmed)
+        {
+            Assert.Contains("could not be verified", Assert.Single(responses));
+            Assert.Equal(PlayerStatus.MISSING_PENDING_REVIEW, (await db.Players.SingleAsync()).Status);
+            Assert.Equal("OPEN", (await db.LifecycleEvents.SingleAsync()).Status);
+            Assert.Equal(0, updates);
+            return;
+        }
         Assert.Equal(PlayerStatus.REMOVED_CONFIRMED, (await db.Players.SingleAsync(x => x.Id == player.Id)).Status);
         Assert.Equal("DONE", (await db.LifecycleEvents.SingleAsync(x => x.EventType == "WOM_MISSING_ACTION_REQUIRED")).Status);
         Assert.True(await db.LifecycleEvents.AnyAsync(x => x.EventType == "WOM_MISSING_ACTION_APPLIED"));
@@ -1952,6 +1966,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
     private sealed class RecordingHttpClientFactory : IHttpClientFactory
     {
         private readonly IReadOnlyCollection<string> templeRoster;
+        public string? RosterJson { get; init; }
 
         public RecordingHttpClientFactory(IEnumerable<string>? templeRoster = null)
         {
@@ -1972,7 +1987,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
                 var response = new HttpResponseMessage(HttpStatusCode.OK);
                 if (request.Method == HttpMethod.Get)
                 {
-                    response.Content = new StringContent(JsonSerializer.Serialize(owner.templeRoster));
+                    response.Content = new StringContent(owner.RosterJson ?? JsonSerializer.Serialize(owner.templeRoster));
                 }
                 return response;
             }

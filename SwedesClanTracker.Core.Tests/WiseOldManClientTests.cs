@@ -184,6 +184,26 @@ public sealed class WiseOldManClientTests
             () => client.GetMemberRoleFreshAsync("Gynofobi", CancellationToken.None));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Roster_invalidated_while_reading_cannot_confirm_membership(bool forceFresh)
+    {
+        var handler = new CacheContendingHandler();
+        using var http = new HttpClient(handler);
+        var wom = new WiseOldManClient(http, CreateConfiguration(forceFresh ? "821" : "822", false));
+        Task observation = forceFresh
+            ? wom.GetMemberRoleFreshAsync("Example", default)
+            : wom.IsMemberForReconciliationAsync("Example", default);
+
+        await handler.CsvFetchStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await wom.InvalidateCacheAsync(default);
+        handler.ReleaseCsv.TrySetResult(true);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => observation);
+        Assert.True(await wom.IsMemberForReconciliationAsync("Gynofobi", default));
+        Assert.Equal(2, handler.CsvCalls);
+    }
+
     private sealed class CacheContendingHandler : HttpMessageHandler
     {
         public TaskCompletionSource<bool> CsvFetchStarted { get; } =
