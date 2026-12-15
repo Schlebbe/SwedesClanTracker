@@ -2046,6 +2046,10 @@ public sealed partial class DiscordMissingActionBehaviorTests
     {
         private readonly IReadOnlyDictionary<string, string?> roles;
 
+        public bool ReconciliationFailure { get; set; }
+        public Task<IReadOnlyDictionary<string, string>> GetMemberRolesForReconciliationAsync(CancellationToken ct) =>
+            ReconciliationFailure ? throw new HttpRequestException() : GetMemberRolesAsync(ct);
+
         public FakeWiseOldManClient(IReadOnlyDictionary<string, string?>? roles = null)
         {
             this.roles = roles is null

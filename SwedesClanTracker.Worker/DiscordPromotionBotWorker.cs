@@ -85,7 +85,7 @@ public partial class DiscordPromotionBotWorker(
     private static readonly TimeSpan DiscordMemberSearchTotalTimeout = TimeSpan.FromSeconds(8);
     private static readonly TimeSpan DiscordBulkDeleteMaxAge = TimeSpan.FromDays(14);
     private const int DiscordClearPageSize = 100;
-    private static readonly TimeSpan TempleNameChangeDetectionWindow = TimeSpan.FromHours(6);
+    internal static readonly TimeSpan TempleNameChangeDetectionWindow = TimeSpan.FromHours(6);
     private static readonly TimeSpan WomOnlyPostGracePeriod = TimeSpan.FromMinutes(5);
     private const string TempleNameChangeResolvedByLiveCheckEventType = "TEMPLE_NAME_CHANGE_RESOLVED_BY_LIVE_CHECK";
     private static readonly string[] AdminHistoryEventTypes =
@@ -3365,11 +3365,7 @@ public partial class DiscordPromotionBotWorker(
         if (required.Status != "OPEN" || IsTempleNameChangeConfirmed(ReadLifecycleMetadata(required.MetadataJson)) ||
             ReadTempleDetection(required) is not { } pair) return null;
 
-        if (db.Database.IsNpgsql() && db.Database.CurrentTransaction is not null)
-        {
-            await db.Database.ExecuteSqlInterpolatedAsync(
-                $"""SELECT "Id" FROM "LifecycleEvents" WHERE "Id" = {pair.WomOnlyEventId} AND "EventType" = 'WOM_ONLY_ACTION_REQUIRED' FOR UPDATE""", ct);
-        }
+        await MemberRenameEvidence.LockWomOnlyAsync(db, pair.WomOnlyEventId, ct);
 
         var cases = await ReviewCases.ReadAsync(db, ct);
         var previous = cases.Get(pair.PreviousPlayerId);
@@ -3397,15 +3393,25 @@ public partial class DiscordPromotionBotWorker(
 
         var rank = await db.Players.AsNoTracking().Where(x => x.Id == pair.PreviousPlayerId)
             .Select(x => x.CurrentRank).SingleOrDefaultAsync(ct);
-        var womOnly = await db.LifecycleEvents.AsNoTracking().SingleOrDefaultAsync(x =>
-            x.Id == pair.WomOnlyEventId && x.EventType == "WOM_ONLY_ACTION_REQUIRED" && x.Status == "OPEN", ct);
-        if (womOnly is null || rank is null || !RankRules.IsExactKnownClanRankMatch(rank, pair.Rank) ||
-            !RankRules.IsExactKnownClanRankMatch(pair.Rank, pair.WomRole)) return null;
-        var evidence = ReadLifecycleMetadata(womOnly.MetadataJson);
-        var subject = NormalizeUsername(PickLifecycleValue(evidence, "Username", "Player") ?? "");
-        if (!string.Equals(subject, pair.NewUsername, StringComparison.OrdinalIgnoreCase) ||
-            !RankRules.IsExactKnownClanRankMatch(pair.WomRole, PickLifecycleValue(evidence, "ActualWomRole") ?? ""))
-            return null;
+        if (rank is null || !RankRules.IsExactKnownClanRankMatch(rank, pair.Rank)) return null;
+        if (RankRules.IsWomMember(pair.WomRole))
+        {
+            // New proposals must still be unique and recent under the lock.
+            // Persisted ones must still match the exact verified episode.
+            if (await MemberRenameEvidence.VerifiedAsync(db, ct, required.Id == 0 ? null : pair) != pair)
+                return null;
+        }
+        else
+        {
+            var womOnly = await db.LifecycleEvents.AsNoTracking().SingleOrDefaultAsync(x =>
+                x.Id == pair.WomOnlyEventId && x.EventType == "WOM_ONLY_ACTION_REQUIRED" && x.Status == "OPEN", ct);
+            if (womOnly is null || !RankRules.IsExactKnownClanRankMatch(pair.Rank, pair.WomRole)) return null;
+            var evidence = ReadLifecycleMetadata(womOnly.MetadataJson);
+            var subject = NormalizeUsername(PickLifecycleValue(evidence, "Username", "Player") ?? "");
+            if (!string.Equals(subject, pair.NewUsername, StringComparison.OrdinalIgnoreCase) ||
+                !RankRules.IsExactKnownClanRankMatch(pair.WomRole, PickLifecycleValue(evidence, "ActualWomRole") ?? ""))
+                return null;
+        }
 
         var version = ReviewCases.Fingerprint(new { required.Id, previous.Version, Pair = pair, Current = current });
         return new(required, pair, previous, current?.Id, version);
@@ -7954,7 +7960,8 @@ public partial class DiscordPromotionBotWorker(
         await ReconcileConfirmedTempleNameChangesAsync(db, ct);
         await db.SaveChangesAsync(ct);
 
-        var detection = DetectUniqueTempleNameChangeCandidate(await BuildTempleNameChangeDetectionInputAsync(db, ct));
+        var detection = DetectUniqueTempleNameChangeCandidate(await BuildTempleNameChangeDetectionInputAsync(db, ct))
+            ?? await MemberRenameEvidence.VerifiedAsync(db, ct);
         if (detection is not null) await ReserveTempleNameChangeAsync(db, detection, ct);
 
         // The six-hour window applies to discovery only. A persisted review,
@@ -8179,6 +8186,8 @@ public partial class DiscordPromotionBotWorker(
 
         var input = await BuildTempleNameChangeDetectionInputAsync(db, ct);
         var detection = DetectTempleNameChangeCandidates(input).FirstOrDefault(Matches);
+        if (detection is null && await MemberRenameEvidence.VerifiedAsync(db, ct) is { } member && Matches(member))
+            detection = member;
         return detection is not null && await ReserveTempleNameChangeAsync(db, detection, ct) ? detection : null;
     }
 
@@ -12413,7 +12422,9 @@ Shows all currently ignored players in:
             .WithDescription(description)
             .AddField("Previous name", previousUsername, true)
             .AddField("New name", newUsername, true)
-            .AddField("Rank signal", $"{rank} / WOM {womRole}", true);
+            .AddField("Rank signal", RankRules.IsWomMember(womRole)
+                ? $"WOM Member. Temple stats support {rank} and match the previous snapshot. Verify identity before confirming."
+                : $"{rank} / WOM {womRole}", true);
         AddDiscordGuessField(builder, "Previous name", previousDiscordGuess);
         AddDiscordGuessField(builder, "New name", newDiscordGuess);
         return builder

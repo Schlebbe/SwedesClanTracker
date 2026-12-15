@@ -38,6 +38,22 @@ is missing. Temple discovery uses the existing six-hour window; existing valid
 pending reviews can still be refreshed after it expires. Expired evidence releases
 only its unconfirmed reservation. A confirmed old/new pair waits for live Temple
 verification without opening a fresh missing case on every routine scan.
+
+A WOM-only **Member** is not a rank match. The worker can suggest a Temple
+name change if a single old WOM disappearance and single WOM-only Member
+arrived in the same roster pass, without competing recent evidence. The new
+name must have Temple stats close to the old snapshot, supporting the exact
+old non-default rank. Pets are queried only when needed; no override transfers.
+The suggestion still requires an admin to verify identity and choose Confirm
+or Decline. It does not import a rank or merge players on detection.
+
+A healthy roster pass with the bot configured yields to queued manual requests
+and records a `WOM_MEMBER_RENAME_PROBE` receipt before querying Temple. Each
+WOM-only event gets at most one probe even across restarts. A crash, timeout,
+missing data or failed check leaves normal reviews available, not an automatic
+retry. The worker budgets three HTTP attempts per logical read (including the
+existing client's retries), then resumes the ordinary queue. Discord scans and
+button validation never repeat the probe.
 A competing merge (even a suggestion awaiting its companion row), changed
 identity or new missing episode blocks the handoff for investigation. Posting a
 merge card cannot complete a confirmed handoff in place of live verification.

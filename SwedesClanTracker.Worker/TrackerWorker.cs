@@ -48,6 +48,20 @@ public class TrackerWorker(
                     {
                         logger.LogInformation("Queued {Count} players for sync", queued);
                         await statusReporter.ReportAsync("Tracker", "Roster synced", $"Queued {queued} players for sync.", stoppingToken, new { QueuedPlayers = queued });
+
+                        // Only the healthy roster loop may spend a stats turn on
+                        // this evidence. Discord rendering and clicks are DB-only.
+                        if (!queue.HasPriorityRequests && DiscordBotOptions.TryLoad(config,
+                            scope.ServiceProvider.GetService<IHostEnvironment>()?.IsProduction() == true, out _, out _))
+                        {
+                            var calls = await MemberRenameEvidence.ProbeAsync(db, templeClient, logger, stoppingToken);
+                            if (calls > 0)
+                            {
+                                // Each logical read can include two bounded transport retries.
+                                await Task.Delay(TimeSpan.FromSeconds(60d / callsPerMinute * 3 * calls), stoppingToken);
+                                continue;
+                            }
+                        }
                     }
                 }
 
