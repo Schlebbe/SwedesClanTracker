@@ -52,13 +52,13 @@ public class TrackerWorker(
                         // Only the healthy roster loop may spend a stats turn on
                         // this evidence. Discord rendering and clicks are DB-only.
                         if (!queue.HasPriorityRequests && DiscordBotOptions.TryLoad(config,
-                            scope.ServiceProvider.GetService<IHostEnvironment>()?.IsProduction() == true, out _, out _))
+                            scope.ServiceProvider.GetService<IHostEnvironment>()?.IsProduction() == true, out _, out _) &&
+                            scope.ServiceProvider.GetService<ITempleProbeClient>() is { } probe)
                         {
-                            var calls = await MemberRenameEvidence.ProbeAsync(db, templeClient, logger, stoppingToken);
+                            var calls = await MemberRenameEvidence.ProbeAsync(db, probe, queue, logger, stoppingToken);
                             if (calls > 0)
                             {
-                                // Each logical read can include two bounded transport retries.
-                                await Task.Delay(TimeSpan.FromSeconds(60d / callsPerMinute * 3 * calls), stoppingToken);
+                                await Task.Delay(TimeSpan.FromSeconds(60d / callsPerMinute * calls), stoppingToken);
                                 continue;
                             }
                         }

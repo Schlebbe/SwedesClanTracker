@@ -11,8 +11,9 @@ internal static class MemberRenameEvidence
     private sealed record Observation(TempleNameChangeDetection Pair, string Version,
         PlayerSnapshot History, DateTimeOffset CreatedAt);
 
-    // Return the number of logical Temple reads to charge to the regular worker.
-    public static async Task<int> ProbeAsync(TrackerDbContext db, ITempleClient temple, ILogger logger, CancellationToken ct)
+    // Return the number of single-attempt Temple reads for the regular worker's pacing.
+    public static async Task<int> ProbeAsync(TrackerDbContext db, ITempleProbeClient temple, IPlayerUpdateQueue queue,
+        ILogger logger, CancellationToken ct)
     {
         if (await ObserveAsync(db, ct) is not { } initial ||
             await ReceiptAsync(db, initial, ct) is not null) return 0;
@@ -30,7 +31,7 @@ internal static class MemberRenameEvidence
         {
             await LockWomOnlyAsync(db, pair.WomOnlyEventId, ct);
             if ((await ObserveAsync(db, ct))?.Version != initial.Version ||
-                await ReceiptAsync(db, initial, ct) is not null) return 0;
+                await ReceiptAsync(db, initial, ct) is not null || queue.HasPriorityRequests) return 0;
             db.LifecycleEvents.Add(receipt);
             await db.SaveChangesAsync(ct);
             if (tx is not null) await tx.CommitAsync(ct);
@@ -41,7 +42,7 @@ internal static class MemberRenameEvidence
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(15));
-            var stats = await temple.GetPlayerStatsAsync(pair.NewUsername, timeout.Token);
+            var stats = await temple.GetPlayerStatsOnceAsync(pair.NewUsername, timeout.Token);
             if (stats is null) return calls;
             var candidate = new PlayerSnapshot
             {
@@ -60,10 +61,11 @@ internal static class MemberRenameEvidence
             var rank = RankEvaluator.Evaluate(candidate).Rank;
             if (RankRules.RankOrder(rank) < RankRules.RankOrder(pair.Rank))
             {
-                if (old.PetCount == 0 || (await ObserveAsync(db, ct))?.Version != initial.Version) return calls;
+                if (old.PetCount == 0 || (await ObserveAsync(db, ct))?.Version != initial.Version ||
+                    queue.HasPriorityRequests) return calls;
                 timeout.Token.ThrowIfCancellationRequested();
                 calls++;
-                var pets = await temple.GetPetsAsync(pair.NewUsername, timeout.Token);
+                var pets = await temple.GetPetsOnceAsync(pair.NewUsername, timeout.Token);
                 if (pets is not >= 0 || Math.Abs(pets.Value - old.PetCount) > RenameMatchRules.MaxPetCountDeltaWithStrongIdentity)
                     return calls;
                 candidate.PetCount = pets.Value;

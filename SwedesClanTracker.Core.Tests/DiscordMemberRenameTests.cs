@@ -1,3 +1,4 @@
+using System.Net;
 using System.Reflection;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
@@ -22,6 +23,13 @@ public sealed partial class DiscordMissingActionBehaviorTests
     [InlineData("wrong-rank", 1, 0, false)]
     [InlineData("empty", 1, 0, false)]
     [InlineData("timeout", 1, 0, false)]
+    [InlineData("stats-429", 1, 0, false)]
+    [InlineData("stats-503", 1, 0, false)]
+    [InlineData("stats-network", 1, 0, false)]
+    [InlineData("pets-429", 1, 1, false)]
+    [InlineData("pets-503", 1, 1, false)]
+    [InlineData("pets-network", 1, 1, false)]
+    [InlineData("manual-before-pets", 1, 0, false)]
     [InlineData("stale-role", 1, 0, false)]
     [InlineData("stale-snapshot", 1, 0, false)]
     [InlineData("closed", 1, 0, false)]
@@ -52,7 +60,8 @@ public sealed partial class DiscordMissingActionBehaviorTests
     private static async Task RunMemberRenameAsync(DbContextOptions<TrackerDbContext> options, string scenario,
         int stats, int pets, bool expected)
     {
-        var petRank = scenario is "pet-rank" or "pets-unavailable" or "pets-disagree";
+        var petRank = scenario is "pet-rank" or "pets-unavailable" or "pets-disagree" or "manual-before-pets" ||
+            scenario.StartsWith("pets-", StringComparison.Ordinal);
         var snapshot = new PlayerSnapshot
         {
             TotalLevel = 2250, Ehb = petRank ? 1600 : scenario == "wrong-rank" ? 2999 : 2123,
@@ -69,6 +78,12 @@ public sealed partial class DiscordMissingActionBehaviorTests
         if (scenario == "competing") roles.Add("Second", "Captain");
         var wom = new FakeWiseOldManClient(roles);
         var temple = new MemberTemple(snapshot, scenario);
+        var useTransport = scenario.StartsWith("stats-", StringComparison.Ordinal) ||
+            scenario is "pets-429" or "pets-503" or "pets-network";
+        var transport = new ProbeTransport(scenario);
+        using var httpClient = new HttpClient(transport);
+        ITempleProbeClient probe = useTransport ? new TempleClient(httpClient, NullLogger<TempleClient>.Instance) : temple;
+        PlayerUpdateQueue? activeQueue = null;
         await using var read = new TrackerDbContext(options);
         read.AddRange(anchor, old);
         await read.SaveChangesAsync();
@@ -91,7 +106,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         var events = read.LifecycleEvents.AsNoTracking();
         var probes = events.Where(e => e.EventType == "WOM_MEMBER_RENAME_PROBE");
         bool claimed = false;
-        temple.DuringLookup = async () =>
+        async Task DuringLookup()
         {
             claimed = await probes.CountAsync() == 1;
             var incoming = await read.LifecycleEvents.SingleAsync(e => e.Id == joined.Id);
@@ -105,7 +120,9 @@ public sealed partial class DiscordMissingActionBehaviorTests
             if (scenario == "stale-snapshot") (await read.PlayerSnapshots.SingleAsync()).Ehp++;
             await read.SaveChangesAsync();
             read.ChangeTracker.Clear();
-        };
+            if (scenario == "manual-before-pets") activeQueue!.EnqueueFront(anchor.Id);
+        }
+        temple.DuringLookup = transport.DuringLookup = DuringLookup;
 
         if (scenario == "degraded") wom.ReconciliationFailure = true;
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
@@ -119,6 +136,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
             .AddSingleton<IWiseOldManClient>(wom)
             .AddSingleton<IConfiguration>(configuration)
             .AddSingleton<ITempleClient>(temple)
+            .AddSingleton(probe)
             .AddScoped<ITrackerSyncService, TrackerSyncService>()
             .BuildServiceProvider();
         var factory = services.GetRequiredService<IServiceScopeFactory>();
@@ -126,7 +144,8 @@ public sealed partial class DiscordMissingActionBehaviorTests
         async Task PassAsync()
         {
             temple.NormalTurn = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            using var tracker = new TrackerWorker(factory, new PlayerUpdateQueue(), status, NullLogger<TrackerWorker>.Instance);
+            activeQueue = new PlayerUpdateQueue();
+            using var tracker = new TrackerWorker(factory, activeQueue, status, NullLogger<TrackerWorker>.Instance);
             await tracker.StartAsync(default);
             try { await temple.NormalTurn.Task.WaitAsync(TimeSpan.FromSeconds(10)); }
             finally { await tracker.StopAsync(default); }
@@ -181,14 +200,44 @@ public sealed partial class DiscordMissingActionBehaviorTests
                 Assert.False(await pending.AnyAsync(e => e.Status == "OPEN"));
             }
         }
-        Assert.Equal((stats, pets), (temple.Stats, temple.Pets));
+        if (useTransport)
+        {
+            var expectedRequests = new List<string> { "/api/player_stats.php" };
+            if (pets > 0) expectedRequests.Add("/api/collection-log/player_collection_log.php");
+            Assert.Equal(expectedRequests, transport.Paths);
+            Assert.Equal((0, 0), (temple.Stats, temple.Pets));
+        }
+        else Assert.Equal((stats, pets), (temple.Stats, temple.Pets));
         Assert.Equal(2, await read.Players.CountAsync());
         Assert.Equal("Brigadier", (await read.Players.AsNoTracking().SingleAsync(p => p.Id == old.Id)).CurrentRank);
         Assert.Empty(read.PromotionCandidates);
         Assert.Equal(0, wom.Writes);
     }
 
-    private sealed class MemberTemple(PlayerSnapshot snapshot, string scenario) : ITempleClient
+    private sealed class ProbeTransport(string scenario) : HttpMessageHandler
+    {
+        public List<string> Paths { get; } = [];
+        public Func<Task>? DuringLookup { get; set; }
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Assert.Equal(HttpMethod.Get, request.Method);
+            var path = request.RequestUri!.AbsolutePath;
+            Assert.Contains("player=New%20name", request.RequestUri.Query, StringComparison.Ordinal);
+            Paths.Add(path);
+            if (DuringLookup is not null) await DuringLookup();
+            if (scenario.StartsWith("pets-", StringComparison.Ordinal) && path == "/api/player_stats.php")
+                return new(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"data":{"Overall_level":2250,"Ehb":1600,"Ehp":1334,"Collections":890}}""")
+                };
+            if (scenario.EndsWith("-network", StringComparison.Ordinal))
+                throw new HttpRequestException("Simulated network failure");
+            return new(scenario.EndsWith("-429", StringComparison.Ordinal)
+                ? HttpStatusCode.TooManyRequests : HttpStatusCode.ServiceUnavailable);
+        }
+    }
+
+    private sealed class MemberTemple(PlayerSnapshot snapshot, string scenario) : ITempleClient, ITempleProbeClient
     {
         public string[] Names { get; } = ["Anchor", "Old name"];
         public TaskCompletionSource NormalTurn { get; set; } = new();
@@ -198,11 +247,15 @@ public sealed partial class DiscordMissingActionBehaviorTests
         public Task<IReadOnlyList<string>> GetRosterAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<string>>(Names);
         public async Task<PlayerStatsDto?> GetPlayerStatsAsync(string username, CancellationToken ct)
         {
-            if (username != "New name")
-            {
-                NormalTurn.TrySetResult();
-                await Task.Delay(Timeout.Infinite, ct);
-            }
+            Assert.NotEqual("New name", username);
+            NormalTurn.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+            return null;
+        }
+
+        public async Task<PlayerStatsDto?> GetPlayerStatsOnceAsync(string username, CancellationToken ct)
+        {
+            Assert.Equal("New name", username);
             Stats++;
             if (DuringLookup is not null) await DuringLookup();
             if (scenario == "timeout") throw new TaskCanceledException();
@@ -211,8 +264,11 @@ public sealed partial class DiscordMissingActionBehaviorTests
                 snapshot.Ehb + 1, snapshot.Ehp, snapshot.Collections);
         }
 
-        public Task<int?> GetPetsAsync(string username, CancellationToken ct)
+        public Task<int?> GetPetsAsync(string username, CancellationToken ct) => throw new NotSupportedException();
+
+        public Task<int?> GetPetsOnceAsync(string username, CancellationToken ct)
         {
+            Assert.Equal("New name", username);
             Pets++;
             return Task.FromResult<int?>(scenario switch { "pets-unavailable" => null, "pets-disagree" => 40, _ => 35 });
         }

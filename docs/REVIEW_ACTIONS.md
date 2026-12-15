@@ -51,9 +51,11 @@ A healthy roster pass with the bot configured yields to queued manual requests
 and records a `WOM_MEMBER_RENAME_PROBE` receipt before querying Temple. Each
 WOM-only event gets at most one probe even across restarts. A crash, timeout,
 missing data or failed check leaves normal reviews available, not an automatic
-retry. The worker budgets three HTTP attempts per logical read (including the
-existing client's retries), then resumes the ordinary queue. Discord scans and
-button validation never repeat the probe.
+retry. Each probe may issue at most one stats request and one pets request, with
+no HTTP retries; failed stats never trigger pets. The regular worker charges
+those attempts to its usual pacing before resuming the queue. Pets are skipped
+if a manual request arrives between calls. Discord scans and button validation
+never repeat the probe.
 A competing merge (even a suggestion awaiting its companion row), changed
 identity or new missing episode blocks the handoff for investigation. Posting a
 merge card cannot complete a confirmed handoff in place of live verification.

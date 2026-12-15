@@ -12417,7 +12417,7 @@ Shows all currently ignored players in:
             "Do not mark the player removed or change group membership as the primary fix.";
 
         var builder = new EmbedBuilder()
-            .WithTitle("Temple Name Change Needed")
+            .WithTitle(RankRules.IsWomMember(womRole) ? "Possible rename: verify identity first" : "Temple Name Change Needed")
             .WithColor(new Color(234, 179, 8))
             .WithDescription(description)
             .AddField("Previous name", previousUsername, true)
