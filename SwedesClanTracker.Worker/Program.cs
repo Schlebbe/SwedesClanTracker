@@ -8,6 +8,8 @@ builder.Services.AddWindowsService(options =>
 });
 builder.Services.AddSystemd();
 builder.Services.AddTrackerCore(builder.Configuration);
+builder.Services.AddHttpClient<ITempleProbeClient, TempleClient>()
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddDiscordInteractionCleanupClient();
 builder.Services.AddSingleton<IPlayerUpdateQueue, PlayerUpdateQueue>();
 builder.Services.AddSingleton<AppStatusReporter>();
