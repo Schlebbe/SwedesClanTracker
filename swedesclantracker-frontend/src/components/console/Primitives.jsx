@@ -52,6 +52,13 @@ export function State({ value, label, className = "" }) {
   return <StatusPill tone={stateTone(value)} className={className}>{label ?? humanize(value)}</StatusPill>;
 }
 
+// OPEN / DONE describe the lifecycle record, not whether an action succeeded.
+export function LifecycleState({ event }) {
+  return event.evidence?.some((fact) => fact.label === "Action")
+    ? <State value="info" label={`Record: ${humanize(event.status)}`} />
+    : <State value={event.status} />;
+}
+
 export function TimeStamp({ value, className = "" }) {
   return value ? <time className={`timestamp ${className}`.trim()} dateTime={value} title={formatTimestamp(value)}>{formatTimestamp(value)} <span>· {formatRelative(value)}</span></time> : <span className="timestamp timestamp-unknown">No timestamp</span>;
 }

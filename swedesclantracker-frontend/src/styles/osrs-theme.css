@@ -90,8 +90,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .health-check { display: flex; align-items: center; gap: 9px; }
 .health-check-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--osrs-text-dim); box-shadow: 0 0 0 3px rgba(129, 120, 106, .08); }
 .health-check-healthy, .health-check-configured, .health-check-current { background: var(--osrs-success); }
-.health-check-warning, .health-check-stale, .health-check-unknown, .health-check-missing { background: var(--osrs-warning); }
-.health-check-offline, .health-check-unavailable { background: var(--osrs-danger); }
+.health-check-starting, .health-check-warning, .health-check-stale, .health-check-unknown, .health-check-missing { background: var(--osrs-warning); }
+.health-check-error, .health-check-misconfigured, .health-check-offline, .health-check-unavailable { background: var(--osrs-danger); }
 .health-check strong, .health-check small { display: block; }
 .health-check strong { font-size: 12px; }
 .health-check small { margin-top: 2px; color: var(--osrs-text-dim); font-size: 11px; }
@@ -155,9 +155,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .icon-button { display: inline-grid; place-items: center; width: 34px; min-width: 34px; height: 34px; padding: 0; border: 1px solid var(--osrs-border); color: var(--osrs-gold-bright); background: rgba(100, 72, 34, .17); cursor: pointer; }
 .icon-button:hover:not(:disabled) { border-color: var(--osrs-gold-bright); background: rgba(100, 72, 34, .3); }
 .icon-button:disabled { color: var(--osrs-text-dim); border-color: var(--osrs-border-faint); background: transparent; cursor: not-allowed; }
-.read-only-notice, .stale-notice, .global-health-note, .inline-warning { display: flex; align-items: center; gap: 8px; padding: 9px 12px; border: 1px solid rgba(130, 169, 189, .35); color: var(--osrs-info); background: rgba(130, 169, 189, .07); font-size: 11px; line-height: 1.4; }
+.read-only-notice, .stale-notice, .inline-warning { display: flex; align-items: center; gap: 8px; padding: 9px 12px; border: 1px solid rgba(130, 169, 189, .35); color: var(--osrs-info); background: rgba(130, 169, 189, .07); font-size: 11px; line-height: 1.4; }
 .stale-notice { border-color: rgba(210, 170, 98, .4); color: var(--osrs-warning); background: rgba(210, 170, 98, .07); }
-.global-health-note, .inline-warning { border-color: rgba(210, 170, 98, .35); color: var(--osrs-warning); background: rgba(210, 170, 98, .06); }
+.inline-warning { border-color: rgba(210, 170, 98, .35); color: var(--osrs-warning); background: rgba(210, 170, 98, .06); }
 
 .roster-table-wrap, .trend-table-wrap { overflow-x: auto; }
 .roster-table, .trend-table { width: 100%; border-collapse: collapse; min-width: 850px; }

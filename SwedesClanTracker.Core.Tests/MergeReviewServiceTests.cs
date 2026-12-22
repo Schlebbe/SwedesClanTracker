@@ -136,6 +136,66 @@ public class MergeReviewServiceTests
             string.Equals(x.SuggestedPreviousUsername, releasedPlayer.Username, StringComparison.OrdinalIgnoreCase));
     }
 
+    [Theory]
+    [InlineData(false, null)]
+    [InlineData(true, null)]
+    [InlineData(false, "MISSING_IN_ROSTER")]
+    [InlineData(true, "TEMPLE_MISSING_ACTION_REQUIRED")]
+    [InlineData(false, "both")]
+    [InlineData(true, "both")]
+    public async Task Releasing_a_merge_preserves_WOM_evidence_and_repairs_only_genuine_Temple_pairs(
+        bool reassign, string? templeEvidence)
+    {
+        await using var db = CreateDbContext();
+        var original = new Player { Username = "Yntg", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        var current = new Player { Username = "Lindal", Status = PlayerStatus.MERGE_SUGGESTED };
+        var alternate = new Player { Username = "Other Old", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        db.AddRange(original, current, alternate);
+        await db.SaveChangesAsync();
+
+        LifecycleEvent Evidence(string type, string status = "OPEN") => new()
+        {
+            PlayerId = original.Id, EventType = type, Status = status, CreatedAt = DateTimeOffset.UtcNow.AddMinutes(-5),
+            MetadataJson = JsonUtil.Serialize(new { original.Username, Source = "existing-" + type })
+        };
+        var wom = Evidence("WOM_MISSING_ACTION_REQUIRED");
+        var historical = Evidence("TEMPLE_MISSING_ACTION_REQUIRED", "DONE");
+        db.AddRange(wom, historical,
+            CreateMergeEvent(current.Id, "MERGE_SUGGESTED", original.Username, original.Id),
+            CreateMergeEvent(current.Id, "MERGE_ACTION_REQUIRED", original.Username, original.Id));
+        if (templeEvidence is "MISSING_IN_ROSTER" or "both") db.Add(Evidence("MISSING_IN_ROSTER"));
+        if (templeEvidence is "TEMPLE_MISSING_ACTION_REQUIRED" or "both") db.Add(Evidence("TEMPLE_MISSING_ACTION_REQUIRED"));
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var before = await db.LifecycleEvents.AsNoTracking().Where(e => e.PlayerId == original.Id).ToArrayAsync();
+        var version = await VersionAsync(db, current.Id);
+        var originalVersion = await VersionAsync(db, original.Id);
+        var service = new MergeReviewService(db, new FakeWiseOldManClient());
+        var result = reassign
+            ? await service.ReassignAsync(current.Id, alternate.Username, "tester", "test", default,
+                version, await VersionAsync(db, alternate.Id))
+            : await service.AbortAsync(current.Id, "tester", "test", default, version);
+        Assert.True(result.Success, result.Message);
+        db.ChangeTracker.Clear();
+
+        var cases = await ReviewCases.ReadAsync(db, default);
+        var released = Assert.IsType<ReviewCase>(cases.Get(original.Id));
+        Assert.False(cases.IsControlled(released.Player));
+        Assert.True(released.IsMissing);
+        Assert.Equal(wom.Id, released.WomRequiredId);
+        Assert.Equal(templeEvidence is not null, released.TempleRequiredId.HasValue);
+        var after = await db.LifecycleEvents.AsNoTracking().Where(e => e.PlayerId == original.Id).ToArrayAsync();
+        Assert.Equal(templeEvidence is null ? 2 : 4, after.Length);
+        Assert.All(before, prior =>
+        {
+            var persisted = Assert.Single(after, e => e.Id == prior.Id);
+            Assert.Equal((prior.Status, prior.EventType, prior.MetadataJson, prior.CreatedAt),
+                (persisted.Status, persisted.EventType, persisted.MetadataJson, persisted.CreatedAt));
+        });
+        if (templeEvidence is null or "both") Assert.Equal(originalVersion, released.Version);
+        Assert.True((await service.AbortAsync(current.Id, "tester", "test", default, version)).Stale);
+    }
+
     [Fact]
     public async Task ManualReassignAsync_merges_non_suggested_new_player_using_explicit_previous_username()
     {
@@ -690,7 +750,10 @@ public class MergeReviewServiceTests
     {
         public int Calls { get; private set; }
 
-        public Task<string?> GetMemberRoleAsync(string username, CancellationToken ct)
+        public Task<string?> GetMemberRoleAsync(string username, CancellationToken ct) =>
+            throw new InvalidDataException("Merge decisions must not use a passive WOM lookup.");
+
+        public Task<string?> GetMemberRoleFreshAsync(string username, CancellationToken ct)
         {
             Calls++;
             return Task.FromResult<string?>(null);

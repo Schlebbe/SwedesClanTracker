@@ -43,7 +43,8 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
         {
             if (string.IsNullOrWhiteSpace(previousUsername)) return new(false, "Previous username is required.");
             target = initial.Find(previousUsername);
-            if (target is null) return new(false, $"Previous player '{previousUsername}' was not found or is ambiguous.");
+            if (target is null) return previousVersion is not null ? MergeActionResult.Changed :
+                new(false, $"Previous player '{previousUsername}' was not found or is ambiguous.");
         }
         if (target is null && action != "abort") return new(false, "No suggested previous player was found.");
         var ids = new[] { newPlayerId, target?.Id, displayed.SuggestedPrevious?.Id }.OfType<int>().Distinct().ToArray();
@@ -67,11 +68,14 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
         else
         {
             var selected = cases.Get(target!.Id);
+            // The explicit typed overrides don't carry a previous version. A fresh
+            // picker version alone is not consent to merge a recovered identity.
             if (selected is null || selected.Player != target || target.Id == newPlayerId ||
+                cases.Find(target.Username) != target ||
                 selected.MergeRequiredId.HasValue || cases.IsControlled(target, newPlayerId) ||
                 !selected.Matches(initial.Get(target.Id)?.Version) ||
                 (previousVersion is not null && !selected.Matches(previousVersion)) ||
-                (action == "confirm" && target.Status is not (PlayerStatus.MISSING_PENDING_REVIEW or PlayerStatus.REMOVED_CONFIRMED)))
+                ((action == "confirm" || previousVersion is not null) && !selected.IsSelectablePrevious))
                 return MergeActionResult.Changed;
             var oldPlayer = await db.Players.SingleOrDefaultAsync(x => x.Id == target.Id, ct);
             if (oldPlayer is null || oldPlayer.Status != target.Status || oldPlayer.Username != target.Username)
@@ -94,6 +98,7 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
         }
 
         await CloseOpenLifecycleEventsAsync(review, ct, "NEW_PLAYER", "MERGE_SUGGESTED", "MERGE_ACTION_REQUIRED");
+        await DeferredDiscovery.RetireAsync(db, newPlayer.Id, ct);
         db.LifecycleEvents.Add(new LifecycleEvent
         {
             PlayerId = newPlayer.Id,
@@ -133,17 +138,37 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
         var collided = await db.Players.AnyAsync(x => x.Id != oldPlayer.Id && x.Id != newPlayer.Id && x.Username.ToLower() == finalUsername.ToLower(), ct);
         if (collided) return new(false, $"Cannot merge because '{finalUsername}' already exists.");
 
-        var womCleanupSummary = "";
-        await wiseOldManClient.InvalidateCacheAsync(ct);
-        var oldWomRole = await wiseOldManClient.GetMemberRoleAsync(oldPlayer.Username, ct);
-        if (string.IsNullOrWhiteSpace(oldWomRole) ||
-            string.Equals(oldWomRole, "member", StringComparison.OrdinalIgnoreCase))
+        // Invalidating the cache alone still allows passive reads to fall back
+        // to an old role or absence. Neither authorizes a cleanup decision.
+        var unavailable = new MergeActionResult(false,
+            "Could not verify the old name in Wise Old Man. No rename was saved. Check the roster and retry.");
+        if (UsernameRules.NormalizeUsername(previousUsername).Length == 0) return unavailable;
+        string? oldWomRole;
+        try
+        {
+            await wiseOldManClient.InvalidateCacheAsync(ct);
+            oldWomRole = await wiseOldManClient.GetMemberRoleFreshAsync(previousUsername, ct);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or WiseOldManRateLimitException or
+            InvalidOperationException or NotSupportedException || ex is OperationCanceledException && !ct.IsCancellationRequested)
+        {
+            return unavailable;
+        }
+
+        string womCleanupSummary;
+        if (oldWomRole is null)
+        {
+            // A previous attempt may already have removed the name before a local rollback.
+            womCleanupSummary = " WOM cleanup skipped: the old name is already absent.";
+        }
+        else if (string.IsNullOrWhiteSpace(oldWomRole)) return unavailable;
+        else if (string.Equals(oldWomRole, "member", StringComparison.OrdinalIgnoreCase))
         {
             if (!await review.IsCurrentAsync(db, ct, selected)) return MergeActionResult.Changed;
-            var womCleanup = await wiseOldManClient.RemoveMemberAsync(oldPlayer.Username, ct);
-            womCleanupSummary = womCleanup.Success
-                ? $" WOM cleanup: attempted old-name removal ({womCleanup.Details})"
-                : $" WOM cleanup warning: attempted old-name removal but failed ({womCleanup.Details})";
+            var womCleanup = await wiseOldManClient.RemoveMemberAsync(previousUsername, ct);
+            if (!womCleanup.Success)
+                return new(false, "Wise Old Man removal could not be confirmed. No rename was saved. Check the roster before retrying.");
+            womCleanupSummary = $" WOM cleanup: {womCleanup.Details}";
         }
         else
         {
@@ -198,6 +223,10 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
             }
         }
 
+        // A dismissed or superseded proposal might no longer be present.
+        // Bind open WOM holds directly to this transfer, not just its cards.
+        var transferredWomAttemptIds = lifecycle.Where(e => e.PlayerId == newPlayer.Id &&
+            e.EventType == PromotionWomAttempt.EventType && e.Status == "OPEN").Select(e => e.Id).Order().ToArray();
         foreach (var ev in lifecycle)
         {
             var owner = ev.PlayerId == newPlayer.Id ? review : selected;
@@ -221,6 +250,10 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
                 PreviousPlayer = previousUsername,
                 NewPlayer = finalUsername,
                 CanonicalPlayer = oldPlayer.Username,
+                CanonicalPlayerId = oldPlayer.Id,
+                TransferredPlayerId = newPlayer.Id,
+                TransferredPlayer = newPlayer.Username,
+                TransferredWomAttemptIds = transferredWomAttemptIds,
                 TransferredPendingCandidateIds = transferredPendingCandidateIds,
                 DismissedTransferredCandidateIds = dismissedTransferredCandidateIds,
                 HandledBy = handledBy,
@@ -241,48 +274,19 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
         string source,
         CancellationToken ct)
     {
-        if (previousPlayer.Status == PlayerStatus.REMOVED_CONFIRMED ||
-            previousPlayer.Status != PlayerStatus.MISSING_PENDING_REVIEW)
-        {
-            return;
-        }
+        if (previousPlayer.Status != PlayerStatus.MISSING_PENDING_REVIEW) return;
 
         var cases = await ReviewCases.ReadAsync(db, ct);
-        var identity = new ReviewIdentity(previousPlayer.Id, previousPlayer.Username, previousPlayer.Status);
-        if (cases.IsControlled(identity, excludingMergePlayerId))
-        {
+        var previous = cases.Get(previousPlayer.Id);
+        if (previous is null || previous.Player != new ReviewIdentity(previousPlayer.Id, previousPlayer.Username, previousPlayer.Status) ||
+            cases.IsControlled(previous.Player, excludingMergePlayerId))
             return;
-        }
 
-        var now = DateTimeOffset.UtcNow;
-        await EnsureOpenEventAsync(previousPlayer.Id, "MISSING_IN_ROSTER", new
-        {
-            Username = previousPlayer.Username,
-            Source = source,
-            MissingAt = now
-        }, ct);
-        await EnsureOpenEventAsync(previousPlayer.Id, "TEMPLE_MISSING_ACTION_REQUIRED", new
-        {
-            Username = previousPlayer.Username,
-            Source = source,
-            MissingAt = now
-        }, ct);
-    }
-
-    private async Task EnsureOpenEventAsync(int playerId, string eventType, object metadata, CancellationToken ct)
-    {
-        var exists = await db.LifecycleEvents.AnyAsync(x => x.PlayerId == playerId && x.EventType == eventType && x.Status == "OPEN", ct);
-        if (!exists)
-        {
-            db.LifecycleEvents.Add(new LifecycleEvent
-            {
-                PlayerId = playerId,
-                EventType = eventType,
-                MetadataJson = JsonUtil.Serialize(metadata),
-                Status = "OPEN",
-                CreatedAt = DateTimeOffset.UtcNow
-            });
-        }
+        // A WOM-only absence is already actionable. Releasing a rename is not
+        // evidence that Temple lost this name. Repair real Temple pairs, including
+        // a lone MISSING_IN_ROSTER; keep the legacy suppressed/no-row fallback.
+        if (previous.WomRequiredId.HasValue && !cases.HasTempleMissingEvidence(previousPlayer.Id)) return;
+        await MissingReviewLifecycle.EnsureOpenPairAsync(db, previousPlayer, source, ct);
     }
 
     private async Task CloseOpenLifecycleEventsAsync(ReviewCase review, CancellationToken ct, params string[] eventTypes)

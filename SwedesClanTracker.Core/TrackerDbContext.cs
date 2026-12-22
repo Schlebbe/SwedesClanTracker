@@ -9,6 +9,10 @@ public class TrackerDbContext(DbContextOptions<TrackerDbContext> options) : DbCo
     public DbSet<PromotionCandidate> PromotionCandidates => Set<PromotionCandidate>();
     public DbSet<LifecycleEvent> LifecycleEvents => Set<LifecycleEvent>();
 
+    // Promotion attempts use a separate unit of work while the decision still
+    // owns the player lock. LifecycleEvents deliberately has no player FK.
+    internal TrackerDbContext CreatePromotionJournal() => new(options);
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.Entity<Player>(e =>

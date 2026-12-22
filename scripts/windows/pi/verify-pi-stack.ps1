@@ -78,15 +78,15 @@ try {
         Write-OpResult -Success $false -Step "Service enabled state" -Details ("States: " + ($enabledLines -join ", "))
     }
 
-    $remoteApiProbe = 'code=$(/usr/bin/curl -s -o /dev/null -w ''%{http_code}'' http://127.0.0.1:5166/api/dashboard); echo $code'
+    $remoteApiProbe = '/usr/bin/curl -s --max-time 10 -o /dev/null -w ''%{http_code}'' http://127.0.0.1:5166/api/dashboard'
     $apiCodeCheck = Invoke-Ssh -HostOrIp $HostOrIp -User $User -KeyPath $KeyPath -KnownHostsPath $KnownHostsPath -RemoteCommand $remoteApiProbe
-    $apiCode = ($apiCodeCheck.Output | Select-Object -First 1).ToString().Trim()
-    if ($apiCode -eq "401" -or $apiCode -eq "200") {
+    $apiCode = ($apiCodeCheck.Output -join ',').Trim()
+    if ($apiCodeCheck.ExitCode -eq 0 -and $apiCode -in @("401", "200")) {
         Write-OpResult -Success $true -Step "Pi API localhost probe" -Details "HTTP $apiCode"
     }
     else {
-        $failures.Add("Pi API localhost probe returned unexpected code '$apiCode'.")
-        Write-OpResult -Success $false -Step "Pi API localhost probe" -Details "HTTP $apiCode"
+        $failures.Add("Pi API localhost probe failed or returned an unexpected response.")
+        Write-OpResult -Success $false -Step "Pi API localhost probe" -Details "Expected a successful request with HTTP 401 or 200."
     }
 
     try {

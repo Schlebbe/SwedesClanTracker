@@ -13,7 +13,7 @@ try {
     }
 
     $target = "Discord profile 'temporary'"
-    $changeDescription = if ($NoRestart) { "Apply temporary Discord profile without restarting worker" } else { "Apply temporary Discord profile and restart worker" }
+    $changeDescription = if ($NoRestart) { "Apply temporary Discord profile without restarting worker" } else { "Apply temporary Discord profile and restart worker only if the file changes" }
     if (-not $PSCmdlet.ShouldProcess($target, $changeDescription)) {
         Write-Host "OK: Switch to temporary Discord profile canceled"
         Write-Host "Details: No changes made."

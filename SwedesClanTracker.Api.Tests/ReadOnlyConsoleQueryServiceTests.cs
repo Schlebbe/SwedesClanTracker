@@ -101,8 +101,108 @@ public sealed class ReadOnlyConsoleQueryServiceTests
         Assert.Contains(detail.Case.Evidence, evidence => evidence.Label == "Temple membership" && evidence.Value == "False");
     }
 
-    [Fact]
-    public async Task Review_projection_derives_merge_precedence_and_suppression()
+    [Theory]
+    [InlineData("MERGE_ACTION_REQUIRED", """{"SuggestedPrevious":"old_name","CandidatePreviousPlayers":["Other"]}""")]
+    [InlineData("MERGE_ACTION_REQUIRED", """{"SuggestedPreviousPlayerId":1}""")]
+    [InlineData("MERGE_ACTION_REQUIRED", "{}")]
+    [InlineData("MERGE_SUGGESTED", """{"PreviousPlayer":"Old Name"}""")]
+    public async Task Rename_reservations_pause_both_promotions_but_not_an_unrelated_candidate(string eventType, string metadata)
+    {
+        await using var db = CreateDatabase();
+        var now = DateTimeOffset.UtcNow;
+        foreach (var (id, name) in new[] { (1, "Old Name"), (2, "New Name"), (3, "Other") })
+            db.PromotionCandidates.Add(new PromotionCandidate
+            {
+                Id = id, Player = new Player { Id = id, Username = name, LastSeen = now, Status = PlayerStatus.ACTIVE },
+                OldRank = "Brassican", NewRank = "Commander", CreatedAt = now, Status = PromotionStatus.PENDING
+            });
+        var merge = new LifecycleEvent
+        {
+            Id = 20, PlayerId = 2, EventType = eventType, Status = "OPEN", CreatedAt = now, MetadataJson = metadata
+        };
+        db.LifecycleEvents.Add(merge);
+        if (metadata == "{}")
+        {
+            // Only the card for this requirement reserves a previous identity.
+            db.LifecycleEvents.AddRange(
+                new LifecycleEvent { Id = 21, PlayerId = 2, EventType = "MERGE_DISCORD_POSTED", CreatedAt = now,
+                    MetadataJson = """{"RequiredEventId":20,"PreviousPlayer":"Old Name"}""" },
+                new LifecycleEvent { Id = 22, PlayerId = 2, EventType = "MERGE_DISCORD_POSTED", CreatedAt = now.AddSeconds(1),
+                    MetadataJson = """{"RequiredEventId":19,"PreviousPlayer":"Other"}""" });
+        }
+        await db.SaveChangesAsync();
+
+        var console = new ReadOnlyConsoleController(CreateService(db));
+        var queue = await console.GetReviews("promotion", null, null);
+        Assert.Equal(3, queue.TotalCount);
+        Assert.Equal(1, Assert.Single(queue.Lanes).Count);
+        async Task<ConsoleReviewDetailResponse> Detail(string caseId) =>
+            Assert.IsType<ConsoleReviewDetailResponse>(Assert.IsType<OkObjectResult>(
+                (await console.GetReviewDetail(caseId, default)).Result).Value);
+
+        var unrelated = await Detail(Assert.Single(queue.Items, x => x.State == "open").CaseId);
+        Assert.Equal("Other", unrelated.Case.Subject);
+        Assert.Equal("open", unrelated.Case.State);
+        Assert.Contains(unrelated.Case.Actions, x => x.ActionId == "approve");
+        Assert.Empty(unrelated.Case.RelatedCases);
+        Assert.Empty(unrelated.SuppressedSignals);
+        var controlling = eventType == "MERGE_ACTION_REQUIRED" ? await Detail("rename-merge:20") : null;
+        if (controlling != null)
+        {
+            Assert.Equal("open", controlling.Case.State);
+            Assert.Equal(2, controlling.Case.SupersededCases.Count);
+            Assert.Equal(2, controlling.SuppressedSignals.Count);
+        }
+        var overview = await console.GetOverview(default);
+        Assert.Equal(1, overview.RosterAttention.Single(x => x.Kind == "promotion").Count);
+        Assert.Equal(1, overview.OpenWork.Single(x => x.Lane == "promotion").Count);
+        var roster = await console.GetRoster(null, null, null, "promotion", null);
+        Assert.Equal("Other", Assert.Single(roster.Items).Username);
+
+        var app = new AppController(db, new ConfigurationBuilder().Build());
+        var legacy = Assert.IsAssignableFrom<IEnumerable<AdminQueueCaseListItemDto>>(
+            Assert.IsType<OkObjectResult>(await app.GetAdminQueue(default)).Value);
+        Assert.Equal("Other", Assert.Single(legacy, x => x.RecommendedAction == "Approve promotion").Player);
+        foreach (var id in new[] { 1, 2 })
+        {
+            var item = Assert.Single(queue.Items, x => x.PlayerId == id);
+            Assert.Equal("superseded", item.State);
+            Assert.Contains("paused", item.Summary, StringComparison.OrdinalIgnoreCase);
+            Assert.Empty(item.Actions);
+            var paused = await Detail(item.CaseId);
+            Assert.Empty(paused.SuppressedSignals);
+            Assert.Empty(paused.Case.SupersededCases);
+            if (controlling != null)
+            {
+                var parent = Assert.Single(paused.Case.RelatedCases);
+                Assert.Equal("controlling", parent.Relationship);
+                Assert.Equal(controlling.Case.CaseId, parent.CaseId);
+                Assert.Equal(parent, Assert.Single(item.RelatedCases));
+                var child = Assert.Single(controlling.Case.SupersededCases, x => x.CaseId == item.CaseId);
+                Assert.Equal("superseded", child.Relationship);
+                Assert.Contains($"Promotion for {item.Subject} is paused by this rename review.", controlling.SuppressedSignals);
+            }
+            else
+                Assert.Empty(paused.Case.RelatedCases);
+            var profile = await CreateService(db).GetProfileAsync(id, null, default);
+            Assert.DoesNotContain(profile!.OpenCases, x => x.Family == "promotion");
+            var detail = Assert.IsType<AdminQueueCaseDetailDto>(
+                Assert.IsType<OkObjectResult>(await app.GetAdminQueueCase(item.CaseId, default)).Value);
+            Assert.Contains("rename", detail.RecommendedAction, StringComparison.OrdinalIgnoreCase);
+            Assert.Empty(detail.Alternatives);
+        }
+        Assert.False(db.ChangeTracker.HasChanges());
+
+        merge.Status = "DONE";
+        await db.SaveChangesAsync();
+        Assert.Equal(3, (await console.GetReviews("promotion", "open", null)).TotalCount);
+        Assert.All(await db.PromotionCandidates.AsNoTracking().ToListAsync(), x => Assert.Equal(PromotionStatus.PENDING, x.Status));
+    }
+
+    [Theory]
+    [InlineData("MERGE_ACTION_REQUIRED", "rename-merge")]
+    [InlineData("TEMPLE_NAME_CHANGE_REQUIRED", "temple-name-change")]
+    public async Task Review_projection_derives_rename_precedence_and_suppression(string eventType, string family)
     {
         await using var db = CreateDatabase();
         var now = DateTimeOffset.UtcNow;
@@ -110,22 +210,24 @@ public sealed class ReadOnlyConsoleQueryServiceTests
         db.Players.Add(player);
         await db.SaveChangesAsync();
         db.LifecycleEvents.AddRange(
-            new LifecycleEvent { PlayerId = player.Id, EventType = "MERGE_ACTION_REQUIRED", MetadataJson = JsonUtil.Serialize(new { player.Username, SuggestedPrevious = "Ironhold" }), Status = "OPEN", CreatedAt = now },
+            new LifecycleEvent { PlayerId = player.Id, EventType = eventType, MetadataJson = JsonUtil.Serialize(new { player.Username, SuggestedPrevious = "Ironhold" }), Status = "OPEN", CreatedAt = now },
             new LifecycleEvent { PlayerId = player.Id, EventType = "TEMPLE_MISSING_ACTION_REQUIRED", MetadataJson = JsonUtil.Serialize(new { player.Username, InTemple = false }), Status = "OPEN", CreatedAt = now.AddMinutes(-2) });
         await db.SaveChangesAsync();
         var service = CreateService(db);
 
         var queue = await service.GetReviewQueueAsync(null, null, null, 1, 50, CancellationToken.None);
-        var merge = Assert.Single(queue.Items, x => x.Family == "rename-merge");
+        var merge = Assert.Single(queue.Items, x => x.Family == family);
         var temple = Assert.Single(queue.Items, x => x.Family == "temple-missing");
 
         Assert.Equal("open", merge.State);
         Assert.Equal("superseded", temple.State);
-        Assert.Contains(merge.SupersededCases, related => related.CaseId == temple.CaseId);
+        Assert.Contains(merge.SupersededCases, related => related.CaseId == temple.CaseId && related.Relationship == "superseded");
+        Assert.Contains(temple.RelatedCases, related => related.CaseId == merge.CaseId && related.Relationship == "controlling");
+        Assert.Empty((await service.GetReviewDetailAsync(temple.CaseId, default))!.SuppressedSignals);
     }
 
     [Fact]
-    public async Task Review_projection_supersedes_wom_only_case_for_suggested_previous_identity()
+    public async Task Name_only_merge_supersedes_only_the_matching_untracked_wom_subject()
     {
         await using var db = CreateDatabase();
         var now = DateTimeOffset.UtcNow;
@@ -137,7 +239,7 @@ public sealed class ReadOnlyConsoleQueryServiceTests
             {
                 PlayerId = current.Id,
                 EventType = "MERGE_ACTION_REQUIRED",
-                MetadataJson = JsonUtil.Serialize(new { current.Username, SuggestedPrevious = "Ironhold" }),
+                MetadataJson = JsonUtil.Serialize(new { current.Username, SuggestedPrevious = "Iron_Hold" }),
                 Status = "OPEN",
                 CreatedAt = now
             },
@@ -145,25 +247,102 @@ public sealed class ReadOnlyConsoleQueryServiceTests
             {
                 PlayerId = current.Id,
                 EventType = "WOM_ONLY_ACTION_REQUIRED",
-                MetadataJson = JsonUtil.Serialize(new { Username = "Ironhold", ActualWomRole = "Member" }),
+                MetadataJson = JsonUtil.Serialize(new { Username = "iron hold", ActualWomRole = "Member" }),
                 Status = "OPEN",
                 CreatedAt = now.AddMinutes(-1)
+            },
+            new LifecycleEvent
+            {
+                PlayerId = current.Id,
+                EventType = "WOM_ONLY_ACTION_REQUIRED",
+                MetadataJson = JsonUtil.Serialize(new { Username = "Unrelated", ActualWomRole = "Member" }),
+                Status = "OPEN",
+                CreatedAt = now.AddMinutes(-2)
             });
         await db.SaveChangesAsync();
 
-        var queue = await CreateService(db).GetReviewQueueAsync(null, null, null, 1, 50, CancellationToken.None);
+        var console = new ReadOnlyConsoleController(CreateService(db));
+        var queue = await console.GetReviews(null, null, null);
 
+        Assert.Equal(3, queue.TotalCount);
         var merge = Assert.Single(queue.Items, x => x.Family == "rename-merge");
-        var womOnly = Assert.Single(queue.Items, x => x.Family == "wom-only");
+        var womOnly = Assert.Single(queue.Items, x => x.Subject == "iron hold");
+        var unrelated = Assert.Single(queue.Items, x => x.Subject == "Unrelated");
+        Assert.Null(womOnly.PlayerId);
+        Assert.Null(unrelated.PlayerId);
         Assert.Equal("open", merge.State);
         Assert.Equal("superseded", womOnly.State);
         Assert.Empty(womOnly.Actions);
         Assert.Contains(womOnly.Warnings, warning => warning.Contains("WOM-only", StringComparison.OrdinalIgnoreCase));
-        Assert.Contains(merge.SupersededCases, related => related.CaseId == womOnly.CaseId);
+        Assert.Equal("open", unrelated.State);
+        Assert.Equal(womOnly.CaseId, Assert.Single(merge.SupersededCases).CaseId);
+        Assert.Equal(1, Assert.Single(queue.Lanes, x => x.Family == "wom-only").Count);
+
+        var open = await console.GetReviews("wom-only", "open", null);
+        Assert.Equal(1, open.TotalCount);
+        Assert.Equal(unrelated.CaseId, Assert.Single(open.Items).CaseId);
+        var result = await console.GetReviewDetail(unrelated.CaseId, CancellationToken.None);
+        var detail = Assert.IsType<ConsoleReviewDetailResponse>(Assert.IsType<OkObjectResult>(result.Result).Value);
+        Assert.Equal("open", detail.Case.State);
+        Assert.Empty(detail.SuppressedSignals);
+        Assert.Equal(new[] { "add-temple", "ignore" }, detail.Case.Actions.Select(x => x.ActionId));
+        Assert.False(detail.CanExecute);
+        Assert.Equal(3, await db.LifecycleEvents.CountAsync(x => x.Status == "OPEN"));
     }
 
     [Fact]
-    public async Task Review_projection_suppresses_previous_identity_actions_but_retains_evidence()
+    public async Task Blank_normalized_suggestion_needs_a_posted_name_to_supersede_a_wom_subject()
+    {
+        await using var db = CreateDatabase();
+        var now = DateTimeOffset.UtcNow;
+        var current = new Player { Username = "Stonehall", Status = PlayerStatus.MERGE_SUGGESTED, LastSeen = now };
+        db.Players.Add(current);
+        await db.SaveChangesAsync();
+        db.LifecycleEvents.Add(new LifecycleEvent
+        {
+            PlayerId = current.Id,
+            EventType = "MERGE_ACTION_REQUIRED",
+            MetadataJson = JsonUtil.Serialize(new { current.Username, SuggestedPrevious = "__" }),
+            Status = "OPEN",
+            CreatedAt = now
+        });
+        foreach (var username in new[] { "_", "Iron Hold" })
+        {
+            db.LifecycleEvents.Add(new LifecycleEvent
+            {
+                PlayerId = current.Id,
+                EventType = "WOM_ONLY_ACTION_REQUIRED",
+                MetadataJson = JsonUtil.Serialize(new { Username = username, ActualWomRole = "Member" }),
+                Status = "OPEN",
+                CreatedAt = now
+            });
+        }
+        await db.SaveChangesAsync();
+
+        var console = new ReadOnlyConsoleController(CreateService(db));
+        var before = await console.GetReviews("wom-only", null, null);
+        Assert.Equal(2, before.TotalCount);
+        Assert.All(before.Items, item => Assert.Equal("open", item.State));
+
+        db.LifecycleEvents.Add(new LifecycleEvent
+        {
+            PlayerId = current.Id,
+            EventType = "MERGE_DISCORD_POSTED",
+            MetadataJson = JsonUtil.Serialize(new { current.Username, SuggestedPrevious = "iron_hold" }),
+            Status = "DONE",
+            CreatedAt = now.AddSeconds(1)
+        });
+        await db.SaveChangesAsync();
+
+        var after = await console.GetReviews("wom-only", null, null);
+        Assert.Equal("open", Assert.Single(after.Items, x => x.Subject == "_").State);
+        Assert.Equal("superseded", Assert.Single(after.Items, x => x.Subject == "Iron Hold").State);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Review_projection_suppresses_previous_identity_actions_but_retains_evidence(bool includeName)
     {
         await using var db = CreateDatabase();
         var now = DateTimeOffset.UtcNow;
@@ -193,7 +372,7 @@ public sealed class ReadOnlyConsoleQueryServiceTests
                 MetadataJson = JsonUtil.Serialize(new
                 {
                     current.Username,
-                    SuggestedPrevious = previous.Username,
+                    SuggestedPrevious = includeName ? previous.Username : "",
                     SuggestedPreviousPlayerId = previous.Id
                 }),
                 Status = "OPEN",
@@ -388,7 +567,8 @@ public sealed class ReadOnlyConsoleQueryServiceTests
         Assert.Contains(rename.Evidence, x => x.Label == "New name" && x.Value == "Stonehall");
         Assert.Contains(rename.Evidence, x => x.Label == "Handled by" && x.Value == "OfficerOne");
         Assert.Equal("OfficerTwo", promotion.Actor);
-        Assert.Contains(promotion.Evidence, x => x.Label == "Accepted rank" && x.Value == "General");
+        Assert.Contains("rank unknown", promotion.Label);
+        Assert.DoesNotContain(promotion.Evidence, x => x.Label == "Accepted rank");
         Assert.Contains(promotion.Evidence, x => x.Label == "Handled by" && x.Value == "OfficerTwo");
         Assert.Contains(activity.Items, x => x.EventType == "MERGE_ACTION_APPLIED" && x.Evidence.Any(e => e.Label == "Observation" && e.Value!.Contains("Ironhold -> Stonehall", StringComparison.Ordinal)));
     }

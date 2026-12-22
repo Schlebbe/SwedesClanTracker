@@ -10,6 +10,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "..\pi-common.ps1")
+. (Join-Path $PSScriptRoot "discord-profile-common.ps1")
 
 try {
     $HostOrIp = Resolve-PiHost -HostOrIp $HostOrIp
@@ -22,46 +23,74 @@ try {
         throw "Failed to read /etc/swedesclantracker/worker.env"
     }
 
-    $map = @{}
-    foreach ($line in @($readEnv.Output | ForEach-Object { "$_" })) {
-        if ($line -match '^\s*#') { continue }
-        $parts = $line.Split("=", 2)
-        if ($parts.Count -eq 2) { $map[$parts[0].Trim()] = $parts[1] }
+    $map = Get-DiscordWorkerSettings -Lines $readEnv.Output
+    $enabled = $false
+    if ($map.ContainsKey('DiscordBot__Enabled') -and -not [bool]::TryParse($map['DiscordBot__Enabled'], [ref]$enabled)) {
+        throw 'Enabled must be true or false.'
     }
-
-    $current = @{
-        AdminRoleId = if ($map.ContainsKey("DiscordBot__AdminRoleId")) { "$($map["DiscordBot__AdminRoleId"])" } else { "" }
-        GuildId = if ($map.ContainsKey("DiscordBot__GuildId")) { "$($map["DiscordBot__GuildId"])" } else { "" }
-        ChannelId = if ($map.ContainsKey("DiscordBot__ChannelId")) { "$($map["DiscordBot__ChannelId"])" } else { "" }
-        PetHiscoresChannelId = if ($map.ContainsKey("DiscordBot__PetHiscoresChannelId")) { "$($map["DiscordBot__PetHiscoresChannelId"])" } else { "" }
+    # The Worker does not bind inactive IDs, credentials or rank mappings.
+    if (-not $enabled) {
+        Write-Host "OK: Discord settings in worker.env"
+        Write-Host "Configured profile: custom (disabled)"
+        Write-Host "Running profile: not verified"
+        Write-Host "Enabled in file: False"
+        Pause-IfRequested -NoPause:$NoPause
+        return
     }
-    $tokenSet = $map.ContainsKey("DiscordBot__Token") -and -not [string]::IsNullOrWhiteSpace("$($map["DiscordBot__Token"])")
+    $tokenSet = Test-DiscordTokenConfigured $map["DiscordBot__Token"]
+    $roleMap = Convert-RankRoleEntries -Entries @(Get-WorkerRankEntries $map)
+    $ids = @("AdminRoleId", "GuildId", "ChannelId", "PetHiscoresChannelId")
+    foreach ($id in $ids) {
+        # A section with children is invalid even when its scalar ID is optional.
+        if ($map.Keys -match "^DiscordBot__${id}(?:__|:)") {
+            throw 'Discord ID settings must be scalar values.'
+        }
+        # Production supports channel-only posting. Absent is not an explicit
+        # zero in worker.env, and cannot prove a named profile matches.
+        if ($id -ne "ChannelId" -and -not $map.ContainsKey("DiscordBot__$id")) { continue }
+        Assert-DiscordId -Name $id -Value $map["DiscordBot__$id"] -NonZero:($id -eq "ChannelId")
+    }
 
     if (-not (Test-Path -LiteralPath $ProfilesPath)) {
         throw "Missing profiles file: $ProfilesPath"
     }
-    $profiles = (Get-Content -LiteralPath $ProfilesPath -Raw | ConvertFrom-Json)
-
+    $profiles = Get-Content -LiteralPath $ProfilesPath -Raw | ConvertFrom-Json
     $matchedProfile = "custom"
-    foreach ($candidateName in @("temporary", "real")) {
-        $candidate = $profiles.$candidateName
-        if ($null -eq $candidate) { continue }
-        if ("$($candidate.AdminRoleId)" -eq $current.AdminRoleId -and
-            "$($candidate.GuildId)" -eq $current.GuildId -and
-            "$($candidate.ChannelId)" -eq $current.ChannelId -and
-            "$($candidate.PetHiscoresChannelId)" -eq $current.PetHiscoresChannelId) {
-            $matchedProfile = $candidateName
+    foreach ($name in @("temporary", "real")) {
+        $property = $profiles.PSObject.Properties[$name]
+        if (-not $tokenSet -or $null -eq $property) { continue }
+        $candidate = $property.Value
+        # A profile with no rank map leaves it unchanged, not necessarily empty.
+        if ($null -eq $candidate -or $null -eq $candidate.PSObject.Properties['RankRoleIds']) { continue }
+        if ($ids | Where-Object {
+            -not $map.ContainsKey("DiscordBot__$_") -or $null -eq $candidate.PSObject.Properties[$_] -or
+                [string]$candidate.$_ -ne $map["DiscordBot__$_"]
+        }) { continue }
+        try {
+            $roles = Convert-RankRoleEntries -Entries @(Get-ProfileRankEntries $candidate)
+        } catch {
+            # Profiles not yet filled in may still contain placeholders.
+            continue
+        }
+        if ($roles.Count -ne $roleMap.Count -or
+            ($roles.Keys | Where-Object { $roles[$_] -ne $roleMap[$_] })) { continue }
+        if ($matchedProfile -ne "custom") {
+            $matchedProfile = "ambiguous"
             break
         }
+        $matchedProfile = $name
     }
 
-    Write-Host "OK: Current Pi Discord worker profile"
-    Write-Host "Profile: $matchedProfile"
-    Write-Host "GuildId: $($current.GuildId)"
-    Write-Host "ChannelId: $($current.ChannelId)"
-    Write-Host "PetHiscoresChannelId: $($current.PetHiscoresChannelId)"
-    Write-Host "AdminRoleId: $($current.AdminRoleId)"
-    Write-Host "TokenSet: $tokenSet"
+    Write-Host "OK: Discord settings in worker.env"
+    Write-Host "Configured profile: $matchedProfile"
+    Write-Host "Running profile: not verified"
+    Write-Host "Enabled in file: $enabled"
+    foreach ($id in $ids) {
+        $value = if ($map.ContainsKey("DiscordBot__$id")) { $map["DiscordBot__$id"] } else { 'not set in file' }
+        Write-Host ("${id}: " + $value)
+    }
+    Write-Host "Rank mappings: $($roleMap.Count)"
+    Write-Host "TokenSet: $tokenSet (presence only, not validated)"
     Pause-IfRequested -NoPause:$NoPause
 }
 catch {

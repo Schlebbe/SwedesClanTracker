@@ -15,15 +15,15 @@ function Show-ServiceState {
     $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
     if ($null -eq $svc) {
         Write-Host "${Name}: NOT INSTALLED"
-        return "$Name=NotInstalled"
+        return [pscustomobject]@{ Name = $Name; Status = 'NotInstalled' }
     }
-    $wmi = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction SilentlyContinue
-    $startMode = if ($null -eq $wmi) { "Unknown" } else { $wmi.StartMode }
+    $startMode = if ($svc.PSObject.Properties['StartType']) { $svc.StartType } else { 'Unknown' }
     Write-Host "${Name}: $($svc.Status) (StartMode=$startMode)"
-    return "$Name=$($svc.Status)"
+    return $svc
 }
 
 try {
+    Assert-ServiceTargets -Api $ApiServiceName -Worker $WorkerServiceName
     $serviceStates = @()
     $serviceStates += Show-ServiceState -Name $ApiServiceName
     $serviceStates += Show-ServiceState -Name $WorkerServiceName
@@ -37,18 +37,21 @@ try {
         Write-Host "API response: $apiStatusText"
     }
     catch {
-        if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
+        if ($_.Exception.PSObject.Properties['Response'] -and $_.Exception.Response -and $_.Exception.Response.StatusCode) {
             $status = [int]$_.Exception.Response.StatusCode
             $apiStatusText = "$status"
             Write-Host "API response: $status"
         }
         else {
             $apiStatusText = "ProbeFailed"
-            Write-Host "API probe failed: $($_.Exception.Message)"
+            Write-Host "API probe failed."
         }
     }
 
-    $details = (($serviceStates | Where-Object { $_ }) -join ", ") + ", ApiProbe=$apiStatusText"
+    $details = (($serviceStates | ForEach-Object { "$($_.Name)=$($_.Status)" }) -join ", ") + ", ApiProbe=$apiStatusText"
+    if (@($serviceStates | Where-Object { $_.Status -ne 'Running' }).Count -or $apiStatusText -notin '401', '200') {
+        throw "Expected both services running and HTTP 401 or 200. $details"
+    }
     Write-OpResult -Success $true -Step "Windows service check complete" -Details $details -NextStep "If any service is stopped, run update-services.ps1 or start services manually."
     Pause-IfRequested -NoPause:$NoPause
 }

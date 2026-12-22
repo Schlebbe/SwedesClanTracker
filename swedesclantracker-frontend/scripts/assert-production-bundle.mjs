@@ -1,23 +1,52 @@
-import { readdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, readdir, readFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const dist = fileURLToPath(new URL("../dist/assets/", import.meta.url));
-const marker = "operator-console-gate3-fixture";
-let files;
-try {
-  files = await readdir(dist);
-} catch {
-  console.error("Production bundle check requires a completed Vite build.");
-  process.exit(1);
-}
+// Inspect only the artifact. Never load a developer's proxy configuration or
+// print matching content. These are regression canaries, not a secrets audit.
+const markers = [
+  "operator-console-gate3-fixture",
+  "VITE_API_PROXY_TARGET",
+  "sct-dev-proxy.invalid",
+  "127.0.0.1:5166",
+  "localhost:5166",
+];
+const root = resolve(process.argv[2] ?? fileURLToPath(new URL("../dist/", import.meta.url)));
+let hasEntry = false;
+let hasScript = false;
+class BundleError extends Error {}
 
-for (const file of files) {
-  const contents = await readFile(join(dist, file), "utf8");
-  if (contents.includes(marker) || contents.includes("VITE_API_PROXY_TARGET")) {
-    console.error(`Forbidden development-only content found in dist/assets/${file}.`);
-    process.exit(1);
+async function inspect(dir, prefix = "") {
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    const relative = prefix + entry.name;
+    if (/^\.env(?:\.|$)/i.test(entry.name) || markers.some((marker) => entry.name.includes(marker))) {
+      throw new BundleError("development-only file or directory found");
+    }
+    if (entry.isDirectory()) {
+      await inspect(path, relative + "/");
+      continue;
+    }
+    if (!entry.isFile()) throw new BundleError("links and special files are not allowed");
+
+    const bytes = await readFile(path);
+    if (markers.some((marker) => bytes.includes(marker))) {
+      throw new BundleError("development fixture or proxy marker found");
+    }
+    if (bytes.length > 0) {
+      if (relative === "index.html") hasEntry = true;
+      if (relative.startsWith("assets/") && relative.endsWith(".js")) hasScript = true;
+    }
   }
 }
 
-console.log("Production bundle contains no development fixture marker or private proxy target.");
+try {
+  if (!(await lstat(root)).isDirectory()) throw new BundleError("expected an artifact directory");
+  await inspect(root);
+  if (!hasEntry || !hasScript) throw new BundleError("expected index.html and a JavaScript asset");
+  console.log("Production bundle passed the development marker check.");
+} catch (error) {
+  const reason = error instanceof BundleError ? error.message : "unable to read the complete artifact";
+  console.error(`Production bundle check failed: ${reason}.`);
+  process.exitCode = 1;
+}

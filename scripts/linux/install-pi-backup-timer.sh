@@ -17,14 +17,23 @@ if [ ! -f "$source_script" ]; then
   exit 1
 fi
 
+if [[ $# -gt 1 || ( $# == 1 && -v SWEDES_DB_NAME && $SWEDES_DB_NAME != "$1" ) ]]; then
+  echo "Supply one database name consistent with SWEDES_DB_NAME." >&2
+  exit 1
+fi
+db_name="${1-${SWEDES_DB_NAME-swedesclantracker}}"
+# Validate the identifier and both application targets before changing a unit.
+SWEDES_DB_NAME="$db_name" bash "$source_script" --check-target
+
 install -m 0750 "$source_script" "$target_script"
 
-cat > "$service_file" <<'EOF'
+cat > "$service_file" <<EOF
 [Unit]
 Description=Swedes Clan Tracker PostgreSQL backup
 
 [Service]
 Type=oneshot
+Environment=SWEDES_DB_NAME=$db_name
 Environment=BACKUP_DIR=/var/backups/swedesclantracker
 Environment=RETENTION_DAYS=7
 ExecStart=/usr/local/sbin/swedesclantracker-db-backup

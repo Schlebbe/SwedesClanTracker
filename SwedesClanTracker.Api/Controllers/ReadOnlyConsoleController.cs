@@ -59,6 +59,7 @@ public sealed class ReadOnlyConsoleController(ReadOnlyConsoleQueryService querie
     [ProducesResponseType(typeof(ConsoleIgnoredPoliciesResponse), StatusCodes.Status200OK)]
     public Task<ConsoleIgnoredPoliciesResponse> GetIgnoredPolicies(CancellationToken ct) => queries.GetIgnoredPoliciesAsync(ct);
 
+    /// <summary>Inclusive from/to timestamps; the calendar picker uses before for an exclusive end.</summary>
     [HttpGet("activity")]
     [ProducesResponseType(typeof(ConsoleActivityResponse), StatusCodes.Status200OK)]
     public Task<ConsoleActivityResponse> GetActivity(
@@ -70,7 +71,8 @@ public sealed class ReadOnlyConsoleController(ReadOnlyConsoleQueryService querie
         [FromQuery] string? source,
         [FromQuery] string? correlationId,
         [FromQuery] int take = 100,
-        CancellationToken ct = default) => queries.GetActivityAsync(eventType, status, player, from, to, source, correlationId, take, ct);
+        [FromQuery] DateTimeOffset? before = null,
+        CancellationToken ct = default) => queries.GetActivityAsync(eventType, status, player, from, to, source, correlationId, take, ct, before);
 
     [HttpGet("system")]
     [ProducesResponseType(typeof(ConsoleSystemResponse), StatusCodes.Status200OK)]

@@ -1,5 +1,5 @@
 import { IconGlyph } from "../components/osrs/IconGlyph";
-import { ConsoleLink, EmptyState, ErrorState, Metric, Panel, PageFrame, State, StaleNotice, TimeStamp } from "../components/console/Primitives";
+import { ConsoleLink, EmptyState, ErrorState, Metric, Panel, PageFrame, State, LifecycleState, StaleNotice, TimeStamp } from "../components/console/Primitives";
 import { formatMetric, mapProfileToViewModel } from "../data/viewModels/consoleViewModels";
 import { useConsoleRequest } from "../app/useConsoleRequest";
 import { fetchConsoleProfile } from "../data/appDataApi";
@@ -14,7 +14,7 @@ export function ConsoleProfileSurface({ route, onNavigate }) {
   }
 
   if (request.loading && !profile) return <PageFrame eyebrow="Member profile" title="Loading profile…"><div className="loading-grid"><div /><div /><div /></div></PageFrame>;
-  if (request.error && !profile) return <PageFrame eyebrow="Member profile" title="Profile unavailable"><ErrorState error={request.error} onRetry={() => window.location.reload()} /></PageFrame>;
+  if (request.error && request.error.status !== 404 && !profile) return <PageFrame eyebrow="Member profile" title="Profile unavailable"><ErrorState error={request.error} onRetry={() => window.location.reload()} /></PageFrame>;
   if (!profile) return <PageFrame eyebrow="Member profile" title="Profile unavailable"><EmptyState title="Player not found" detail="The requested player ID is not present in the current repository." icon="profile" /></PageFrame>;
 
   const snapshot = profile.latestSnapshot;
@@ -45,7 +45,7 @@ export function ConsoleProfileSurface({ route, onNavigate }) {
         </Panel>
 
         <Panel title="Lifecycle history" eyebrow="Persisted events anchored to this PlayerId" icon="history" className="profile-events">
-          {profile.lifecycleEvents.length ? <div className="event-list">{profile.lifecycleEvents.map((event) => <div className="event-row" key={event.eventId}><div className="event-row-icon"><IconGlyph name={event.eventType.includes("MISMATCH") ? "rank-mismatch" : event.eventType.includes("PROMOTION") ? "badge" : "activity"} size={15} /></div><div><strong>{event.label}</strong><small><TimeStamp value={event.createdAt} /> · {event.source ?? "Source unavailable"}</small>{event.evidence?.find((item) => item.label === "Observation")?.value ? <span>{event.evidence.find((item) => item.label === "Observation").value}</span> : null}</div><State value={event.status} /></div>)}</div> : <EmptyState title="No lifecycle events" detail="No non-status events are recorded for this player." icon="history" />}
+          {profile.lifecycleEvents.length ? <div className="event-list">{profile.lifecycleEvents.map((event) => <div className="event-row" key={event.eventId}><div className="event-row-icon"><IconGlyph name={event.eventType.includes("MISMATCH") ? "rank-mismatch" : event.eventType.includes("PROMOTION") ? "badge" : "activity"} size={15} /></div><div><strong>{event.label}</strong><small><TimeStamp value={event.createdAt} /> · {event.source ?? "Source unavailable"}</small>{event.evidence?.find((item) => item.label === "Observation")?.value ? <span>{event.evidence.find((item) => item.label === "Observation").value}</span> : null}</div><LifecycleState event={event} /></div>)}</div> : <EmptyState title="No lifecycle events" detail="No non-status events are recorded for this player." icon="history" />}
         </Panel>
       </div>
     </PageFrame>

@@ -11,10 +11,10 @@ The previous mockup-led frontend sequence is retired. The app has been reset aro
 
 ## Verification checklist
 
-- Test with an authenticated local frontend proxy against the Pi API.
+- Test against a local API as described in [the setup guide](../README.md#run-locally-on-windows). A remote proxy is optional, not a clean-clone prerequisite.
 - Check loading, empty, stale, error, long-name, and mobile states.
 - Run `npm run build` and `npm run lint`.
-- Confirm `docs/CURRENT_WORKFLOWS_AND_EDGE_CASES.md` remains an untracked local workflow document.
+- If you have local workflow notes (`docs/CURRENT_WORKFLOWS_AND_EDGE_CASES.md`), keep them out of commits. They are not shipped with a clean clone.
 
 ## Future work
 

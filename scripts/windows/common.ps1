@@ -98,3 +98,36 @@ function Pause-IfRequested {
         Read-Host "Done. Press Enter to close"
     }
 }
+
+# Keep preview, confirmation and all inputs in the original PowerShell session.
+# Service cmdlets interpret wildcards; registry paths must also stay literal.
+function Assert-ServiceTargets {
+    param([string]$Api, [string]$Worker, [switch]$RequireAdmin)
+
+    foreach ($name in $Api, $Worker) {
+        if ([string]::IsNullOrWhiteSpace($name) -or $name -match '[\\/"`\x00-\x1f]' -or
+            [WildcardPattern]::ContainsWildcardCharacters($name) -or $name -in '.', '..') {
+            throw "Supply literal, non-empty service names without wildcards or path separators."
+        }
+    }
+    if ($Api -eq $Worker) { throw "API and Worker service names must be distinct." }
+    if ($RequireAdmin) {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+        if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw "Run this script in an elevated PowerShell session (Run as Administrator) or use -WhatIf."
+        }
+    }
+}
+
+function Invoke-Sc {
+    param([Parameter(Mandatory = $true)][string[]]$Arguments)
+
+    # Never echo the native argument list, command output or raw exceptions.
+    try {
+        & sc.exe @Arguments *> $null
+        if ($LASTEXITCODE -eq 0) { return }
+    }
+    catch { }
+    throw "sc.exe $($Arguments[0]) failed for service '$($Arguments[1])'."
+}

@@ -23,21 +23,33 @@ run_remote "hostname && whoami"
 
 echo
 echo "== Required files =="
-run_remote "ls -l /etc/swedesclantracker/api.env /etc/swedesclantracker/worker.env"
+run_remote 'if sudo -n true 2>/dev/null; then
+  sudo -n ls -l /etc/swedesclantracker/api.env /etc/swedesclantracker/worker.env
+else
+  ls -l /etc/swedesclantracker/api.env /etc/swedesclantracker/worker.env
+fi'
 
 echo
 echo "== Service states =="
-run_remote "if sudo -n true 2>/dev/null; then \
-  sudo systemctl is-enabled swedesclantracker-api swedesclantracker-worker nginx; \
-  sudo systemctl is-active swedesclantracker-api swedesclantracker-worker nginx; \
-else \
-  systemctl is-enabled swedesclantracker-api swedesclantracker-worker nginx; \
-  systemctl is-active swedesclantracker-api swedesclantracker-worker nginx; \
-fi"
+run_remote 'set -e
+if sudo -n true 2>/dev/null; then
+  ctl() { sudo -n systemctl "$@"; }
+else
+  ctl() { systemctl "$@"; }
+fi
+for service in swedesclantracker-api swedesclantracker-worker nginx; do
+  echo "$service"
+  enabled=$(ctl is-enabled "$service")
+  active=$(ctl is-active "$service")
+  echo "$enabled $active"
+  [ "$enabled" = enabled ] && [ "$active" = active ] || exit 1
+done'
 
 echo
 echo "== API localhost probe =="
-run_remote "code=\$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5166/api/dashboard || true); echo \"api_status=\$code\""
+run_remote 'code=$(curl -s --max-time 10 -o /dev/null -w "%{http_code}" http://127.0.0.1:5166/api/dashboard) || exit 1
+echo "api_status=$code"
+case "$code" in 200|401) ;; *) exit 1 ;; esac'
 
 echo
 echo "Verification complete."

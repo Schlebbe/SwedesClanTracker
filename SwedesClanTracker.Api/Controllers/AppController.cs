@@ -1,8 +1,9 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using SwedesClanTracker.Api.Services;
 using SwedesClanTracker.Core;
 
 namespace SwedesClanTracker.Api.Controllers;
@@ -25,58 +26,23 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
             x.Status == PlayerStatus.MISSING_PENDING_REVIEW ||
             x.Status == PlayerStatus.MERGE_SUGGESTED, ct);
 
-        var latestSync = await db.Players
-            .Where(x => x.LastSynced.HasValue)
-            .OrderByDescending(x => x.LastSynced)
-            .Select(x => new { x.Username, x.LastSynced })
-            .FirstOrDefaultAsync(ct);
-
-        var workerStatusRows = await db.LifecycleEvents
-            .Where(x => x.EventType == AppStatusConstants.EventType && x.Status == "OPEN")
-            .OrderByDescending(x => x.CreatedAt)
-            .Select(x => new { x.MetadataJson, x.CreatedAt })
-            .ToListAsync(ct);
-
-        var latestWorkerStatus = workerStatusRows
-            .Select(x =>
-            {
-                var metadata = ReadMetadata(x.MetadataJson);
-                return new
-                {
-                    Component = Pick(metadata, "Component"),
-                    State = Pick(metadata, "State"),
-                    CurrentPlayer = Pick(metadata, "Details.Username", "Username", "Player"),
-                    HeartbeatAt = TryParseDate(Pick(metadata, "HeartbeatAt")),
-                    CreatedAt = x.CreatedAt
-                };
-            })
-            .Where(x => !string.Equals(x.Component, "API", StringComparison.OrdinalIgnoreCase))
-            .OrderByDescending(x => x.HeartbeatAt ?? x.CreatedAt)
-            .FirstOrDefault();
-
-        var workerAgeSeconds = latestWorkerStatus?.HeartbeatAt is { } hb
-            ? Math.Max(0, (int)(now - hb).TotalSeconds)
-            : (int?)null;
-
-        var workerState = latestWorkerStatus?.State?.ToLowerInvariant() switch
+        var health = (await TrackerHealth.ReadAsync(db, config, now, ct)).Health;
+        var workerState = health.Worker.State switch
         {
-            null => "unknown",
-            _ when workerAgeSeconds.HasValue && workerAgeSeconds.Value > 600 => "offline",
-            _ when workerAgeSeconds.HasValue && workerAgeSeconds.Value > 120 => "stale",
-            var s when s.Contains("error", StringComparison.OrdinalIgnoreCase) => "offline",
-            var s when s.Contains("work", StringComparison.OrdinalIgnoreCase) || s.Contains("sync", StringComparison.OrdinalIgnoreCase) => "syncing",
-            _ => "idle"
+            "healthy" => "idle",
+            "working" => "syncing",
+            "error" => "offline",
+            var state => state
         };
+        var overall = workerState == "offline" ? "critical" : health.Overall;
 
-        var overall = workerState == "offline"
-            ? "critical"
-            : workerState == "stale"
-                ? "warning"
-                : "healthy";
+        string Age(DateTimeOffset? at) => at.HasValue
+            ? HumanizeSeconds((int)Math.Clamp((now - at.Value).TotalSeconds, 0, int.MaxValue))
+            : "unknown";
 
         var missingReviewCount = await db.Players.CountAsync(x => x.Status == PlayerStatus.MISSING_PENDING_REVIEW || x.Status == PlayerStatus.NEW_PENDING_REVIEW, ct);
         var mergeReviewCount = await db.Players.CountAsync(x => x.Status == PlayerStatus.MERGE_SUGGESTED, ct);
-        var staleSyncCount = await db.Players.CountAsync(x => !x.LastSynced.HasValue || x.LastSynced < now.AddHours(-24), ct);
+        var staleSyncCount = health.RosterSync.StaleCount!.Value;
         var rankMismatchCount = await db.LifecycleEvents.CountAsync(x => x.EventType == "WOM_RANK_MISMATCH_REQUIRED" && x.Status == "OPEN", ct);
 
         var meaningfulChanges = await db.LifecycleEvents
@@ -86,14 +52,18 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
             .Select(x => new
             {
                 x.Id,
+                x.PlayerId,
                 x.EventType,
                 x.CreatedAt,
+                x.MetadataJson,
                 Player = db.Players.Where(p => p.Id == x.PlayerId).Select(p => p.Username).FirstOrDefault()
             })
             .ToListAsync(ct);
 
+        var subjects = await ActivitySubject.ResolveAsync(db, meaningfulChanges.Select(x =>
+            new ActivitySource(x.Id, x.PlayerId, x.EventType, x.MetadataJson, x.Player)), ct);
         var meaningful = meaningfulChanges
-            .Select(x => ToMeaningfulChange(x.Id, x.EventType, x.Player, x.CreatedAt, now))
+            .Select(x => ToMeaningfulChange(x.Id, x.EventType, subjects[x.Id].Name, x.CreatedAt, now, LifecycleActionHistory.Read(x.EventType, x.MetadataJson)))
             .Where(x => x is not null)
             .Take(6)
             .Cast<HomeMeaningfulChangeDto>()
@@ -112,11 +82,11 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
             new HomeHealthDto(
                 overall,
                 new HomeApiHealthDto("online", 0),
-                new HomeWorkerHealthDto(workerState, latestWorkerStatus?.CurrentPlayer ?? "unknown", workerAgeSeconds.HasValue ? HumanizeSeconds(workerAgeSeconds.Value) : "unknown"),
-                new HomeLatestSyncDto(latestSync?.Username ?? "unknown", latestSync?.LastSynced is { } ls ? HumanizeSeconds(Math.Max(0, (int)(now - ls).TotalSeconds)) : "unknown")
+                new HomeWorkerHealthDto(workerState, health.Worker.RelatedPlayer ?? "unknown", Age(health.Worker.ObservedAt)),
+                new HomeLatestSyncDto(health.LatestSync.RelatedPlayer ?? "unknown", Age(health.LatestSync.ObservedAt))
             ),
             [
-                new HomeRosterPostureItemDto("Stale Sync", staleSyncCount, "warning", "Older than 24h"),
+                new HomeRosterPostureItemDto("Stale Sync", staleSyncCount, staleSyncCount > 0 ? "warning" : "success", "Older than 24h or never synced, excluding removed players"),
                 new HomeRosterPostureItemDto("Missing Review", missingReviewCount, missingReviewCount > 0 ? "danger" : "success", "Missing/new player review"),
                 new HomeRosterPostureItemDto("Merge Review", mergeReviewCount, mergeReviewCount > 0 ? "warning" : "success", "Rename suspects"),
                 new HomeRosterPostureItemDto("Rank Mismatch", rankMismatchCount, rankMismatchCount > 0 ? "warning" : "success", "WOM vs tracker")
@@ -152,6 +122,7 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
                 .Select(x => new
                 {
                     x.Id,
+                    x.PlayerId,
                     Player = x.Player.Username,
                     x.OldRank,
                     x.NewRank,
@@ -162,7 +133,8 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
 
             if (candidate is null) return NotFound();
 
-            var risk = ClassifyPromotionRisk(candidate.Reason);
+            var paused = await MergeReviewPolicy.BlocksPromotionAsync(db, candidate.PlayerId, candidate.Player, ct);
+            var risk = paused ? "medium" : ClassifyPromotionRisk(candidate.Reason);
             var detail = new AdminQueueCaseDetailDto(
                 $"promotion:{candidate.Id}",
                 "promotion",
@@ -171,13 +143,13 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
                 risk,
                 risk == "low" ? "high" : "medium",
                 HumanizeAge(now - candidate.CreatedAt),
-                "Approve promotion",
+                paused ? "Resolve the rename review first" : "Approve promotion",
                 [
-                    "Promotion candidate is still pending approval.",
+                    paused ? "Promotion paused while the rename review is open." : "Promotion candidate is still pending approval.",
                     $"Candidate reason: {candidate.Reason}",
                     $"Rank transition: {candidate.OldRank} -> {candidate.NewRank}"
                 ],
-                ["Dismiss candidate", "Mark rename suspect"],
+                paused ? [] : ["Dismiss candidate", "Mark rename suspect"],
                 "Dismiss without review can hide legitimate promotion opportunities.");
 
             return Ok(detail);
@@ -216,7 +188,7 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
             var recommendedAction = isMerge ? "Confirm suggested previous player" : "Validate identity before add/remove";
             var alternatives = isMerge
                 ? new[] { "Pick different previous", "Abort rename" }
-                : new[] { "Add back to Temple", "Remove from DB" };
+                : new[] { "Add back to Temple", "Mark removed in tracker" };
 
             var evidence = new List<string>
             {
@@ -249,7 +221,7 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
                 alternatives,
                 isMerge
                     ? "Abort rename can create duplicate player timelines."
-                    : "Remove from DB permanently drops snapshots and lifecycle history.");
+                    : "Removal can also change group membership. The tracker keeps snapshots and lifecycle history.");
 
             return Ok(detail);
         }
@@ -331,16 +303,12 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
         var hasRankMismatch = await db.LifecycleEvents
             .AnyAsync(x => x.PlayerId == id && x.EventType == "WOM_RANK_MISMATCH_REQUIRED" && x.Status == "OPEN", ct);
 
-        var recentEvents = await db.LifecycleEvents
-            .Where(x => x.PlayerId == id && x.EventType != AppStatusConstants.EventType)
-            .OrderByDescending(x => x.CreatedAt)
-            .Take(8)
-            .Select(x => new PlayerProfileRecentEventDto(
-                x.Id,
-                HumanizeEventType(x.EventType),
-                x.CreatedAt,
-                HumanizeAge(DateTimeOffset.UtcNow - x.CreatedAt)))
-            .ToArrayAsync(ct);
+        var history = await ActivitySubject.PlayerHistoryAsync(db, id, player.Username, 8, ct);
+        var recentEvents = history.Select(x => new PlayerProfileRecentEventDto(
+            x.Id,
+            LifecycleActionHistory.Read(x.EventType, x.MetadataJson)?.Title ?? HumanizeEventType(x.EventType),
+            x.CreatedAt,
+            HumanizeAge(DateTimeOffset.UtcNow - x.CreatedAt))).ToArray();
 
         var openCases = new List<PlayerProfileOpenCaseDto>();
         if (player.Status is "NEW_PENDING_REVIEW" or "MISSING_PENDING_REVIEW" or "MERGE_SUGGESTED")
@@ -390,6 +358,7 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
             .Select(x => new
             {
                 x.Id,
+                x.PlayerId,
                 x.EventType,
                 x.CreatedAt,
                 x.MetadataJson,
@@ -397,13 +366,20 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
             })
             .ToListAsync(ct);
 
+        var subjects = await ActivitySubject.ResolveAsync(db, events.Select(x =>
+            new ActivitySource(x.Id, x.PlayerId, x.EventType, x.MetadataJson, x.Player)), ct);
         var important = new List<ClanLogImportantItemDto>();
         var routine = new List<string>();
 
         foreach (var item in events)
         {
             var metadata = ReadMetadata(item.MetadataJson);
-            var projection = ToClanLogProjection(item.EventType, item.Player, metadata);
+            var subject = subjects[item.Id].Name ?? "Unknown subject";
+            var history = LifecycleActionHistory.Read(item.EventType, item.MetadataJson);
+            var projection = history is null
+                ? ToClanLogProjection(item.EventType, subject, metadata)
+                : new ClanLogProjection(item.EventType.StartsWith("PROMOTION_", StringComparison.Ordinal) ? "Promotion" : "Review",
+                    history.Title, history.Describe(subject), false);
             if (projection is null)
             {
                 continue;
@@ -436,64 +412,45 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
     {
         var now = DateTimeOffset.UtcNow;
 
-        var latestSync = await db.Players
-            .Where(x => x.LastSynced.HasValue)
-            .OrderByDescending(x => x.LastSynced)
-            .Select(x => new { x.Username, x.LastSynced })
-            .FirstOrDefaultAsync(ct);
-
-        var latestWorkerStatusRow = await db.LifecycleEvents
-            .Where(x => x.EventType == AppStatusConstants.EventType && x.Status == "OPEN")
-            .OrderByDescending(x => x.CreatedAt)
-            .Select(x => new { x.MetadataJson, x.CreatedAt })
-            .FirstOrDefaultAsync(ct);
-
-        var workerMetadata = latestWorkerStatusRow is null ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) : ReadMetadata(latestWorkerStatusRow.MetadataJson);
-        var workerHeartbeat = TryParseDate(Pick(workerMetadata, "HeartbeatAt"));
-        var workerCurrentPlayer = Pick(workerMetadata, "Details.Username", "Username", "Player") ?? "unknown";
-        var workerStateRaw = Pick(workerMetadata, "State") ?? "unknown";
-        var workerAgeSeconds = workerHeartbeat.HasValue ? Math.Max(0, (int)(now - workerHeartbeat.Value).TotalSeconds) : (int?)null;
-
-        var workerState = workerAgeSeconds switch
+        var (health, checks) = await TrackerHealth.ReadAsync(db, config, now, ct, diagnosticsOnly: true);
+        static string Status(string state) => CultureInfo.InvariantCulture.TextInfo.ToTitleCase(state);
+        static string Tone(string state) => state switch
         {
-            > 600 => "Offline",
-            > 120 => "Stale",
-            _ => workerStateRaw
+            "offline" or "unavailable" or "error" or "misconfigured" => "danger",
+            "healthy" => "success",
+            "working" or "syncing" or "disabled" => "info",
+            _ => "warning"
         };
-        var workerTone = workerAgeSeconds switch
-        {
-            > 600 => "danger",
-            > 120 => "warning",
-            _ => workerStateRaw.Contains("error", StringComparison.OrdinalIgnoreCase) ? "danger" : "info"
-        };
-
-        var apiTone = "success";
-        var syncAgeSeconds = latestSync?.LastSynced is { } syncAt ? Math.Max(0, (int)(now - syncAt).TotalSeconds) : (int?)null;
-        var syncTone = syncAgeSeconds switch
-        {
-            null => "warning",
-            > 86400 => "warning",
-            _ => "success"
-        };
-
+        string Presence(string key) => checks.Single(x => x.Key == key).State == "configured" ? "Configured" : "Missing";
+        var worker = health.Worker;
+        var discord = health.Discord;
+        var sync = health.LatestSync;
+        var roster = health.RosterSync;
+        var database = health.Database;
         var runtime = new List<ReadinessRuntimeItemDto>
         {
-            new("API", "Online", apiTone, "Frontend-authenticated API is reachable."),
-            new("Worker", workerState, workerTone, workerHeartbeat.HasValue
-                ? $"Current: {workerCurrentPlayer}. Last heartbeat {HumanizeSeconds(workerAgeSeconds ?? 0)}."
-                : "No worker heartbeat reported yet."),
-            new("Latest Sync", latestSync?.Username is null ? "Unknown" : "Observed", syncTone, latestSync?.LastSynced is { } ls
-                ? $"{latestSync.Username} synced {HumanizeSeconds(Math.Max(0, (int)(now - ls).TotalSeconds))}."
-                : "No player sync timestamp found yet."),
-            new("PostgreSQL", "Reachable", "success", "Read models loaded from database.")
+            new("API", "Online", "success", health.Api.Detail),
+            new("Worker", worker.State is "healthy" or "working" or "syncing" ? worker.ReportedState! : Status(worker.State), Tone(worker.State),
+                worker.RelatedPlayer is { } player ? $"Current: {player}. {worker.Detail}" : worker.Detail),
+            new("Latest Sync", sync.State == "healthy" ? "Observed" : Status(sync.State), Tone(sync.State), sync.Detail),
+            new("PostgreSQL", database.State == "healthy" ? "Reachable" : "Unavailable", Tone(database.State), database.Detail),
+            new("Discord", Status(discord.State), Tone(discord.State), discord.Detail),
+            new("Roster sync", Status(roster.State), Tone(roster.State), roster.Detail)
         };
 
+        var rate = config["Tracker:TempleApiCallsPerMinute"];
+        var displayedRate = rate is null ? "5" :
+            int.TryParse(rate, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedRate)
+                ? Math.Max(1, parsedRate).ToString(CultureInfo.InvariantCulture)
+                : "Invalid";
         var configRows = new List<ReadinessConfigItemDto>
         {
             new("Default connection string", !string.IsNullOrWhiteSpace(config.GetConnectionString("DefaultConnection")) ? "Configured" : "Missing"),
-            new("Temple API key", !string.IsNullOrWhiteSpace(config["Tracker:TempleApiKey"]) ? "Configured" : "Missing"),
-            new("WOM verification code", !string.IsNullOrWhiteSpace(config["Tracker:WomVerificationCode"]) ? "Configured" : "Missing"),
-            new("API rate limit / minute", (config.GetValue<int?>("Tracker:TempleApiCallsPerMinute") ?? 5).ToString(CultureInfo.InvariantCulture))
+            new("Temple API key", Presence("TempleOsrs:ApiKey")),
+            new("WOM verification code", Presence("WiseOldMan:VerificationCode")),
+            new("API rate limit / minute", displayedRate),
+            new("Temple group ID", Presence("TempleOsrs:GroupId")),
+            new("WOM group ID", Presence("WiseOldMan:GroupId"))
         };
 
         return Ok(new ReadinessResponseDto(runtime, configRows));
@@ -501,20 +458,28 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
 
     private async Task<IReadOnlyList<AdminQueueCaseListItemDto>> BuildAdminQueueCases(CancellationToken ct, DateTimeOffset now)
     {
-        var promotionCases = await db.PromotionCandidates
+        var pending = await db.PromotionCandidates
             .Where(x => x.Status == PromotionStatus.PENDING)
             .OrderByDescending(x => x.CreatedAt)
-            .Select(x => new AdminQueueCaseListItemDto(
+            .Select(x => new { x.Id, x.PlayerId, x.Player.Username, x.OldRank, x.NewRank, x.Reason, x.CreatedAt })
+            .ToListAsync(ct);
+        var reserved = await MergeReviewPolicy.GetPromotionReservationsAsync(
+            db, pending.Select(x => (x.PlayerId, x.Username)), ct);
+        var promotionCases = pending.Select(x =>
+        {
+            var paused = reserved.ContainsKey(x.PlayerId);
+            var risk = paused ? "medium" : ClassifyPromotionRisk(x.Reason);
+            return new AdminQueueCaseListItemDto(
                 $"promotion:{x.Id}",
                 "promotion",
-                ClassifyPromotionLane(x.Reason),
-                x.Player.Username,
-                $"{x.OldRank} -> {x.NewRank}",
-                ClassifyPromotionRisk(x.Reason),
-                ClassifyPromotionRisk(x.Reason) == "low" ? "high" : "medium",
+                risk == "low" ? "safe" : "inspect",
+                x.Username,
+                paused ? "Promotion paused for rename review" : $"{x.OldRank} -> {x.NewRank}",
+                risk,
+                risk == "low" ? "high" : "medium",
                 HumanizeAge(now - x.CreatedAt),
-                "Approve promotion"))
-            .ToListAsync(ct);
+                paused ? "Resolve the rename review first" : "Approve promotion");
+        });
 
         var reviewPlayers = await db.Players
             .Where(x => x.Status == PlayerStatus.NEW_PENDING_REVIEW || x.Status == PlayerStatus.MISSING_PENDING_REVIEW || x.Status == PlayerStatus.MERGE_SUGGESTED)
@@ -556,7 +521,7 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
             .ToList();
     }
 
-    private static HomeMeaningfulChangeDto? ToMeaningfulChange(int id, string eventType, string? player, DateTimeOffset createdAt, DateTimeOffset now)
+    private static HomeMeaningfulChangeDto? ToMeaningfulChange(int id, string eventType, string? player, DateTimeOffset createdAt, DateTimeOffset now, LifecycleActionHistory? history)
     {
         if (eventType.Contains("DELETE_SCHEDULED", StringComparison.OrdinalIgnoreCase)) return null;
 
@@ -568,7 +533,7 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
                     ? "Roster"
                     : "System";
 
-        var tone = category switch
+        var tone = history is not null ? "info" : category switch
         {
             "Promotion" => "success",
             "Review" => "warning",
@@ -576,9 +541,8 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
             _ => "warning"
         };
 
-        var title = player is null
-            ? HumanizeEventType(eventType)
-            : $"{HumanizeEventType(eventType)}: {player}";
+        var label = history?.Title ?? HumanizeEventType(eventType);
+        var title = player is null ? label : $"{label}: {player}";
 
         return new HomeMeaningfulChangeDto(id, category, tone, title, HumanizeAge(now - createdAt));
     }
@@ -613,11 +577,6 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
         }
 
         return "low";
-    }
-
-    private static string ClassifyPromotionLane(string? reason)
-    {
-        return ClassifyPromotionRisk(reason) == "low" ? "safe" : "inspect";
     }
 
     private static string HumanizeEventType(string eventType)
@@ -700,19 +659,12 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
         return null;
     }
 
-    private static DateTimeOffset? TryParseDate(string? value)
-    {
-        return DateTimeOffset.TryParse(value, out var parsed) ? parsed : null;
-    }
-
     private static ClanLogProjection? ToClanLogProjection(string eventType, string? player, Dictionary<string, string> metadata)
     {
         var evt = eventType.ToUpperInvariant();
-        var actor = Pick(metadata, "HandledBy", "RequestedBy", "User", "IgnoredBy");
-        var action = Pick(metadata, "Action");
         var status = Pick(metadata, "Status");
         var oldRank = Pick(metadata, "OldRank");
-        var newRank = Pick(metadata, "AcceptedRank", "NewRank", "RequestedRank", "UpdatedRole");
+        var newRank = Pick(metadata, "NewRank");
         var suggestedPrevious = Pick(metadata, "SuggestedPrevious", "PreviousPlayer");
         var reason = Pick(metadata, "Reason");
         if (eventType.Contains("DELETE_SCHEDULED", StringComparison.OrdinalIgnoreCase))
@@ -737,27 +689,6 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
                 false);
         }
 
-        if (evt == "PROMOTION_DISCORD_ACTION_APPLIED")
-        {
-            var handledBy = string.IsNullOrWhiteSpace(actor) ? "an officer" : actor;
-            var actionText = string.IsNullOrWhiteSpace(action) ? "updated" : action.ToLowerInvariant();
-            return new ClanLogProjection(
-                "Promotion",
-                "Promotion decision applied",
-                $"{handledBy} selected {actionText} for {playerName}'s promotion review{(string.IsNullOrWhiteSpace(newRank) ? "" : $"; accepted rank {newRank}")}.",
-                false);
-        }
-
-        if (evt == "PROMOTION_DISCORD_RANK_ACTION_APPLIED")
-        {
-            var handledBy = string.IsNullOrWhiteSpace(actor) ? "an officer" : actor;
-            return new ClanLogProjection(
-                "Promotion",
-                "Discord rank action applied",
-                $"{handledBy} applied the Discord rank for {playerName}{(string.IsNullOrWhiteSpace(newRank) ? "" : $"; accepted rank {newRank}")}.",
-                false);
-        }
-
         if (evt.Contains("PROMOTION", StringComparison.Ordinal))
         {
             var why = string.IsNullOrWhiteSpace(reason) ? "Promotion workflow progressed." : $"Reason: {reason}.";
@@ -775,30 +706,6 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
                 "Review",
                 "Possible rename detected",
                 $"{playerName} may match {previous}. Officer review is needed to prevent duplicate timelines.",
-                false);
-        }
-
-        if (evt == "MERGE_ACTION_APPLIED")
-        {
-            var handledBy = string.IsNullOrWhiteSpace(actor) ? "an officer" : actor;
-            var previous = Pick(metadata, "PreviousPlayer", "SuggestedPrevious", "PreviousUsername") ?? "previous name unavailable";
-            var current = Pick(metadata, "CanonicalPlayer", "NewPlayer", "Username") ?? playerName;
-            return new ClanLogProjection(
-                "Review",
-                "Rename review handled",
-                $"{handledBy} resolved the rename: {previous} -> {current} ({action ?? "unknown"}). This preserves correct player history continuity.",
-                false);
-        }
-
-        if (evt == "TEMPLE_NAME_CHANGE_ACTION_APPLIED")
-        {
-            var handledBy = string.IsNullOrWhiteSpace(actor) ? "an officer" : actor;
-            var previous = Pick(metadata, "PreviousUsername", "PreviousPlayer", "SuggestedPrevious") ?? "previous name unavailable";
-            var current = Pick(metadata, "NewUsername", "NewPlayer", "CanonicalPlayer") ?? playerName;
-            return new ClanLogProjection(
-                "Review",
-                "Temple name change handled",
-                $"{handledBy} resolved the Temple name change: {previous} -> {current} ({action ?? "unknown"}).",
                 false);
         }
 
@@ -832,22 +739,6 @@ public class AppController(TrackerDbContext db, IConfiguration config) : Control
 
         if (evt.Contains("RANK_MISMATCH", StringComparison.Ordinal))
         {
-            if (evt == "WOM_RANK_MISMATCH_ACTION_APPLIED")
-            {
-                var handledBy = string.IsNullOrWhiteSpace(actor) ? "an officer" : actor;
-                var accepted = action switch
-                {
-                    "sync_wom_to_db" => Pick(metadata, "DbRankAfter", "ActualWomRole"),
-                    "sync_db_to_wom" => Pick(metadata, "WomRankAfter", "UpdatedRole", "RequestedRole"),
-                    _ => null
-                };
-                return new ClanLogProjection(
-                    "Review",
-                    "Rank mismatch resolved",
-                    $"{handledBy} resolved {playerName}'s rank mismatch{(string.IsNullOrWhiteSpace(accepted) ? "" : $"; accepted rank {accepted}")} ({action ?? "unknown"}).",
-                    false);
-            }
-
             return new ClanLogProjection(
                 "Review",
                 "Rank mismatch flagged",

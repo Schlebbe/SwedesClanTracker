@@ -21,4 +21,9 @@
     <ProjectReference Include="..\SwedesClanTracker.Worker\SwedesClanTracker.Worker.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Include="..\SwedesClanTracker.Worker\appsettings.json;..\SwedesClanTracker.Worker\appsettings.Development.json;..\SwedesClanTracker.Worker\Properties\launchSettings.json"
+          Link="StartupProfiles\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

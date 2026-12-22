@@ -57,6 +57,8 @@ export function mapActivityToViewModel(data) {
   return {
     serverTime: data?.serverTime ?? null,
     totalCount: data?.totalCount ?? 0,
+    windowSize: data?.windowSize ?? 0,
+    hasEarlierEvents: data?.hasEarlierEvents === true,
     eventTypes: Array.isArray(data?.eventTypes) ? data.eventTypes : [],
     statuses: Array.isArray(data?.statuses) ? data.statuses : [],
     items: Array.isArray(data?.items) ? data.items : [],
@@ -120,6 +122,7 @@ export function stateTone(state) {
     case "success":
     case "done":
       return "success";
+    case "starting":
     case "warning":
     case "stale":
     case "processing":
@@ -130,6 +133,8 @@ export function stateTone(state) {
     case "offline":
     case "unavailable":
     case "conflict":
+    case "error":
+    case "misconfigured":
     case "danger":
       return "danger";
     case "info":

@@ -17,97 +17,59 @@ param(
     [string]$DiscordAdminRoleId,
     [string]$AuthUsername,
     [string]$AuthPassword,
-    [switch]$NoPause,
-    [switch]$ElevatedRelaunch
+    [switch]$NoPause
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "common.ps1")
 
-function Assert-Admin {
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
-    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        throw "Run this script in an elevated PowerShell session (Run as Administrator)."
-    }
-}
-
-function Ensure-ElevatedOrRelaunch {
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
-    if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        return
-    }
-    if ($ElevatedRelaunch) {
-        throw "Script requires Administrator rights."
-    }
-
-    $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath, "-NoPause", "-ElevatedRelaunch")
-    foreach ($entry in $PSBoundParameters.GetEnumerator()) {
-        if ($entry.Key -eq "NoPause" -or $entry.Key -eq "ElevatedRelaunch") {
-            continue
-        }
-        if ($entry.Value -is [System.Management.Automation.SwitchParameter]) {
-            if (-not $entry.Value.IsPresent) {
-                continue
-            }
-            $argList += "-$($entry.Key)"
-            continue
-        }
-        $argList += "-$($entry.Key)"
-        $argList += "$($entry.Value)"
-    }
-
-    $proc = Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList $argList -Wait -PassThru
-    $proc.WaitForExit()
-    exit $proc.ExitCode
-}
-
-function Invoke-Sc {
-    param([Parameter(Mandatory = $true)][string[]]$Args)
-    & sc.exe @Args | Out-Host
-    if ($LASTEXITCODE -ne 0) {
-        throw "sc.exe failed: $($Args -join ' ')"
-    }
-}
-
 function Set-ServiceRecovery {
     param([Parameter(Mandatory = $true)][string]$Name)
-    Invoke-Sc -Args @("failure", $Name, "reset=", "86400", "actions=", "restart/5000/restart/5000/restart/5000")
-    Invoke-Sc -Args @("failureflag", $Name, "1")
+    Invoke-Sc -Arguments @("failure", $Name, "reset=", "86400", "actions=", "restart/5000/restart/5000/restart/5000")
+    Invoke-Sc -Arguments @("failureflag", $Name, "1")
 }
 
-function Convert-SecureStringToPlainText {
-    param([Parameter(Mandatory = $true)][Security.SecureString]$SecureString)
+function Read-ServiceEnvironment {
+    param([string]$Name)
 
-    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($SecureString)
+    $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$Name"
     try {
-        return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+        # Missing Environment is normal on a fresh install. An unreadable key
+        # or unexpected value type is not an empty environment.
+        $stored = (Get-Item -LiteralPath $regPath -ErrorAction Stop).GetValue("Environment")
+        if ($null -ne $stored -and $stored -isnot [string[]]) { throw "Expected REG_MULTI_SZ." }
+        return ,$stored
     }
-    finally {
-        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+    catch {
+        throw "Could not safely read the Environment value for service '$Name'."
     }
 }
 
 function Set-ServiceEnvironment {
-    param(
-        [Parameter(Mandatory = $true)][string]$Name,
-        [Parameter(Mandatory = $true)][string[]]$Values
-    )
+    param([string]$Name, [hashtable]$Defaults, [hashtable]$Overrides)
 
     $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$Name"
-    if ($Values.Count -eq 0) {
-        Remove-ItemProperty -Path $regPath -Name "Environment" -ErrorAction SilentlyContinue
-        return
+    try {
+        # Read again at write time: do not merge against a stale preflight.
+        $stored = Read-ServiceEnvironment -Name $Name
+        $seen = @{}
+        [string[]]$merged = @(
+            foreach ($entry in $stored) {
+                $key = ($entry -split '=', 2)[0]
+                $seen[$key] = $true
+                if (-not $Overrides.ContainsKey($key)) { $entry }
+            }
+            foreach ($key in $Defaults.Keys) {
+                if (-not $seen.ContainsKey($key)) { "$key=$($Defaults[$key])" }
+            }
+            foreach ($key in $Overrides.Keys) { "$key=$($Overrides[$key])" }
+        )
+        if ($Overrides.Count -eq 0 -and $null -ne $stored -and $merged.Count -eq $stored.Count) { return }
+        New-ItemProperty -LiteralPath $regPath -Name Environment -PropertyType MultiString -Value $merged -Force | Out-Null
     }
-
-    $existing = Get-ItemProperty -Path $regPath -Name "Environment" -ErrorAction SilentlyContinue
-    if ($null -eq $existing) {
-        New-ItemProperty -Path $regPath -Name "Environment" -PropertyType MultiString -Value $Values | Out-Null
-    }
-    else {
-        Set-ItemProperty -Path $regPath -Name "Environment" -Value $Values
+    catch {
+        throw "Could not safely read or update the Environment value for service '$Name'."
     }
 }
 
@@ -117,70 +79,76 @@ function Install-Or-UpdateService {
         [Parameter(Mandatory = $true)][string]$DisplayName,
         [Parameter(Mandatory = $true)][string]$Description,
         [Parameter(Mandatory = $true)][string]$ExecutablePath,
-        [Parameter(Mandatory = $true)][string[]]$EnvironmentVariables,
+        [hashtable]$Defaults,
+        [hashtable]$EnvironmentVariables,
         [Parameter(Mandatory = $true)][bool]$UseLocalSystem,
-        [string]$RunAsAccount,
-        [string]$RunAsPassword
+        [bool]$SetAccount,
+        [PSCredential]$RunAsCredential
     )
 
     $service = Get-Service -Name $Name -ErrorAction SilentlyContinue
     $binPath = "`"$ExecutablePath`""
 
-    $baseCreateOrConfigArgs = @("binPath=", $binPath, "start=", "auto", "displayname=", $DisplayName)
-    if ($UseLocalSystem) {
-        $baseCreateOrConfigArgs += @("obj=", "LocalSystem")
-    }
-    elseif (-not [string]::IsNullOrWhiteSpace($RunAsAccount)) {
-        if ([string]::IsNullOrWhiteSpace($RunAsPassword)) {
-            throw "ServicePassword is required when ServiceAccount is provided."
+    # Keep the quoted image path and any password out of native argument
+    # marshalling (Windows PowerShell can strip quotes passed to sc.exe).
+    try {
+        if ($null -eq $service) {
+            $create = @{
+                Name = $Name
+                DisplayName = $DisplayName
+                BinaryPathName = $binPath
+                StartupType = 'Automatic'
+            }
+            if (-not $UseLocalSystem) { $create.Credential = $RunAsCredential }
+            New-Service @create -ErrorAction Stop | Out-Null
         }
-        $baseCreateOrConfigArgs += @("obj=", $RunAsAccount, "password=", $RunAsPassword)
+        else {
+            $escapedName = $Name.Replace("'", "\'")
+            $target = @(Get-CimInstance -ClassName Win32_Service -Filter "Name='$escapedName'" -ErrorAction Stop)
+            if ($target.Count -ne 1 -or $target[0].Name -ne $Name) { throw "Service lookup failed." }
+            $change = @{
+                DisplayName = $DisplayName
+                PathName = $binPath
+                StartMode = 'Automatic'
+            }
+            # Do not supply either account field when the caller omitted it.
+            if (-not $UseLocalSystem) {
+                $change.StartName = $RunAsCredential.UserName
+                $change.StartPassword = $RunAsCredential.GetNetworkCredential().Password
+            }
+            elseif ($SetAccount) {
+                $change.StartName = 'LocalSystem'
+                $change.StartPassword = ''
+            }
+            $result = Invoke-CimMethod -InputObject $target[0] -MethodName Change -ErrorAction Stop -Arguments $change
+            if ($result.ReturnValue -ne 0) { throw "Service change failed." }
+        }
     }
+    catch { throw "Could not configure service '$Name'. Check the image path, service account and local CIM access." }
 
-    if ($null -eq $service) {
-        Invoke-Sc -Args (@("create", $Name) + $baseCreateOrConfigArgs)
-    }
-    else {
-        Invoke-Sc -Args (@("config", $Name) + $baseCreateOrConfigArgs)
-    }
-
-    Invoke-Sc -Args @("config", $Name, "start=", "delayed-auto")
-    Invoke-Sc -Args @("description", $Name, $Description)
+    Invoke-Sc -Arguments @("config", $Name, "start=", "delayed-auto")
+    Invoke-Sc -Arguments @("description", $Name, $Description)
     Set-ServiceRecovery -Name $Name
-    Set-ServiceEnvironment -Name $Name -Values $EnvironmentVariables
+    Set-ServiceEnvironment -Name $Name -Defaults $Defaults -Overrides $EnvironmentVariables
 
     if ($StartAfterInstall) {
         try {
-            $state = (Get-Service -Name $Name).Status
-            if ($state -eq [System.ServiceProcess.ServiceControllerStatus]::Running) {
+            if ((Get-Service -Name $Name).Status -eq 'Running') {
                 Restart-Service -Name $Name -Force
             }
             else {
                 Start-Service -Name $Name
             }
-        }
-        catch {
-            Write-Warning "Service '$Name' could not be started automatically. Install/update still completed. Error: $($_.Exception.Message)"
-            try {
-                $scm = Get-WinEvent -LogName System -MaxEvents 100 |
-                    Where-Object {
-                        $_.ProviderName -eq "Service Control Manager" -and
-                        $_.Message -like "*$Name*"
-                    } |
-                    Select-Object -First 1
-                if ($null -ne $scm) {
-                    Write-Warning "Latest Service Control Manager event for '$Name' (Id=$($scm.Id)): $($scm.Message)"
-                }
-            }
-            catch {
-                # best effort diagnostics
+            if ((Get-Service -Name $Name).Status -ne 'Running') {
+                throw "Service '$Name' is not running after startup."
             }
         }
+        catch { throw "Service '$Name' failed to start. Check its status and the Service Control Manager log." }
     }
 }
 
 try {
-    Ensure-ElevatedOrRelaunch
+    Assert-ServiceTargets -Api $ApiServiceName -Worker $WorkerServiceName -RequireAdmin:(-not $WhatIfPreference)
 
     if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
         $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
@@ -191,28 +159,7 @@ try {
 
     if (-not $PSCmdlet.ShouldProcess("$ApiServiceName, $WorkerServiceName", "Install/update Windows services")) {
         Write-OpResult -Success $true -Step "Service install/update canceled" -Details "No local service changes were made." -NextStep "Rerun and confirm when ready."
-        Pause-IfRequested -NoPause:$NoPause
         exit 0
-    }
-    Assert-Admin
-
-    if ($PublishFirst) {
-        & (Join-Path $PSScriptRoot "publish-release.ps1") -RepoRoot $RepoRoot -OutputRoot $PublishRoot -NoPause
-        if ($LASTEXITCODE -ne 0) {
-            throw "Publish step failed."
-        }
-    }
-
-    $apiDir = Join-Path $PublishRoot "api"
-    $workerDir = Join-Path $PublishRoot "worker"
-    $apiExe = Join-Path $apiDir "SwedesClanTracker.Api.exe"
-    $workerExe = Join-Path $workerDir "SwedesClanTracker.Worker.exe"
-
-    if (-not (Test-Path $apiExe)) {
-        throw "API publish output missing: $apiExe. Run publish-release.ps1 first or pass -PublishFirst."
-    }
-    if (-not (Test-Path $workerExe)) {
-        throw "Worker publish output missing: $workerExe. Run publish-release.ps1 first or pass -PublishFirst."
     }
 
     $hasServiceCredential = $ServiceCredential -and $ServiceCredential -ne [System.Management.Automation.PSCredential]::Empty
@@ -226,58 +173,79 @@ try {
         throw "When -UseLocalSystem is disabled, provide either -ServiceCredential or -ServiceAccount."
     }
 
-    $resolvedServiceAccount = $null
-    $resolvedServicePassword = $null
-    if (-not $UseLocalSystem -and $hasServiceCredential) {
-        $resolvedServiceAccount = $ServiceCredential.UserName
-        $resolvedServicePassword = Convert-SecureStringToPlainText -SecureString $ServiceCredential.Password
+    if ($hasServiceCredential -and ($hasServiceAccount -or $hasServicePassword)) {
+        throw "Provide either -ServiceCredential or -ServiceAccount, not both."
     }
-    elseif (-not $UseLocalSystem -and $hasServiceAccount) {
-        if ([string]::IsNullOrWhiteSpace($ServicePassword)) {
-            $prompt = Get-Credential -UserName $ServiceAccount -Message "Enter Windows account password for service logon (PIN does not work for services)."
-            if ($null -eq $prompt) {
-                throw "Service credential prompt was cancelled."
+    if (-not $UseLocalSystem) {
+        if (-not $hasServiceCredential) {
+            if ($hasServicePassword) {
+                $ServiceCredential = [PSCredential]::new($ServiceAccount, (ConvertTo-SecureString $ServicePassword -AsPlainText -Force))
             }
-            $resolvedServiceAccount = $prompt.UserName
-            $resolvedServicePassword = Convert-SecureStringToPlainText -SecureString $prompt.Password
+            else {
+                $ServiceCredential = Get-Credential -UserName $ServiceAccount -Message "Enter the Windows service logon password (not a PIN)."
+            }
         }
-        else {
-            $resolvedServiceAccount = $ServiceAccount
-            $resolvedServicePassword = $ServicePassword
+        if ($null -eq $ServiceCredential -or [string]::IsNullOrWhiteSpace($ServiceCredential.UserName) -or
+            $null -eq $ServiceCredential.Password -or $ServiceCredential.Password.Length -eq 0) {
+            throw "A Windows service logon account and password are required."
         }
     }
 
-    $apiEnv = @(
-        "ASPNETCORE_ENVIRONMENT=Production",
-        "ASPNETCORE_URLS=http://127.0.0.1:5166"
-    )
-    $workerEnv = @(
-        "DOTNET_ENVIRONMENT=Production"
-    )
+    # Preflight both existing service keys before publishing or changing either service.
+    foreach ($name in $ApiServiceName, $WorkerServiceName) {
+        if ($null -ne (Get-Service -Name $name -ErrorAction SilentlyContinue)) {
+            $null = Read-ServiceEnvironment -Name $name
+        }
+    }
+
+    if ($PublishFirst) {
+        & (Join-Path $PSScriptRoot "publish-release.ps1") -RepoRoot $RepoRoot -OutputRoot $PublishRoot -NoPause
+        if ($LASTEXITCODE -ne 0) {
+            throw "Publish step failed."
+        }
+    }
+
+    $apiDir = Join-Path $PublishRoot "api"
+    $workerDir = Join-Path $PublishRoot "worker"
+    $apiExe = Join-Path $apiDir "SwedesClanTracker.Api.exe"
+    $workerExe = Join-Path $workerDir "SwedesClanTracker.Worker.exe"
+
+    if (-not (Test-Path -LiteralPath $apiExe)) {
+        throw "API publish output missing: $apiExe. Run publish-release.ps1 first or pass -PublishFirst."
+    }
+    if (-not (Test-Path -LiteralPath $workerExe)) {
+        throw "Worker publish output missing: $workerExe. Run publish-release.ps1 first or pass -PublishFirst."
+    }
+
+    $setAccount = $PSBoundParameters.ContainsKey("UseLocalSystem")
+    $apiDefaults = @{ ASPNETCORE_ENVIRONMENT = "Production"; ASPNETCORE_URLS = "http://127.0.0.1:5166" }
+    $workerDefaults = @{ DOTNET_ENVIRONMENT = "Production" }
+    $apiEnv = @{}
+    $workerEnv = @{}
 
     if ($ConnectionString) {
-        $apiEnv += "ConnectionStrings__DefaultConnection=$ConnectionString"
-        $workerEnv += "ConnectionStrings__DefaultConnection=$ConnectionString"
+        $apiEnv["ConnectionStrings__DefaultConnection"] = $ConnectionString
+        $workerEnv["ConnectionStrings__DefaultConnection"] = $ConnectionString
     }
     if ($TempleApiKey) {
-        $apiEnv += "TempleOsrs__ApiKey=$TempleApiKey"
-        $workerEnv += "TempleOsrs__ApiKey=$TempleApiKey"
+        $apiEnv["TempleOsrs__ApiKey"] = $TempleApiKey
+        $workerEnv["TempleOsrs__ApiKey"] = $TempleApiKey
     }
     if ($WiseOldManVerificationCode) {
-        $apiEnv += "WiseOldMan__VerificationCode=$WiseOldManVerificationCode"
-        $workerEnv += "WiseOldMan__VerificationCode=$WiseOldManVerificationCode"
+        $apiEnv["WiseOldMan__VerificationCode"] = $WiseOldManVerificationCode
+        $workerEnv["WiseOldMan__VerificationCode"] = $WiseOldManVerificationCode
     }
     if ($DiscordBotToken) {
-        $workerEnv += "DiscordBot__Token=$DiscordBotToken"
+        $workerEnv["DiscordBot__Token"] = $DiscordBotToken
     }
     if ($DiscordAdminRoleId) {
-        $workerEnv += "DiscordBot__AdminRoleId=$DiscordAdminRoleId"
+        $workerEnv["DiscordBot__AdminRoleId"] = $DiscordAdminRoleId
     }
     if ($AuthUsername) {
-        $apiEnv += "Auth__Username=$AuthUsername"
+        $apiEnv["Auth__Username"] = $AuthUsername
     }
     if ($AuthPassword) {
-        $apiEnv += "Auth__Password=$AuthPassword"
+        $apiEnv["Auth__Password"] = $AuthPassword
     }
 
     Install-Or-UpdateService `
@@ -285,20 +253,20 @@ try {
         -DisplayName "Swedes Clan Tracker API" `
         -Description "Swedes Clan Tracker ASP.NET Core API service." `
         -ExecutablePath $apiExe `
+        -Defaults $apiDefaults -SetAccount $setAccount `
         -EnvironmentVariables $apiEnv `
         -UseLocalSystem:$UseLocalSystem `
-        -RunAsAccount $resolvedServiceAccount `
-        -RunAsPassword $resolvedServicePassword
+        -RunAsCredential $ServiceCredential
 
     Install-Or-UpdateService `
         -Name $WorkerServiceName `
         -DisplayName "Swedes Clan Tracker Worker" `
         -Description "Swedes Clan Tracker background sync and Discord bot service." `
         -ExecutablePath $workerExe `
+        -Defaults $workerDefaults -SetAccount $setAccount `
         -EnvironmentVariables $workerEnv `
         -UseLocalSystem:$UseLocalSystem `
-        -RunAsAccount $resolvedServiceAccount `
-        -RunAsPassword $resolvedServicePassword
+        -RunAsCredential $ServiceCredential
 
     Write-Host ""
     Write-Host "Services installed/updated:"
