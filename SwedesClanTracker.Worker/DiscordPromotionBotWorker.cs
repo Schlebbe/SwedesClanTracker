@@ -996,6 +996,12 @@ public partial class DiscordPromotionBotWorker(
             await HandleTempleNameChangeButtonAsync(component, parts);
             return;
         }
+        if (parts[0] == "womlist")
+        {
+            // Open to the people named on the card, who need not have the admin role.
+            await HandleWomListButtonAsync(component, parts);
+            return;
+        }
         if (parts[0] == "merge")
         {
             await HandleMergeButtonAsync(component, parts);
@@ -3354,12 +3360,14 @@ public partial class DiscordPromotionBotWorker(
         var newName = NormalizeUsername(PickLifecycleValue(metadata, "NewUsername") ?? "");
         if (string.IsNullOrWhiteSpace(previousName) || string.IsNullOrWhiteSpace(newName) ||
             string.Equals(previousName, newName, StringComparison.OrdinalIgnoreCase) ||
-            !MetadataIntEquals(required.MetadataJson, "PreviousPlayerId", required.PlayerId) ||
-            !LifecycleMetadataMatcher.TryGetIntProperty(required.MetadataJson, "WomOnlyEventId", out var womOnlyId))
+            !MetadataIntEquals(required.MetadataJson, "PreviousPlayerId", required.PlayerId))
             return null;
+        var womOnlyId = ExtractInt(required.MetadataJson, "WomOnlyEventId");
+        long? recordId = long.TryParse(PickLifecycleValue(metadata, "WomNameChangeId"), out var id) ? id : null;
+        if (womOnlyId is null && recordId is null) return null;
         return new(required.PlayerId, previousName, newName, PickLifecycleValue(metadata, "Rank") ?? "",
             PickLifecycleValue(metadata, "WomRole") ?? "", ExtractInt(required.MetadataJson, "WomMissingEventId"),
-            ExtractInt(required.MetadataJson, "TempleMissingEventId"), womOnlyId);
+            ExtractInt(required.MetadataJson, "TempleMissingEventId"), womOnlyId) { WomNameChangeId = recordId };
     }
 
     private static async Task<PendingTempleRename?> ReadPendingTempleRenameAsync(
@@ -3368,16 +3376,35 @@ public partial class DiscordPromotionBotWorker(
         if (required.Status != "OPEN" || IsTempleNameChangeConfirmed(ReadLifecycleMetadata(required.MetadataJson)) ||
             ReadTempleDetection(required) is not { } pair) return null;
 
-        await MemberRenameEvidence.LockWomOnlyAsync(db, pair.WomOnlyEventId, ct);
+        var recordedByWom = pair.WomNameChangeId.HasValue;
+        if (pair.WomOnlyEventId is { } womOnlyId) await MemberRenameEvidence.LockWomOnlyAsync(db, womOnlyId, ct);
 
         var cases = await ReviewCases.ReadAsync(db, ct);
         var previous = cases.Get(pair.PreviousPlayerId);
         var current = cases.Find(pair.NewUsername);
+        // The card asks for the Temple update before the press, and the roster sync
+        // often sees it first. That closes the WOM-only row and may suggest the same
+        // merge. It is what was asked for, so the card stays open.
+        var templeUpdated = required.Id != 0 && previous is not null && current is not null && cases.Get(current.Id) is { } added &&
+            added.Player.Status is PlayerStatus.NEW_PENDING_REVIEW or PlayerStatus.MERGE_SUGGESTED &&
+            (added.MergeRequiredId is null || added.SuggestedPrevious?.Id == previous.Player.Id);
+        var allowMerge = recordedByWom || templeUpdated;
         if (previous is null || previous.Player.Status is not (PlayerStatus.MISSING_PENDING_REVIEW or PlayerStatus.REMOVED_CONFIRMED) ||
             cases.Find(pair.PreviousUsername)?.Id != previous.Player.Id || cases.IsAmbiguous(pair.NewUsername) ||
-            (current is not null && (cases.Get(current.Id) is not { MergeRequiredId: null } || cases.IsControlled(current))) ||
-            cases.IsControlledByMerge(previous.Player))
+            (current is not null && (cases.Get(current.Id) is not { } next || cases.IsControlled(current) ||
+                (next.MergeRequiredId.HasValue && !allowMerge))) ||
+            cases.IsControlledByMerge(previous.Player, allowMerge ? current?.Id : null))
             return null;
+
+        if (recordedByWom)
+        {
+            // WOM's record names both sides, so neither rank nor a particular roster
+            // row is evidence. A sync that notices the Temple update in the meantime
+            // must not make the button stale: the pair being confirmed is the same.
+            if (previous.Player.Status == PlayerStatus.MISSING_PENDING_REVIEW && !previous.HasMissingEvidence) return null;
+            return new(required, pair, previous, current?.Id,
+                ReviewCases.Fingerprint(new { required.Id, previous.Player, Pair = pair }));
+        }
 
         // A pending identity needs its current episode. Only a removed identity
         // may legitimately refer to DONE historical old-side evidence.
@@ -3397,7 +3424,11 @@ public partial class DiscordPromotionBotWorker(
         var rank = await db.Players.AsNoTracking().Where(x => x.Id == pair.PreviousPlayerId)
             .Select(x => x.CurrentRank).SingleOrDefaultAsync(ct);
         if (rank is null || !RankRules.IsExactKnownClanRankMatch(rank, pair.Rank)) return null;
-        if (RankRules.IsWomMember(pair.WomRole))
+        if (templeUpdated)
+        {
+            // The press compares the rosters and the stats before anything is saved.
+        }
+        else if (RankRules.IsWomMember(pair.WomRole))
         {
             // New proposals must still be unique and recent under the lock.
             // Persisted ones must still match the exact verified episode.
@@ -3416,128 +3447,9 @@ public partial class DiscordPromotionBotWorker(
                 return null;
         }
 
-        var version = ReviewCases.Fingerprint(new { required.Id, previous.Version, Pair = pair, Current = current });
+        // Everything above is still true, so only the pair itself has to be the one shown.
+        var version = ReviewCases.Fingerprint(new { required.Id, previous.Player, Pair = pair });
         return new(required, pair, previous, current?.Id, version);
-    }
-
-    private async Task HandleTempleNameChangeButtonAsync(SocketMessageComponent component, string[] parts)
-    {
-        var action = parts[1];
-        if (action is not ("confirm" or "decline"))
-        {
-            await RespondToComponentAsync(component, "Unknown action.", ephemeral: true);
-            return;
-        }
-        if (!int.TryParse(parts[2], out var requiredEventId))
-        {
-            await RespondToComponentAsync(component, "Unknown action.", ephemeral: true);
-            return;
-        }
-
-        await using var scope = scopeFactory.CreateAsyncScope();
-        var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
-        var owner = await db.LifecycleEvents.AsNoTracking().Where(x => x.Id == requiredEventId)
-            .Select(x => x.PlayerId).SingleOrDefaultAsync();
-        await using var tx = await ReviewCases.LockAsync(db, CancellationToken.None, owner);
-        var requiredEvent = await db.LifecycleEvents.FirstOrDefaultAsync(x =>
-            x.Id == requiredEventId &&
-            x.EventType == TempleNameChangeReviewEventTypes.Required);
-        if (requiredEvent is null)
-        {
-            await RespondToComponentAsync(component, "This Temple name-change review no longer exists.", ephemeral: true);
-            return;
-        }
-        if (requiredEvent.Status != "OPEN")
-        {
-            await RespondToComponentAsync(component, "This Temple name-change review was already handled.", ephemeral: true);
-            return;
-        }
-
-        var metadata = ReadLifecycleMetadata(requiredEvent.MetadataJson);
-        var previousUsername = NormalizeUsername(PickLifecycleValue(metadata, "PreviousUsername") ?? "");
-        var newUsername = NormalizeUsername(PickLifecycleValue(metadata, "NewUsername") ?? "");
-        var previousPlayerId = ExtractInt(requiredEvent.MetadataJson, "PreviousPlayerId") ?? requiredEvent.PlayerId;
-        if (requiredEvent.PlayerId != owner || parts.Length != 4 ||
-            await ReadPendingTempleRenameAsync(db, requiredEvent, CancellationToken.None) is not { } pending ||
-            pending.Version != parts[3])
-        {
-            await RespondToComponentAsync(component, ReviewCases.Stale, ephemeral: true);
-            return;
-        }
-
-        if (action == "confirm")
-        {
-            await CloseReviewedEventsAsync(db, pending.Previous, CancellationToken.None);
-            var linkedWom = await db.LifecycleEvents.SingleAsync(x => x.Id == pending.Detection.WomOnlyEventId);
-            linkedWom.Status = "DONE";
-
-            requiredEvent.MetadataJson = JsonUtil.Serialize(new
-            {
-                PreviousUsername = previousUsername,
-                NewUsername = newUsername,
-                PreviousPlayerId = previousPlayerId,
-                NewPlayerId = pending.CurrentId,
-                ConfirmedPreviousStatus = pending.Previous.Player.Status.ToString(),
-                Rank = PickLifecycleValue(metadata, "Rank"),
-                WomRole = PickLifecycleValue(metadata, "WomRole"),
-                WomMissingEventId = ExtractInt(requiredEvent.MetadataJson, "WomMissingEventId"),
-                TempleMissingEventId = ExtractInt(requiredEvent.MetadataJson, "TempleMissingEventId"),
-                WomOnlyEventId = ExtractInt(requiredEvent.MetadataJson, "WomOnlyEventId"),
-                ConfirmedAt = DateTimeOffset.UtcNow,
-                ConfirmedBy = component.User.Username,
-                ConfirmedByDiscordUserId = component.User.Id,
-                Source = "discord"
-            });
-        }
-        else
-        {
-            requiredEvent.Status = "DONE";
-        }
-
-        db.LifecycleEvents.Add(new LifecycleEvent
-        {
-            PlayerId = previousPlayerId,
-            EventType = TempleNameChangeReviewEventTypes.ActionApplied,
-            MetadataJson = JsonUtil.Serialize(new
-            {
-                PreviousUsername = previousUsername,
-                NewUsername = newUsername,
-                Action = action,
-                RequiredEventId = requiredEvent.Id,
-                HandledBy = component.User.Username,
-                HandledByDiscordUserId = component.User.Id,
-                Source = "discord",
-                ChannelId = component.Channel.Id,
-                DiscordMessageId = component.Message.Id
-            }),
-            Status = "DONE",
-            CreatedAt = DateTimeOffset.UtcNow
-        });
-
-        await db.SaveChangesAsync();
-        if (tx is not null) await tx.CommitAsync();
-
-        var handledText = action == "confirm"
-            ? $"Confirmed by {component.User.Username}; TempleOSRS manual name update is now expected."
-            : $"Declined by {component.User.Username}; normal review cards will resume.";
-        await UpdateComponentMessageAsync(
-            component,
-            BuildHandledEmbed(component.Message.Embeds.FirstOrDefault(), handledText, action == "confirm" ? "approve" : "dismiss"));
-
-        ScheduleChannelMessageDelete(
-            db,
-            previousPlayerId,
-            component.Channel.Id,
-            component.Message.Id,
-            "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED",
-            new
-            {
-                Reason = "temple-name-change-action-handled",
-                Action = action,
-                PreviousUsername = previousUsername,
-                NewUsername = newUsername
-            });
-        await db.SaveChangesAsync();
     }
 
     private async Task HandleMergeButtonAsync(SocketMessageComponent component, string[] parts)
@@ -6714,6 +6626,7 @@ public partial class DiscordPromotionBotWorker(
             .ToListAsync(ct);
 
         // Self-heal: ensure WOM-missing players have actionable events.
+        var staleListNames = await ReadStaleWomListNamesAsync(db, ct);
         var templeGroupIdForSelfHeal = TempleRoster.GetGroupId(configuration);
         var missingPlayers = await db.Players
             .Where(x => x.Status == PlayerStatus.MISSING_PENDING_REVIEW)
@@ -6785,6 +6698,8 @@ public partial class DiscordPromotionBotWorker(
             }
             var review = cases.Get(player.Id);
             if (review?.WomRequiredId != ev.Id || review.Player.Username != player.Username) continue;
+            // An old Always Included list removed them. The list message explains the fix.
+            if (staleListNames.Any(x => WomNameChanges.SameName(x.New, player.Username))) continue;
             if (await HasOpenMergePendingForPreviousUsernameAsync(db, player.Username, ct))
             {
                 continue;
@@ -7085,6 +7000,7 @@ public partial class DiscordPromotionBotWorker(
             .ToListAsync(ct);
         if (pending.Count == 0) return;
 
+        var staleListNames = await ReadStaleWomListNamesAsync(db, ct);
         var ignoredUsernames = await ReadOpenWomOnlyIgnoredUsernamesAsync(db, ct);
         var posted = await db.LifecycleEvents
             .Where(x => x.EventType == "WOM_ONLY_DISCORD_POSTED")
@@ -7118,7 +7034,8 @@ public partial class DiscordPromotionBotWorker(
                 ev.Status = "DONE";
                 continue;
             }
-            if (IsOpenTempleNameChangeForNewUsername(openTempleNameChanges, normalizedUsername))
+            if (IsOpenTempleNameChangeForNewUsername(openTempleNameChanges, normalizedUsername) ||
+                staleListNames.Any(x => WomNameChanges.SameName(x.Previous, normalizedUsername)))
             {
                 continue;
             }
@@ -7713,7 +7630,10 @@ public partial class DiscordPromotionBotWorker(
         }
     }
 
-    private async Task ReconcileConfirmedTempleNameChangesAsync(TrackerDbContext db, CancellationToken ct)
+    private Task ReconcileConfirmedTempleNameChangesAsync(TrackerDbContext db, CancellationToken ct) =>
+        FinishConfirmedRenamesAsync(db, null, ct);
+
+    private async Task FinishConfirmedRenamesAsync(TrackerDbContext db, TempleRosterLookupResult? checkedRoster, CancellationToken ct)
     {
         var openRequirements = await db.LifecycleEvents.AsNoTracking()
             .Where(x => x.EventType == TempleNameChangeReviewEventTypes.Required && x.Status == "OPEN")
@@ -7729,7 +7649,7 @@ public partial class DiscordPromotionBotWorker(
 
         var before = await ReviewCases.ReadAsync(db, ct);
         var templeGroupId = TempleRoster.GetGroupId(configuration);
-        var templeRoster = await TryGetTempleGroupUsernamesAsync(templeGroupId, ct, forceRefresh: true);
+        var templeRoster = checkedRoster ?? await TryGetTempleGroupUsernamesAsync(templeGroupId, ct, forceRefresh: true);
         if (!templeRoster.Succeeded) return;
 
         foreach (var requiredEvent in confirmedRequirements)
@@ -7743,19 +7663,24 @@ public partial class DiscordPromotionBotWorker(
 
             // Do not resolve based on a failed/partial HTTP response. The new name must
             // be present and the old name must be absent in the same successful roster read.
-            if (!templeRoster.Usernames.Contains(newUsername) || templeRoster.Usernames.Contains(previousUsername)) continue;
+            if (WomNameChanges.FindName(templeRoster.Usernames, newUsername) is not { } templeName ||
+                WomNameChanges.FindName(templeRoster.Usernames, previousUsername) is not null) continue;
 
-            await ReconcileVerifiedTempleNameChangeAsync(
+            var newPlayerId = await ReconcileVerifiedTempleNameChangeAsync(
                 db,
                 requiredEvent,
                 before,
                 previousUsername,
-                newUsername,
+                templeName,
                 ct);
+            if (newPlayerId.HasValue && PickLifecycleValue(metadata, "TempleCheckedAt") is not null)
+                await MergeCheckedRenameAsync(newPlayerId.Value, requiredEvent.PlayerId,
+                    PickLifecycleValue(metadata, "ConfirmedBy") ?? TrackerName, ct);
         }
     }
 
-    private async Task ReconcileVerifiedTempleNameChangeAsync(
+    // Returns the duplicate row that still has to be merged, if there is one.
+    private async Task<int?> ReconcileVerifiedTempleNameChangeAsync(
         TrackerDbContext db,
         LifecycleEvent displayed,
         ReviewCases before,
@@ -7767,16 +7692,16 @@ public partial class DiscordPromotionBotWorker(
         // Lock and re-read both identities and the exact confirmation, not a
         // new review that happens to refer to the same external name.
         var oldId = displayed.PlayerId;
-        if (!MetadataIntEquals(displayed.MetadataJson, "PreviousPlayerId", oldId)) return;
+        if (!MetadataIntEquals(displayed.MetadataJson, "PreviousPlayerId", oldId)) return null;
         var observed = (await ReviewCases.ReadAsync(db, ct)).Find(newUsername);
         await using var tx = await ReviewCases.LockAsync(db, ct, oldId, observed?.Id ?? oldId);
         var requiredEvent = await db.LifecycleEvents.SingleOrDefaultAsync(x => x.Id == displayed.Id, ct);
-        if (requiredEvent is null) return;
+        if (requiredEvent is null) return null;
         await db.Entry(requiredEvent).ReloadAsync(ct);
         if (requiredEvent.Status != "OPEN" || requiredEvent.EventType != TempleNameChangeReviewEventTypes.Required ||
             requiredEvent.PlayerId != oldId || requiredEvent.MetadataJson != displayed.MetadataJson ||
             await db.LifecycleEvents.AsNoTracking().AnyAsync(x => x.PlayerId == oldId && x.Id != displayed.Id &&
-                x.Status == "OPEN" && x.EventType == TempleNameChangeReviewEventTypes.Required, ct)) return;
+                x.Status == "OPEN" && x.EventType == TempleNameChangeReviewEventTypes.Required, ct)) return null;
         var metadata = ReadLifecycleMetadata(requiredEvent.MetadataJson);
         var current = await ReviewCases.ReadAsync(db, ct);
         var previous = current.Get(oldId);
@@ -7787,14 +7712,14 @@ public partial class DiscordPromotionBotWorker(
             current.Find(previousUsername)?.Id != oldId || previous.HasMissingEvidence ||
             current.IsAmbiguous(newUsername) || target?.Id != observed?.Id || target?.Id == oldId ||
             (expectedTargetId.HasValue && target?.Id != expectedTargetId) ||
-            current.IsControlledByMerge(previous.Player, target?.Id)) return;
+            current.IsControlledByMerge(previous.Player, target?.Id)) return null;
 
         var previousPlayer = await db.Players.SingleAsync(x => x.Id == oldId, ct);
         await db.Entry(previousPlayer).ReloadAsync(ct);
         if (previousPlayer.Username != previous.Player.Username || previousPlayer.Status != previous.Player.Status ||
             (PickLifecycleValue(metadata, "Rank") is { } rank && !RankRules.IsExactKnownClanRankMatch(rank, previousPlayer.CurrentRank)) ||
             (PickLifecycleValue(metadata, "ConfirmedPreviousStatus") is { } status && status != previousPlayer.Status.ToString()))
-            return;
+            return null;
 
         var newPlayer = target is null ? null : await db.Players.SingleAsync(x => x.Id == target.Id, ct);
         if (newPlayer is not null)
@@ -7803,18 +7728,18 @@ public partial class DiscordPromotionBotWorker(
             var review = current.Get(newPlayer.Id);
             if (review is null || current.IsControlled(review.Player) || newPlayer.Username != review.Player.Username ||
                 newPlayer.Status != review.Player.Status || review.HasMissingEvidence)
-                return;
+                return null;
             if (review.MergeRequiredId.HasValue)
             {
                 // A concurrent sync may already have set up this exact handoff.
                 // Never rewrite another pair's (or this pair's) companion rows.
-                if (review.SuggestedPrevious?.Id != oldId) return;
+                if (review.SuggestedPrevious?.Id != oldId && PickLifecycleValue(metadata, "TempleCheckedAt") is null) return null;
             }
             else
             {
                 if (newPlayer.Status is not (PlayerStatus.NEW_PENDING_REVIEW or PlayerStatus.ACTIVE) ||
                     (before.Find(newUsername) is not null && !review.Matches(before.Get(newPlayer.Id)?.Version)))
-                    return;
+                    return null;
                 newPlayer.Status = PlayerStatus.MERGE_SUGGESTED;
                 await CloseReviewedEventsAsync(db, review, ct);
                 CreateVerifiedRenameMergeReview(db, previousPlayer, newPlayer, requiredEvent, previousUsername, newUsername);
@@ -7825,10 +7750,10 @@ public partial class DiscordPromotionBotWorker(
                 newPlayer,
                 "merge-review-created",
                 ct);
-            await CloseOpenTempleNameChangeForMergeAsync(db, previousUsername, newUsername, newPlayer.Id, ct, requiredEvent.Id);
+            await CloseOpenTempleNameChangeForMergeAsync(db, previousUsername, NormalizeUsername(PickLifecycleValue(metadata, "NewUsername") ?? ""), newPlayer.Id, ct, requiredEvent.Id);
             await db.SaveChangesAsync(ct);
             if (tx is not null) await tx.CommitAsync(ct);
-            return;
+            return newPlayer.Id;
         }
 
         if (previousPlayer.Status == PlayerStatus.REMOVED_CONFIRMED)
@@ -7838,7 +7763,7 @@ public partial class DiscordPromotionBotWorker(
                 newUsername,
                 previousUsername,
                 requiredEvent.Id);
-            return;
+            return null;
         }
 
         // If sync never created a second row, retain the historical snapshots by
@@ -7864,6 +7789,7 @@ public partial class DiscordPromotionBotWorker(
         MarkTempleNameChangeResolvedByLiveCheck(requiredEvent, metadata);
         await db.SaveChangesAsync(ct);
         if (tx is not null) await tx.CommitAsync(ct);
+        return null;
     }
 
     private async Task SupersedePendingPromotionCardsForMergeReviewAsync(
@@ -7963,9 +7889,14 @@ public partial class DiscordPromotionBotWorker(
         await ReconcileConfirmedTempleNameChangesAsync(db, ct);
         await db.SaveChangesAsync(ct);
 
-        var detection = DetectUniqueTempleNameChangeCandidate(await BuildTempleNameChangeDetectionInputAsync(db, ct))
-            ?? await MemberRenameEvidence.VerifiedAsync(db, ct);
-        if (detection is not null) await ReserveTempleNameChangeAsync(db, detection, ct);
+        var womRoles = await ReadWomRolesForRenamesAsync(scope.ServiceProvider, ct);
+        // Temple's roster only matters while someone is missing or a rename is open.
+        var needsTemple = await db.Players.AnyAsync(x => x.Status == PlayerStatus.MISSING_PENDING_REVIEW, ct) ||
+            await db.LifecycleEvents.AnyAsync(x => x.EventType == TempleNameChangeReviewEventTypes.Required && x.Status == "OPEN", ct);
+        var temple = needsTemple && scope.ServiceProvider.GetService<IWomNameChangeClient>() is not null
+            ? await TryGetTempleGroupUsernamesAsync(TempleRoster.GetGroupId(configuration), ct)
+            : new TempleRosterLookupResult(false, new HashSet<string>());
+        await DiscoverRenamesAsync(db, scope.ServiceProvider, channel, womRoles, temple, ct);
 
         // The six-hour window applies to discovery only. A persisted review,
         // including a legacy card, must remain usable until explicitly resolved.
@@ -7976,11 +7907,13 @@ public partial class DiscordPromotionBotWorker(
         {
             if (IsTempleNameChangeConfirmed(ReadLifecycleMetadata(displayed.MetadataJson))) continue;
             var pending = await RefreshTempleNameChangeAsync(db, displayed, ct);
-            if (pending is null) continue;
+            if (pending is null || await TryFinishRenameAsync(db, scope.ServiceProvider, pending, temple, ct)) continue;
             await SuppressTempleNameChangeNoisyCardsAsync(db, pending.Required, ct);
             await db.SaveChangesAsync(ct);
             await RenderTempleNameChangeAsync(db, channel, pending, ct);
         }
+        await RemoveClosedRenameCardsAsync(db, ct);
+        await SubmitConfirmedRenamesAsync(db, scope.ServiceProvider, ct);
     }
 
     private static async Task<PendingTempleRename?> RefreshTempleNameChangeAsync(
@@ -8019,10 +7952,15 @@ public partial class DiscordPromotionBotWorker(
         var postedEvent = postedEvents.FirstOrDefault(x => MetadataIntEquals(x.MetadataJson, "RequiredEventId", requiredEvent.Id));
         var previousDiscordGuess = await GuessDiscordMemberForNamesAsync([detection.PreviousUsername], ct);
         var newDiscordGuess = await GuessDiscordMemberForNamesAsync([detection.NewUsername], ct);
+        var lookup = await WomRenameLookup.LatestAsync(db, detection.PreviousPlayerId, detection.PreviousUsername, ct);
+        var lastCheck = PickLifecycleValue(ReadLifecycleMetadata(requiredEvent.MetadataJson), "LastCheck");
         var renderFingerprint = ComputeRenderFingerprint(new
         {
             Type = "temple-name-change-needed-card",
             ReviewVersion = version,
+            detection.WomNameChangeId,
+            LastCheck = lastCheck,
+            WomAnswer = new { Checked = lookup?.CheckedAt is not null, lookup?.RenamedFrom, lookup?.PendingNewUsername },
             RequiredEventId = requiredEvent.Id,
             detection.PreviousPlayerId,
             detection.PreviousUsername,
@@ -8035,14 +7973,8 @@ public partial class DiscordPromotionBotWorker(
             PreviousDiscordGuess = FormatDiscordGuessForFingerprint(previousDiscordGuess),
             NewDiscordGuess = FormatDiscordGuessForFingerprint(newDiscordGuess)
         });
-        var embed = BuildTempleNameChangeNeededEmbed(
-            detection.PreviousUsername,
-            detection.NewUsername,
-            detection.Rank,
-            detection.WomRole,
-            previousDiscordGuess,
-            newDiscordGuess);
-        var components = BuildTempleNameChangeNeededComponents(requiredEvent.Id, version);
+        var embed = BuildTempleNameChangeNeededEmbed(detection, lookup, lastCheck, previousDiscordGuess, newDiscordGuess);
+        var components = BuildTempleNameChangeNeededComponents(requiredEvent.Id, version, detection.WomNameChangeId.HasValue);
 
         if (postedEvent is not null)
         {
@@ -8191,6 +8123,8 @@ public partial class DiscordPromotionBotWorker(
         var detection = DetectTempleNameChangeCandidates(input).FirstOrDefault(Matches);
         if (detection is null && await MemberRenameEvidence.VerifiedAsync(db, ct) is { } member && Matches(member))
             detection = member;
+        await using var services = scopeFactory.CreateAsyncScope();
+        if (detection is not null && !await MayGuessRenameAsync(db, services.ServiceProvider, detection, ct)) return null;
         return detection is not null && await ReserveTempleNameChangeAsync(db, detection, ct) ? detection : null;
     }
 
@@ -8401,17 +8335,18 @@ public partial class DiscordPromotionBotWorker(
             detection.WomMissingEventId,
             detection.TempleMissingEventId,
             WomOnlyEventId = detection.WomOnlyEventId,
+            detection.WomNameChangeId,
             RelatedRequirementEventIds = new[] { detection.WomMissingEventId, detection.TempleMissingEventId, detection.WomOnlyEventId }
                 .Where(x => x.HasValue)
                 .Select(x => x!.Value)
                 .Distinct()
                 .OrderBy(x => x)
                 .ToArray(),
-            Source = "discord-worker-conservative-detection",
+            Source = detection.WomNameChangeId.HasValue ? "wise-old-man-name-change" : "discord-worker-conservative-detection",
             DetectedAt = DateTimeOffset.UtcNow
         });
 
-        var required = new LifecycleEvent
+        LifecycleEvent? required = new()
         {
             PlayerId = detection.PreviousPlayerId,
             EventType = TempleNameChangeReviewEventTypes.Required,
@@ -8422,15 +8357,31 @@ public partial class DiscordPromotionBotWorker(
         // Lock the linked WOM evidence before checking reservations. Its
         // arbitrary owner can be a completely unrelated tracker player.
         if (await ReadPendingTempleRenameAsync(db, required, ct) is null) return false;
-        var open = await db.LifecycleEvents.AsNoTracking()
+        var open = await db.LifecycleEvents
             .Where(x => x.EventType == TempleNameChangeReviewEventTypes.Required && x.Status == "OPEN")
             .ToListAsync(ct);
-        if (open.Any(x => x.PlayerId == detection.PreviousPlayerId ||
-                MetadataIntEquals(x.MetadataJson, "WomOnlyEventId", detection.WomOnlyEventId) ||
-                MetadataStringEquals(x.MetadataJson, "NewUsername", detection.NewUsername)))
-            return true; // Never refresh DetectedAt or overwrite a confirmation.
+        open.RemoveAll(x => x.PlayerId != detection.PreviousPlayerId &&
+            !(detection.WomOnlyEventId is { } womOnlyId && MetadataIntEquals(x.MetadataJson, "WomOnlyEventId", womOnlyId)) &&
+            !MetadataStringEquals(x.MetadataJson, "NewUsername", detection.NewUsername));
+        foreach (var existing in open) await db.Entry(existing).ReloadAsync(ct);
+        // Never refresh DetectedAt or overwrite a confirmation. WOM's own record
+        // does replace an open guess, including one that picked the wrong player.
+        // A later record replaces an earlier one when they changed name again.
+        if (open.Any(x => x.Status == "OPEN" && (!detection.WomNameChangeId.HasValue ||
+                IsTempleNameChangeConfirmed(ReadLifecycleMetadata(x.MetadataJson)) ||
+                (ReadTempleDetection(x) is { WomNameChangeId: not null } && (x.PlayerId != detection.PreviousPlayerId ||
+                    MetadataStringEquals(x.MetadataJson, "NewUsername", detection.NewUsername))))))
+            return true;
+        if (open.FirstOrDefault(x => x.PlayerId == detection.PreviousPlayerId &&
+                MetadataStringEquals(x.MetadataJson, "NewUsername", detection.NewUsername)) is { } sameGuess)
+        {
+            sameGuess.MetadataJson = metadataJson; // Same rename, so keep its card.
+            open.Remove(sameGuess);
+            required = null;
+        }
+        foreach (var guess in open) guess.Status = "DONE";
 
-        db.LifecycleEvents.Add(required);
+        if (required is not null) db.LifecycleEvents.Add(required);
         await db.SaveChangesAsync(ct);
         if (tx is not null) await tx.CommitAsync(ct);
         return true;
@@ -8477,7 +8428,8 @@ public partial class DiscordPromotionBotWorker(
         string previousUsername,
         string newUsername,
         CancellationToken ct,
-        string? suppressionDescription = null)
+        string? suppressionDescription = null,
+        bool finished = false)
     {
         var alreadySuppressed = await db.LifecycleEvents
             .Where(x => x.EventType == TempleNameChangeReviewEventTypes.SuppressedCard)
@@ -8535,8 +8487,9 @@ public partial class DiscordPromotionBotWorker(
                     PreviousUsername = previousUsername,
                     NewUsername = newUsername
                 },
-                now.AddSeconds(10),
-                now.AddMinutes(1),
+                // Leave a result up long enough to be read, like any handled card.
+                finished ? null : now.AddSeconds(10),
+                finished ? null : now.AddMinutes(1),
                 dedupeCompletedSchedules: false);
         }
 
@@ -8573,11 +8526,17 @@ public partial class DiscordPromotionBotWorker(
             .ToListAsync(ct);
         if (requiredEvents.Count == 0) return;
 
+        var openRenames = (await db.LifecycleEvents.AsNoTracking()
+                .Where(x => x.EventType == TempleNameChangeReviewEventTypes.Required && x.Status == "OPEN").ToListAsync(ct))
+            .Select(ReadTempleDetection).Where(x => x is not null).ToList();
         var cases = await ReviewCases.ReadAsync(db, ct);
         foreach (var ev in requiredEvents)
         {
             var review = cases.Get(ev.PlayerId);
             if (review?.MergeRequiredId != ev.Id || cases.IsControlled(review.Player)) continue;
+            // The rename card for this name finishes the merge, so don't ask twice.
+            if (openRenames.Any(x => WomNameChanges.SameName(x!.NewUsername, review.Player.Username) &&
+                (x.WomNameChangeId.HasValue || x.PreviousPlayerId == review.SuggestedPrevious?.Id))) continue;
             var mergePostedEvents = await db.LifecycleEvents
                 .Where(x => x.PlayerId == ev.PlayerId && x.EventType == "MERGE_DISCORD_POSTED")
                 .OrderByDescending(x => x.CreatedAt)
@@ -8723,7 +8682,10 @@ public partial class DiscordPromotionBotWorker(
                     previousUsername,
                     newUsername,
                     ct,
-                    $"Superseded by rename merge review: {previousUsername} -> {newUsername}");
+                    requiredEventId.HasValue && PickLifecycleValue(metadata, "TempleCheckedAt") is not null
+                        ? RenameFinishedText(previousUsername, newUsername)
+                        : $"Superseded by rename merge review: {previousUsername} -> {newUsername}",
+                    finished: requiredEventId.HasValue);
             }
 
             requirement.Status = "DONE";
@@ -12402,44 +12364,6 @@ Shows all currently ignored players in:
             .AddField("Player", username, true)
             .AddField("WiseOldMan Rank", role, true)
             .WithTimestamp(DateTimeOffset.Now)
-            .Build();
-    }
-
-    private static Embed BuildTempleNameChangeNeededEmbed(
-        string previousUsername,
-        string newUsername,
-        string rank,
-        string womRole,
-        DiscordMemberGuessResult previousDiscordGuess,
-        DiscordMemberGuessResult newDiscordGuess)
-    {
-        var description =
-            $"Previous name: `{previousUsername}`\n" +
-            $"New name: `{newUsername}`\n\n" +
-            "Next step: manually confirm/update the name change on TempleOSRS so the new profile receives the old Temple history.\n\n" +
-            "Do not mark the player removed or change group membership as the primary fix.";
-
-        var builder = new EmbedBuilder()
-            .WithTitle(RankRules.IsWomMember(womRole) ? "Possible rename: verify identity first" : "Temple Name Change Needed")
-            .WithColor(new Color(234, 179, 8))
-            .WithDescription(description)
-            .AddField("Previous name", previousUsername, true)
-            .AddField("New name", newUsername, true)
-            .AddField("Rank signal", RankRules.IsWomMember(womRole)
-                ? $"WOM Member. Temple stats support {rank} and match the previous snapshot. Verify identity before confirming."
-                : $"{rank} / WOM {womRole}", true);
-        AddDiscordGuessField(builder, "Previous name", previousDiscordGuess);
-        AddDiscordGuessField(builder, "New name", newDiscordGuess);
-        return builder
-            .WithTimestamp(DateTimeOffset.Now)
-            .Build();
-    }
-
-    private static MessageComponent BuildTempleNameChangeNeededComponents(int requiredEventId, string version)
-    {
-        return new ComponentBuilder()
-            .WithButton("Confirm", $"templename:confirm:{requiredEventId}:{version}", ButtonStyle.Success)
-            .WithButton("Decline", $"templename:decline:{requiredEventId}:{version}", ButtonStyle.Danger)
             .Build();
     }
 

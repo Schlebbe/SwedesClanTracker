@@ -49,7 +49,11 @@ public sealed record TempleNameChangeDetection(
     string WomRole,
     int? WomMissingEventId,
     int? TempleMissingEventId,
-    int WomOnlyEventId);
+    int? WomOnlyEventId)
+{
+    /// <summary>Set when Wise Old Man itself recorded this exact rename. Otherwise the pair is only a guess.</summary>
+    public long? WomNameChangeId { get; init; }
+}
 
 public static class TempleNameChangeDetector
 {

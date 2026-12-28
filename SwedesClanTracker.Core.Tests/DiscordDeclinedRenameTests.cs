@@ -219,6 +219,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         public List<ulong> Deleted { get; } = [];
         public ulong? FailNextLookup { get; set; }
         public bool FailDeletes { get; set; }
+        public bool FailNextEdit { get; set; }
         public int FailedDeletes { get; private set; }
         private ulong nextId = 900;
 
@@ -231,7 +232,8 @@ public sealed partial class DiscordMissingActionBehaviorTests
                 case "get_GuildId":
                     return 123UL;
                 case "SendMessageAsync":
-                    var state = new FakeMessageState();
+                    var state = new FakeMessageState { FailNextEdit = FailNextEdit };
+                    FailNextEdit = false;
                     var id = nextId++;
                     Live.Add(id, state);
                     return method.Invoke(CreateFakeMessageChannel(state, 321, id, guildId: 123), args);

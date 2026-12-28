@@ -34,18 +34,76 @@ Discord buttons, pickers and modals carry the same case version. Legacy controls
 cannot mutate a player. Wait for the worker's next successful scan, then reopen
 the current card and any selection dialog. The scan updates legacy or changed
 merge and Temple rename controls in place, or posts a replacement if the message
-is missing. Temple discovery uses the existing six-hour window; existing valid
-pending reviews can still be refreshed after it expires. Expired evidence releases
-only its unconfirmed reservation. A confirmed old/new pair waits for live Temple
-verification without opening a fresh missing case on every routine scan.
+is missing.
+
+## Renames
+
+1. A tracked name leaves a roster. The cached roster read that every scan
+   already uses shows this, so nothing polls Wise Old Man (WOM) for renames.
+2. The worker asks WOM what became of that name: at once, then after about
+   10 minutes, 1 hour, 6 hours and daily, seven times in all. It asks about at
+   most two players per scan, not at all if more than 15 names vanish together,
+   and stops for every request while WOM rate limits.
+3. If WOM has an approved record, the card says so and asks for the Temple
+   update. Otherwise the card is a guess from rank, timing or stats. It says
+   that, and it is replaced when a WOM record arrives.
+4. An admin changes the name on Temple and presses the button. The worker then
+   reads Temple: the new name must be there, the old one gone, and the stats must
+   fit the saved ones. If not, nothing is saved, the reply tags whoever pressed,
+   and the card shows what was wrong. If Temple does not answer, only the
+   person who pressed is told.
+5. The players are merged without a merge card. Rank is not compared or
+   recalculated, and WOM is not changed. If the merge cannot be saved, an
+   ordinary merge card follows.
+
+If WOM has the record, the worker also finishes by itself once Temple is updated.
+A guess always needs the button. When someone confirms a guess, the name change
+is submitted to WOM after the Temple check, with only the two names. This needs
+`WiseOldMan:VerificationCode`, so a development setup never submits.
+
+A finished rename is not suggested in reverse for an hour, because rosters lag.
+A WOM record of the change back is used at once. Declining a WOM record stops
+that record from being suggested again.
+
+### The plugin's Always Included list
+
+Clan players outside the in-game clan are `Member` on WOM and stay there only
+because the people who sync list them in the plugin. When one is renamed, the bot
+posts a card with the new list. It names everyone who has the
+`DiscordBot:WomListRoleId` role right now, with **updated** or **not yet** next to
+each name. Those who still have to do it are notified when the card is posted: Discord
+ignores tags inside a card, so the bot tags them above it and removes that line at
+once. Only they can press
+**I've updated my list**; the admin role is not needed. The card follows the role
+when someone joins or leaves it, and finishes when all of them have pressed.
+Another rename while the card waits replaces it with one newer list that everyone
+has to take. If the role is `0`, unknown or empty, one press by an admin is enough.
+
+If the old name returns and the new one disappears, someone synced with an old
+list. The bot says so and holds back the missing and WOM-only cards for that
+player until the list is right.
+
+### When cards go away
+
+A card that waits for someone stays, and is posted again if it is deleted by hand.
+A finished, declined or replaced card loses its buttons, says what happened, and is
+deleted after the usual delay (`Tracker:DiscordDeleteDelayMinutes`, 5 by default).
+The same goes for a rename card that something else has settled, for the old-list
+warning once WOM is right again, and for the reply to an unfinished Temple update.
+
+### Guesses
+
+Guesses from ranks use a six-hour window; existing valid pending reviews can
+still be refreshed after it expires. Expired evidence releases only its
+unconfirmed reservation.
 
 A WOM-only **Member** is not a rank match. The worker can suggest a Temple
 name change if a single old WOM disappearance and single WOM-only Member
 arrived in the same roster pass, without competing recent evidence. The new
 name must have Temple stats close to the old snapshot, supporting the exact
 old non-default rank. Pets are queried only when needed; no override transfers.
-The suggestion still requires an admin to verify identity and choose Confirm
-or Decline. It does not import a rank or merge players on detection.
+The suggestion still requires an admin to verify identity. It does not import a
+rank or merge players on detection.
 
 A healthy roster pass with the bot configured yields to queued manual requests
 and records a `WOM_MEMBER_RENAME_PROBE` receipt before querying Temple. Each
@@ -56,9 +114,10 @@ no HTTP retries; failed stats never trigger pets. The regular worker charges
 those attempts to its usual pacing before resuming the queue. Pets are skipped
 if a manual request arrives between calls. Discord scans and button validation
 never repeat the probe.
-A competing merge (even a suggestion awaiting its companion row), changed
-identity or new missing episode blocks the handoff for investigation. Posting a
-merge card cannot complete a confirmed handoff in place of live verification.
+A merge suggestion for someone else, a changed identity or a new missing episode
+blocks a guess for investigation. A suggestion for the same two names does not:
+the rename card finishes it. Posting a merge card cannot complete a confirmed
+rename in place of live verification.
 
 ## Recovering review cards
 

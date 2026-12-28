@@ -655,7 +655,11 @@ public sealed partial class DiscordMissingActionBehaviorTests
     public async Task Temple_name_change_honors_the_displayed_evidence_and_cannot_be_consumed_twice(string update)
     {
         await using var db = CreateDbContext();
-        var player = new Player { Username = "Old", CurrentRank = "Lieutenant", Status = PlayerStatus.MISSING_PENDING_REVIEW };
+        var player = new Player
+        {
+            Username = "Old", CurrentRank = "Lieutenant", Status = PlayerStatus.MISSING_PENDING_REVIEW,
+            Snapshots = { new PlayerSnapshot { TotalLevel = 2000, Timestamp = DateTimeOffset.UtcNow } }
+        };
         db.Add(player);
         await db.SaveChangesAsync();
         var missing = new LifecycleEvent
@@ -673,8 +677,8 @@ public sealed partial class DiscordMissingActionBehaviorTests
         var state = new FakeMessageState();
         var channel = CreateFakeMessageChannel(state, 321UL, 900UL);
         var responses = new List<string>();
-        var http = new RecordingHttpClientFactory();
-        await using var provider = BuildProvider(db, new FakeWiseOldManClient());
+        var http = new RecordingHttpClientFactory(["New"]);
+        await using var provider = BuildProvider(db, new FakeWiseOldManClient(), new FixedTempleStats(new(2000, 0, 0, 0)));
         var worker = CreateWorker(provider, http, new DiscordPromotionBotWorkerTestHooks
         {
             ResolveMessageChannelAsync = _ => Task.FromResult<object?>(channel),
@@ -705,7 +709,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         await InvokeHandlerAsync(worker, "ProcessButtonActionAsync", CreateComponent(), button);
         await InvokeHandlerAsync(worker, "ProcessButtonActionAsync", CreateComponent(), button);
         Assert.Equal(changed ? 2 : 1, responses.Count);
-        Assert.All(responses, x => Assert.Equal(ReviewCases.Stale, x));
+        Assert.All(responses, x => Assert.Equal(changed ? ReviewCases.Stale : "This rename review was already handled.", x));
         Assert.Equal(changed ? 0 : 1, await db.LifecycleEvents.CountAsync(x => x.EventType == TempleNameChangeReviewEventTypes.ActionApplied));
         Assert.Equal(changed ? "OPEN" : "DONE", missing.Status);
         if (update == "partial-merge")
@@ -716,7 +720,9 @@ public sealed partial class DiscordMissingActionBehaviorTests
             Assert.Equal("OPEN", wom.Status);
             Assert.Equal("OPEN", missing.Status);
         }
-        Assert.Equal(0, http.RequestCount);
+        // Only a press on current evidence reads Temple, and only once.
+        Assert.Equal(changed ? 0 : 1, http.RequestCount);
+        Assert.Equal(changed ? "Old" : "New", player.Username);
     }
 
     [Theory]
@@ -861,7 +867,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         var channel = CreateFakeMessageChannel(state, 321UL, 900UL);
         var responses = new List<string>();
         await using var provider = BuildProvider(db, new FakeWiseOldManClient());
-        var worker = CreateWorker(provider, new RecordingHttpClientFactory(), new DiscordPromotionBotWorkerTestHooks
+        var worker = CreateWorker(provider, new RecordingHttpClientFactory(["Old"]), new DiscordPromotionBotWorkerTestHooks
         {
             ResolveMessageChannelAsync = _ => Task.FromResult<object?>(channel),
             RespondToComponentAsync = (_, text, _) => { responses.Add(text); return Task.CompletedTask; },
@@ -874,11 +880,16 @@ public sealed partial class DiscordMissingActionBehaviorTests
         {
             if (scenario == "closed-reserved") Assert.Equal("DONE", Assert.Single(requirements).Status);
             else Assert.Empty(requirements);
-            Assert.Equal(0, state.ModifyCalls + state.SendCalls);
+            Assert.Equal(0, state.SendCalls);
             Assert.Equal("OPEN", missing.Status);
+            // A closed review must not leave a card with working buttons behind.
+            var leftBehind = scenario == "closed-reserved" ? 1 : 0;
+            Assert.Equal(leftBehind, state.ModifyCalls);
+            if (leftBehind == 1) Assert.Empty(ReadMessageButtons(state.Message!));
+            Assert.Equal(leftBehind, await db.LifecycleEvents.CountAsync(x => x.EventType == "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED"));
             var cases = await ReviewCases.ReadAsync(db, default);
             Assert.False(cases.IsControlled(cases.Get(old.Id)!.Player));
-            Assert.False(await db.LifecycleEvents.AnyAsync(x => x.EventType == TempleNameChangeReviewEventTypes.SuppressedCard));
+            Assert.Equal(leftBehind, await db.LifecycleEvents.CountAsync(x => x.EventType == TempleNameChangeReviewEventTypes.SuppressedCard));
             return;
         }
 
@@ -896,13 +907,19 @@ public sealed partial class DiscordMissingActionBehaviorTests
         Assert.Equal(ReviewCases.Stale, Assert.Single(responses));
         Assert.Equal("OPEN", wom.Status);
         await InvokeHandlerAsync(worker, "ProcessButtonActionAsync", CreateComponent(), button);
-        Assert.Equal("DONE", wom.Status);
-        Assert.Equal("DONE", missing.Status);
-        Assert.Equal("OPEN", open.Status);
-        Assert.Contains("ConfirmedAt", open.MetadataJson);
+        // Temple still has the old name, so the press settles nothing.
+        Assert.StartsWith("<@77> Temple still shows `Old`", responses[1]);
+        Assert.Equal(("OPEN", removed ? "DONE" : "OPEN", "OPEN"), (wom.Status, missing.Status, open.Status));
+        Assert.DoesNotContain("ConfirmedAt", open.MetadataJson);
         Assert.Equal(PlayerStatus.ACTIVE, anchor.Status);
 
         if (!aged) return;
+        // Reviews confirmed before Temple was checked first are still waiting.
+        var legacy = System.Text.Json.Nodes.JsonNode.Parse(open.MetadataJson)!;
+        legacy["ConfirmedAt"] = now;
+        open.MetadataJson = legacy.ToJsonString();
+        wom.Status = missing.Status = "DONE";
+        await db.SaveChangesAsync();
         // A normal self-heal and a routine sync may both run while a human
         // changes Temple. Neither should manufacture a new missing episode.
         await InvokePrivateAsync(worker, "PostTempleMissingActionMessages", CancellationToken.None);
@@ -1497,11 +1514,12 @@ public sealed partial class DiscordMissingActionBehaviorTests
             hooks);
     }
 
-    private static ServiceProvider BuildProvider(TrackerDbContext db, IWiseOldManClient wiseOldManClient)
+    private static ServiceProvider BuildProvider(TrackerDbContext db, IWiseOldManClient wiseOldManClient, ITempleProbeClient? temple = null)
     {
         return new ServiceCollection()
             .AddSingleton(db)
             .AddSingleton(wiseOldManClient)
+            .AddSingleton(temple ?? new FixedTempleStats(null))
             .AddScoped<IMergeReviewService, MergeReviewService>()
             .BuildServiceProvider();
     }
@@ -1651,7 +1669,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
 
     private static object? ReadOptionalValue(object? optional)
     {
-        if (optional is null) return null;
+        if (optional is null || optional.GetType().GetProperty("IsSpecified")?.GetValue(optional) is false) return null;
         try
         {
             return optional.GetType().GetProperty("Value")?.GetValue(optional);
@@ -1662,7 +1680,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         }
     }
 
-    private static object CreateComponent(ulong messageId = 900UL, Discord.Embed? sourceEmbed = null)
+    private static object CreateComponent(ulong messageId = 900UL, Discord.Embed? sourceEmbed = null, ulong userId = 77UL)
     {
         var userType = Type.GetType("Discord.WebSocket.SocketGlobalUser, Discord.Net.WebSocket")!;
         var messageType = Type.GetType("Discord.WebSocket.SocketUserMessage, Discord.Net.WebSocket")!;
@@ -1670,7 +1688,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
         var channelType = Type.GetType("Discord.WebSocket.ISocketMessageChannel, Discord.Net.WebSocket")!;
         var user = RuntimeHelpers.GetUninitializedObject(userType);
         SetField(user, "<Username>k__BackingField", "tester");
-        SetField(user, "<Id>k__BackingField", 77UL);
+        SetField(user, "<Id>k__BackingField", userId);
 
         var channel = DispatchProxy.Create(channelType, typeof(SocketMessageChannelProxy));
         var message = RuntimeHelpers.GetUninitializedObject(messageType);
@@ -1744,6 +1762,9 @@ public sealed partial class DiscordMissingActionBehaviorTests
 
     private sealed class FakeMessageState
     {
+        public string? SentText { get; set; }
+        public string? Content { get; set; }
+        public bool FailNextEdit { get; set; }
         public object? Channel { get; set; }
         public object? Message { get; set; }
         public object? ComponentCollection { get; set; }
@@ -1780,6 +1801,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
             if (targetMethod.Name == "SendMessageAsync")
             {
                 State.SendCalls++;
+                State.SentText = State.Content = args?[0] as string;
                 if (args is { Length: > 2 } && args[2] is Discord.Embed embed)
                 {
                     State.SentEmbed = embed;
@@ -1829,11 +1851,17 @@ public sealed partial class DiscordMissingActionBehaviorTests
             if (targetMethod.Name == "ModifyAsync")
             {
                 State.ModifyCalls++;
+                if (State.FailNextEdit)
+                {
+                    State.FailNextEdit = false;
+                    return Task.FromException(new HttpRequestException("Temporary Discord edit failure"));
+                }
                 if (args is { Length: > 0 } && args[0] is Delegate callback)
                 {
                     var propertiesType = Type.GetType("Discord.MessageProperties, Discord.Net.Core")!;
                     var properties = Activator.CreateInstance(propertiesType)!;
                     callback.DynamicInvoke(properties);
+                    if (properties is Discord.MessageProperties { Content.IsSpecified: true } text) State.Content = text.Content.Value;
                     if (properties is Discord.MessageProperties { Embed.IsSpecified: true } changed)
                         State.ModifiedEmbed = changed.Embed.Value;
                     var optionalComponents = propertiesType.GetProperty("Components")!.GetValue(properties);
@@ -2003,6 +2031,18 @@ public sealed partial class DiscordMissingActionBehaviorTests
             return Task.FromResult<PlayerStatsDto?>(null);
         }
         public Task<int?> GetPetsAsync(string username, CancellationToken ct) => throw new NotSupportedException();
+    }
+
+    private sealed class FixedTempleStats(PlayerStatsDto? stats) : ITempleProbeClient
+    {
+        public PlayerStatsDto? Stats { get; set; } = stats;
+        public int Reads { get; private set; }
+        public Task<PlayerStatsDto?> GetPlayerStatsOnceAsync(string username, CancellationToken ct)
+        {
+            Reads++;
+            return Task.FromResult(Stats);
+        }
+        public Task<int?> GetPetsOnceAsync(string username, CancellationToken ct) => throw new NotSupportedException();
     }
 
     private sealed class RecordingHttpClientFactory : IHttpClientFactory

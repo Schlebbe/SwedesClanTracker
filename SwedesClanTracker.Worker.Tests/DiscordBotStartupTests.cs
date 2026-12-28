@@ -98,7 +98,7 @@ public sealed class DiscordBotStartupTests
     public void Channel_only_production_supports_explicit_opt_outs()
     {
         var settings = Profile("DiscordBot");
-        foreach (var field in new[] { "AdminRoleId", "GuildId", "PetHiscoresChannelId" })
+        foreach (var field in new[] { "AdminRoleId", "GuildId", "PetHiscoresChannelId", "WomListRoleId" })
             settings[$"DiscordBot:{field}"] = "0";
 
         var config = new ConfigurationBuilder().AddInMemoryCollection(settings).Build();
@@ -118,6 +118,7 @@ public sealed class DiscordBotStartupTests
     [InlineData("GuildId", "invalid")]
     [InlineData("AdminRoleId", "-1")]
     [InlineData("PetHiscoresChannelId", "CHANGE_ME")]
+    [InlineData("WomListRoleId", "CHANGE_ME")]
     public void Invalid_settings_give_actionable_diagnostics_without_values(string field, string value)
     {
         var settings = Profile("DiscordBot");

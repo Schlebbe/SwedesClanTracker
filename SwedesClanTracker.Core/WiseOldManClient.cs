@@ -102,7 +102,7 @@ public sealed class WiseOldManRateLimitException : Exception
     public DateTimeOffset RetryAfterUtc { get; }
 }
 
-public class WiseOldManClient(HttpClient httpClient, IConfiguration configuration) : IWiseOldManClient
+public class WiseOldManClient(HttpClient httpClient, IConfiguration configuration) : IWiseOldManClient, IWomNameChangeClient
 {
     private enum RosterRead { Passive, Reconciliation, Fresh }
 
@@ -463,6 +463,83 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
         finally
         {
             CacheLock.Release();
+        }
+    }
+
+    public async Task<IReadOnlyList<WomNameChange>> FindNameChangesAsync(string username, CancellationToken ct)
+    {
+        var name = UsernameRules.WomRoleKey(username);
+        if (name.Length == 0) return [];
+        using var request = new HttpRequestMessage(HttpMethod.Get,
+            $"https://api.wiseoldman.net/v2/names?username={Uri.EscapeDataString(name)}&limit=50");
+        using var response = await SendNameRequestAsync(request, ct);
+        response.EnsureSuccessStatusCode();
+        try
+        {
+            var rows = System.Text.Json.JsonSerializer.Deserialize<List<WomNameChange?>>(
+                await response.Content.ReadAsStringAsync(ct), NameChangeJson);
+            // An unreadable answer must never pass for "WOM has no record".
+            if (rows is null || rows.Any(x => x is null || x.Id <= 0 || string.IsNullOrWhiteSpace(x.OldName) ||
+                    string.IsNullOrWhiteSpace(x.NewName) || string.IsNullOrWhiteSpace(x.Status)))
+                throw new HttpRequestException("Wise Old Man returned an invalid name change list.");
+            return rows!;
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            throw new HttpRequestException("Wise Old Man returned an invalid name change list.");
+        }
+    }
+
+    // WOM reviews the submission itself. Sending one twice is refused as a duplicate.
+    public async Task<WomNameChangeSubmission> SubmitNameChangeAsync(string oldName, string newName, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, "https://api.wiseoldman.net/v2/names")
+        {
+            Content = new StringContent(JsonUtil.Serialize(new { oldName, newName }), System.Text.Encoding.UTF8, "application/json")
+        };
+        using var response = await SendNameRequestAsync(request, ct);
+        var details = $"HTTP {(int)response.StatusCode}: {Truncate(await response.Content.ReadAsStringAsync(ct), 300)}";
+        return new(response.IsSuccessStatusCode,
+            response.IsSuccessStatusCode || response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.NotFound, details);
+    }
+
+    private static readonly System.Text.Json.JsonSerializerOptions NameChangeJson = new(System.Text.Json.JsonSerializerDefaults.Web);
+
+    // One attempt, and no request at all while WOM has asked us to wait. The limit
+    // counts all our calls, so this shares its cooldown with the roster reads.
+    private async Task<HttpResponseMessage> SendNameRequestAsync(HttpRequestMessage request, CancellationToken ct)
+    {
+        var groupId = configuration.GetValue<int?>("WiseOldMan:GroupId") ?? 0;
+        await CacheLock.WaitAsync(ct);
+        try
+        {
+            if (_retryGroupId == groupId && DateTimeOffset.UtcNow < _retryNotBeforeUtc)
+                throw new WiseOldManRateLimitException(_retryNotBeforeUtc,
+                    $"Wise Old Man fetch is cooling down until {_retryNotBeforeUtc:O}.");
+        }
+        finally
+        {
+            CacheLock.Release();
+        }
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+        var response = await httpClient.SendAsync(request, timeout.Token);
+        if (response.StatusCode != HttpStatusCode.TooManyRequests) return response;
+
+        using (response)
+        {
+            await CacheLock.WaitAsync(ct);
+            try
+            {
+                var receivedAt = DateTimeOffset.UtcNow;
+                var retryAt = RegisterFetchFailure(groupId, receivedAt, GetRetryAfter(response, receivedAt));
+                throw new WiseOldManRateLimitException(retryAt, $"Wise Old Man rate limited a name lookup until {retryAt:O}.");
+            }
+            finally
+            {
+                CacheLock.Release();
+            }
         }
     }
 

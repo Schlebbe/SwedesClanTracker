@@ -30,6 +30,7 @@ try {
         'DiscordBot__ChannelId'
         'DiscordBot__AdminRoleId'
         'DiscordBot__PetHiscoresChannelId'
+        'DiscordBot__WomListRoleId'
     )
     $probe = @'
 BEGIN {

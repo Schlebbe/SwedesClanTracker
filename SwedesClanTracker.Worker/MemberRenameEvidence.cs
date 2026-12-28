@@ -29,7 +29,7 @@ internal static class MemberRenameEvidence
         // and unsuccessful matches. Don't lock a player during provider I/O.
         await using (var tx = await ReviewCases.LockAsync(db, ct, pair.PreviousPlayerId))
         {
-            await LockWomOnlyAsync(db, pair.WomOnlyEventId, ct);
+            await LockWomOnlyAsync(db, pair.WomOnlyEventId!.Value, ct);
             if ((await ObserveAsync(db, ct))?.Version != initial.Version ||
                 await ReceiptAsync(db, initial, ct) is not null || queue.HasPriorityRequests) return 0;
             db.LifecycleEvents.Add(receipt);
@@ -106,7 +106,7 @@ internal static class MemberRenameEvidence
         var rows = await db.LifecycleEvents.AsNoTracking().Where(e => e.EventType == ProbeEvent &&
             e.CreatedAt >= observation.CreatedAt).ToListAsync(ct);
         return rows.FirstOrDefault(e => LifecycleMetadataMatcher.HasIntProperty(e.MetadataJson,
-            "WomOnlyEventId", observation.Pair.WomOnlyEventId));
+            "WomOnlyEventId", observation.Pair.WomOnlyEventId!.Value));
     }
 
     public static async Task LockWomOnlyAsync(TrackerDbContext db, int id, CancellationToken ct)
