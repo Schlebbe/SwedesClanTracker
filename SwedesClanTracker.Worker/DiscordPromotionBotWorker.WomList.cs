@@ -119,17 +119,28 @@ public partial class DiscordPromotionBotWorker
                 Save(row, card with { ClosedText = "Fixed: Wise Old Man has the right name again." });
 
         var unposted = changed.Where(x => !cards.Any(card => card.Card.Kind == ListChanged && card.Card.Has(x.Previous, x.New))).ToList();
-        if (unposted.Count > 0)
+        var added = unposted.Select(x => new WomListChange(x.Previous, x.New));
+        // WOM's roster can show a new name before the rename itself is known. Whoever
+        // took that list has this name too, so nobody has to do it again.
+        var newest = cards.LastOrDefault(x => x.Card.Kind == ListChanged);
+        if (unposted.Count > 0 && newest.Card is not null &&
+            newest.Card.Names.ToHashSet(StringComparer.OrdinalIgnoreCase).SetEquals(names))
+        {
+            Save(newest.Row, newest.Card with { Changes = [.. newest.Card.Changes, .. added] });
+        }
+        else if (unposted.Count > 0)
         {
             // One card to act on at a time. A newer list replaces the one still waiting,
             // and everybody has to take it, also those who had updated to the old one.
             var waiting = cards.Where(x => x.Row.Status == "OPEN" && x.Card is { Kind: ListChanged, ClosedText: null }).ToList();
-            var changes = waiting.SelectMany(x => x.Card.Changes).Concat(unposted.Select(x => new WomListChange(x.Previous, x.New))).ToArray();
+            var changes = waiting.SelectMany(x => x.Card.Changes).Concat(added).ToArray();
             foreach (var (row, card) in waiting) Save(row, card with { ClosedText = "Replaced by a newer list." });
             Add(unposted[^1].PlayerId, new WomListCard(ListChanged, changes, names));
         }
-        foreach (var pair in stale.Where(x => !Warned(x)))
-            Add(pair.PlayerId, new WomListCard(ListStale, [new(pair.Previous, Current(pair))], names));
+        // One sync can bring back several old names. That is still one thing to fix.
+        var unwarned = stale.Where(x => !Warned(x)).ToList();
+        if (unwarned.Count > 0)
+            Add(unwarned[0].PlayerId, new WomListCard(ListStale, [.. unwarned.Select(x => new WomListChange(x.Previous, Current(x)))], names));
         await db.SaveChangesAsync(ct);
 
         void Add(int playerId, WomListCard card) => db.LifecycleEvents.Add(new LifecycleEvent
@@ -280,9 +291,10 @@ public partial class DiscordPromotionBotWorker
         var builder = new EmbedBuilder();
         if (card.Kind == ListStale)
         {
-            var change = card.Changes[0];
+            var returned = string.Join("\n", card.Changes.Select(x =>
+                $"`{x.Previous}` is back on Wise Old Man and `{x.New}` is gone. They are the same player."));
             builder.WithTitle("Someone synced with an old list").WithColor(new Color(239, 68, 68)).WithDescription(
-                $"`{change.Previous}` is back on Wise Old Man and `{change.New}` is gone. They are the same player.\n\n" +
+                $"{returned}\n\n" +
                 $"Replace the **Always Included** list in the Wise Old Man plugin with the one below, then sync again.\n{list}\n" +
                 "This message goes away by itself when Wise Old Man is right again." +
                 (card.People.Count == 0 ? "" : "\n\n" + string.Join(' ', card.People.OrderBy(x => x.Value, StringComparer.OrdinalIgnoreCase).Select(x => $"<@{x.Key}>"))));

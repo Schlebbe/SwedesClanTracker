@@ -22,7 +22,7 @@ public partial class DiscordPromotionBotWorker
         [TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(10), TimeSpan.FromHours(1), TimeSpan.FromHours(6)];
     private readonly ConcurrentDictionary<string, DateTimeOffset> _renameNotBefore = new(StringComparer.Ordinal);
 
-    private enum TempleRenameState { Updated, NotUpdated, StatsDiffer, Unavailable }
+    private enum TempleRenameState { Updated, NotUpdated, NameTaken, StatsDiffer, Unavailable }
 
     private sealed record TempleRenameCheck(TempleRenameState State, string Text, TempleRosterLookupResult Roster);
 
@@ -147,6 +147,8 @@ public partial class DiscordPromotionBotWorker
         var unavailable = Result(TempleRenameState.Unavailable,
             "Temple didn't answer, so nothing was checked or saved. Try again in a minute.");
         if (!roster.Succeeded) return unavailable;
+        if (await NewNameIsAnotherPlayerAsync(db, pair, ct))
+            return Result(TempleRenameState.NameTaken, NameTakenText(pair));
 
         var hasPrevious = WomNameChanges.FindName(roster.Usernames, previous) is not null;
         var onTemple = WomNameChanges.FindName(roster.Usernames, next);
@@ -184,6 +186,26 @@ public partial class DiscordPromotionBotWorker
             : Result(TempleRenameState.StatsDiffer, $"The stats don't fit the same player, so nothing was merged. " +
                 $"`{previous}` had total level {saved.TotalLevel}, {saved.Ehp:0} EHP and {saved.Ehb:0} EHB. " +
                 $"`{next}` has {stats.TotalLevel}, {stats.Ehp:0} EHP and {stats.Ehb:0} EHB.");
+    }
+
+    private static string NameTakenText(TempleNameChangeDetection pair) =>
+        $"`{pair.NewUsername}` is still another player in the tracker, who has probably changed name too. " +
+        $"Update that player's name on Temple first, and then `{pair.PreviousUsername}`.";
+
+    // One clan player can take the name another one just left. Merging then would
+    // delete the player who had it. A row for the new name is only this same player
+    // if it appeared once the old name was gone.
+    private static async Task<bool> NewNameIsAnotherPlayerAsync(TrackerDbContext db, TempleNameChangeDetection pair, CancellationToken ct)
+    {
+        var players = await db.Players.AsNoTracking()
+            .Where(x => x.Id != pair.PreviousPlayerId && x.Status != PlayerStatus.REMOVED_CONFIRMED)
+            .Select(x => new { x.Id, x.Username }).ToListAsync(ct);
+        if (players.FirstOrDefault(x => WomNameChanges.SameName(x.Username, pair.NewUsername)) is not { } owner) return false;
+
+        var missingAt = (await WomRenameLookup.LatestAsync(db, pair.PreviousPlayerId, pair.PreviousUsername, ct))?.MissingAt;
+        if (missingAt is null) return false;
+        var known = missingAt.Value.AddHours(-1);
+        return await db.PlayerSnapshots.AsNoTracking().AnyAsync(x => x.PlayerId == owner.Id && x.Timestamp < known, ct);
     }
 
     // Record a decision for the exact pair that was shown. A confirmation must
@@ -269,6 +291,13 @@ public partial class DiscordPromotionBotWorker
         TempleRosterLookupResult temple, CancellationToken ct)
     {
         var pair = pending.Detection;
+        if (pair.WomNameChangeId.HasValue && !MetadataStringEquals(pending.Required.MetadataJson, "LastCheck", NameTakenText(pair)) &&
+            await NewNameIsAnotherPlayerAsync(db, pair, ct))
+        {
+            // Say so before anyone follows the steps on the card in the wrong order.
+            await SaveRenameCheckAsync(db, pending.Required.Id, NameTakenText(pair), ct);
+            return false;
+        }
         if (!pair.WomNameChangeId.HasValue || !temple.Succeeded || WomNameChanges.FindName(temple.Usernames, pair.NewUsername) is null ||
             WomNameChanges.FindName(temple.Usernames, pair.PreviousUsername) is not null) return false;
         var key = $"check:{pending.Required.Id}";

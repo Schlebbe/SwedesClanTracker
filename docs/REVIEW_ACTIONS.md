@@ -56,6 +56,9 @@ is missing.
    fit the saved ones. If not, nothing is saved, the reply tags whoever pressed,
    and the card shows what was wrong. If Temple does not answer, only the
    person who pressed is told.
+   Nothing is merged while the new name still belongs to another player the tracker
+   already knew. That player has probably changed name too, and the card says to
+   finish theirs first.
 5. The players are merged without a merge card. Rank is not compared or
    recalculated, and WOM is not changed. If the merge cannot be saved, an
    ordinary merge card follows.
@@ -81,10 +84,12 @@ once. Only they can press
 **I've updated my list**; the admin role is not needed. The card follows the role
 when someone joins or leaves it, and finishes when all of them have pressed.
 Another rename while the card waits replaces it with one newer list that everyone
-has to take. If the role is `0`, unknown or empty, one press by an admin is enough.
+has to take. If that newer list is the same, because WOM's roster showed the name
+before the rename was known, the rename is only added to the card and every press
+still counts. If the role is `0`, unknown or empty, one press by an admin is enough.
 
 If the old name returns and the new one disappears, someone synced with an old
-list. The bot says so and holds back the missing and WOM-only cards for that
+list. The bot says so, in one warning for all the names that sync brought back, and holds back the missing and WOM-only cards for that
 player until the list is right.
 
 ### When cards go away

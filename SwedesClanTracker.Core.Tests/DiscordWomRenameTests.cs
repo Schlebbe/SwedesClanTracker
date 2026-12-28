@@ -75,6 +75,23 @@ public sealed partial class DiscordMissingActionBehaviorTests
 
         public TrackerDbContext Db() => new(options);
 
+        // Same rank and same stats as the first player, so only the names tell them apart.
+        public async Task<int> AddPlayerAsync(string username, string womRole)
+        {
+            var player = new Player
+            {
+                Username = username, CurrentRank = "Colonel", EligibleRank = "Brassican", Status = PlayerStatus.ACTIVE,
+                LastSynced = DateTimeOffset.UtcNow.AddHours(-3),
+                Snapshots = { new PlayerSnapshot { TotalLevel = 2099, Ehp = 600, Ehb = 500, Collections = 700, Timestamp = DateTimeOffset.UtcNow.AddHours(-3) } }
+            };
+            await using var db = Db();
+            db.Add(player);
+            await db.SaveChangesAsync();
+            Temple.Add(username);
+            Wom.Roles[username] = womRole;
+            return player.Id;
+        }
+
         public async Task<List<LifecycleEvent>> EventsAsync(string type)
         {
             await using var db = Db();
@@ -807,6 +824,184 @@ public sealed partial class DiscordMissingActionBehaviorTests
         var warning = scene.Card(StaleTitle).State.Description;
         Assert.Contains("```\nAcrophy\n```", warning);
         Assert.Contains("```\nAcrophy\n```", scene.Card(ListTitle).State.Description);
+    }
+
+    private static (ulong Id, FakeMessageState State) RenameCard(RenameScene scene, string previous, string next) =>
+        Assert.Single(scene.Channel.Live.Where(x => x.Value.SentEmbed?.Title == KnownTitle &&
+            x.Value.Description.Contains($"`{previous}` is now `{next}`")).Select(x => (x.Key, x.Value)));
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Two_outside_players_renaming_together_stay_apart(bool pressed)
+    {
+        await using var scene = await RenameScene.CreateAsync(role: 555, womRole: "member");
+        var second = await scene.AddPlayerAsync("Zaxxs", "member");
+        scene.RenameOnWom("Alkolistt", "Acrophy");
+        scene.RenameOnWom("Zaxxs", "Bzaxx");
+        scene.Names.Record("Zaxxs", "Bzaxx", player: 2);
+        scene.Names.Record("Alkolistt", "Acrophy");
+        await scene.TickAsync();
+        await scene.TickAsync();
+
+        var (one, two) = (RenameCard(scene, "Alkolistt", "Acrophy"), RenameCard(scene, "Zaxxs", "Bzaxx"));
+        var list = scene.Card(ListTitle);
+        Assert.Contains("`Alkolistt` is now called `Acrophy`", list.State.Description);
+        Assert.Contains("`Zaxxs` is now called `Bzaxx`", list.State.Description);
+        Assert.Contains("```\nAcrophy, Bzaxx\n```", list.State.Description);
+        Assert.Equal(3, scene.Channel.Live.Count);
+
+        // Temple is only updated for the second one, and the first button is pressed.
+        scene.RenameOnTemple("Zaxxs", "Bzaxx");
+        await scene.PressAsync(one);
+        Assert.Contains("Temple still shows `Alkolistt`", Assert.Single(scene.Replies).Text);
+        if (pressed) await scene.PressAsync(two);
+        for (var i = 0; i < 3; i++) await scene.TickAsync();
+        var players = await scene.PlayersAsync();
+        Assert.Equal(("Alkolistt", PlayerStatus.MISSING_PENDING_REVIEW), (players.Single(x => x.Id == scene.PlayerId).Username, players.Single(x => x.Id == scene.PlayerId).Status));
+        Assert.Equal(("Bzaxx", PlayerStatus.ACTIVE), (players.Single(x => x.Id == second).Username, players.Single(x => x.Id == second).Status));
+
+        scene.RenameOnTemple("Alkolistt", "Acrophy");
+        if (pressed) await scene.PressAsync(one);
+        for (var i = 0; i < 3; i++) await scene.TickAsync();
+        players = await scene.PlayersAsync();
+        Assert.Equal(["Anchor", "Acrophy", "Bzaxx"], players.Select(x => x.Username));
+        Assert.All(players, x => Assert.Equal(PlayerStatus.ACTIVE, x.Status));
+        Assert.Empty(await scene.EventsAsync("MERGE_DISCORD_POSTED"));
+
+        foreach (var user in new ulong[] { 77, 78, 79 }) await scene.PressListAsync(list, user);
+        await scene.TickAsync();
+        await scene.CleanUpAsync();
+        Assert.DoesNotContain(scene.Channel.Live.Values, x => x.SentEmbed!.Title == ListTitle);
+        Assert.Single(await scene.EventsAsync("WOM_LIST_UPDATE_DISCORD_POSTED"));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public async Task List_that_already_had_the_second_rename_is_not_asked_for_again(int pressedFirst)
+    {
+        // Both new names are on Wise Old Man, but it records the second rename a bit later.
+        await using var scene = await RenameScene.CreateAsync(role: 555, womRole: "member");
+        await scene.AddPlayerAsync("Zaxxs", "member");
+        scene.RenameOnWom("Alkolistt", "Acrophy");
+        scene.RenameOnWom("Zaxxs", "Bzaxx");
+        scene.Names.Record("Alkolistt", "Acrophy");
+        await scene.TickAsync();
+        var list = scene.Card(ListTitle);
+        Assert.Contains("```\nAcrophy, Bzaxx\n```", list.State.Description);
+        foreach (var user in new ulong[] { 77, 78, 79 }.Take(pressedFirst)) await scene.PressListAsync(list, user);
+
+        scene.Names.Record("Zaxxs", "Bzaxx", player: 2);
+        await scene.DueAsync("WOM_NAME_CHANGE_LOOKUP");
+        for (var i = 0; i < 3; i++) await scene.TickAsync();
+        RenameCard(scene, "Zaxxs", "Bzaxx");
+        Assert.Single(await scene.EventsAsync("WOM_LIST_UPDATE_DISCORD_POSTED"));
+        if (pressedFirst == 3) return;
+        Assert.Equal(list.Id, scene.Card(ListTitle).Id);
+        Assert.Contains("`Zaxxs` is now called `Bzaxx`", list.State.ModifiedEmbed!.Description);
+        Assert.StartsWith("Updated (1 of 3)", Status(list.State));
+    }
+
+    [Fact]
+    public async Task Old_list_with_two_old_names_gives_one_warning()
+    {
+        await using var scene = await RenameScene.CreateAsync(role: 555, womRole: "member");
+        await scene.AddPlayerAsync("Zaxxs", "member");
+        scene.RenameOnWom("Alkolistt", "Acrophy");
+        scene.RenameOnWom("Zaxxs", "Bzaxx");
+        scene.Names.Record("Alkolistt", "Acrophy");
+        scene.Names.Record("Zaxxs", "Bzaxx", player: 2);
+        await scene.TickAsync();
+        scene.RenameOnTemple("Alkolistt", "Acrophy");
+        scene.RenameOnTemple("Zaxxs", "Bzaxx");
+        for (var i = 0; i < 2; i++) await scene.TickAsync();
+
+        scene.RenameOnWom("Acrophy", "Alkolistt");
+        scene.RenameOnWom("Bzaxx", "Zaxxs");
+        for (var i = 0; i < 3; i++) await scene.TickAsync();
+        var warning = scene.Card(StaleTitle);
+        Assert.Contains("`Alkolistt` is back on Wise Old Man and `Acrophy` is gone", warning.State.Description);
+        Assert.Contains("`Zaxxs` is back on Wise Old Man and `Bzaxx` is gone", warning.State.Description);
+        Assert.Contains("```\nAcrophy, Bzaxx\n```", warning.State.Description);
+
+        // It stays until both are right.
+        scene.RenameOnWom("Alkolistt", "Acrophy");
+        await scene.TickAsync();
+        Assert.True(scene.Card(StaleTitle).Id == warning.Id);
+        scene.RenameOnWom("Zaxxs", "Bzaxx");
+        await scene.TickAsync();
+        Assert.StartsWith("Fixed", warning.State.ModifiedEmbed!.Footer!.Value.Text);
+        Assert.Equal(["Anchor", "Acrophy", "Bzaxx"], (await scene.PlayersAsync()).Select(x => x.Username));
+    }
+
+    [Theory]
+    [InlineData("member", false)]
+    [InlineData("member", true)]
+    [InlineData("Colonel", false)]
+    [InlineData("Colonel", true)]
+    public async Task Two_renames_are_never_guessed_crosswise(string role, bool womKnowsOne)
+    {
+        await using var scene = await RenameScene.CreateAsync(womRole: role);
+        await scene.AddPlayerAsync("Zaxxs", role);
+        scene.RenameOnWom("Alkolistt", "Acrophy");
+        scene.RenameOnWom("Zaxxs", "Bzaxx");
+        if (womKnowsOne) scene.Names.Record("Alkolistt", "Acrophy");
+        for (var i = 0; i < 4; i++)
+        {
+            await scene.TickAsync();
+            await scene.DueAsync("WOM_NAME_CHANGE_LOOKUP");
+        }
+        foreach (var text in scene.Channel.Live.Values.Select(x => x.Description))
+        {
+            Assert.DoesNotContain("`Alkolistt` is now `Bzaxx`", text);
+            Assert.DoesNotContain("`Zaxxs` is now `Acrophy`", text);
+        }
+        Assert.Equal(womKnowsOne, scene.Has(KnownTitle));
+        if (!womKnowsOne) Assert.False(scene.Has(GuessTitle));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Player_whose_name_a_clanmate_takes_is_never_merged_away(bool templeInOrder)
+    {
+        // The first one changed name twice, which frees the first name, and the second one takes it.
+        await using var scene = await RenameScene.CreateAsync(role: 555, womRole: "member");
+        var second = await scene.AddPlayerAsync("Zaxxs", "member");
+        scene.RenameOnWom("Alkolistt", "Third");
+        scene.RenameOnWom("Zaxxs", "Alkolistt");
+        scene.Names.Record("Alkolistt", "Middle", hoursAgo: 4);
+        scene.Names.Record("Middle", "Third", hoursAgo: 3);
+        scene.Names.Record("Zaxxs", "Alkolistt", hoursAgo: 2, player: 2);
+        for (var i = 0; i < 3; i++) await scene.TickAsync();
+        var card = RenameCard(scene, "Zaxxs", "Alkolistt");
+        const string First = "Update that player's name on Temple first";
+        Assert.Contains(card.State.ModifiedEmbed!.Fields, x => x.Name == "Last check" && x.Value.Contains(First));
+
+        if (!templeInOrder)
+        {
+            scene.Temple.Remove("Zaxxs"); // Temple already has the new name, so they just remove the old one.
+            await scene.PressAsync(card);
+            Assert.Contains(First, Assert.Single(scene.Replies).Text);
+            for (var i = 0; i < 3; i++) await scene.TickAsync();
+            Assert.Equal(["Anchor", "Alkolistt", "Zaxxs"], (await scene.PlayersAsync()).Select(x => x.Username));
+        }
+        scene.RenameOnTemple("Alkolistt", "Third");
+        for (var i = 0; i < 3; i++) await scene.TickAsync();
+        Assert.Equal("Third", (await scene.PlayersAsync()).Single(x => x.Id == scene.PlayerId).Username);
+        // The name is free now, so no card says to wait any longer.
+        Assert.DoesNotContain(scene.Channel.Live.Values, x => (x.ModifiedEmbed ?? x.SentEmbed) is { Footer: null } embed &&
+            embed.Fields.Any(field => field.Value.Contains(First)));
+        scene.RenameOnTemple("Zaxxs", "Alkolistt");
+        for (var i = 0; i < 4; i++) await scene.TickAsync();
+
+        var players = await scene.PlayersAsync();
+        Assert.Equal([(scene.PlayerId, "Third"), (second, "Alkolistt")], players.Skip(1).Select(x => (x.Id, x.Username)));
+        Assert.All(players, x => Assert.Equal(PlayerStatus.ACTIVE, x.Status));
+        Assert.DoesNotContain(await scene.EventsAsync(TempleNameChangeReviewEventTypes.Required), x => x.Status == "OPEN");
+        Assert.Contains("```\nAlkolistt, Third\n```", scene.Card(ListTitle).State.Description);
+        Assert.False(scene.Has(StaleTitle));
     }
 
     private static async Task<RenameScene> CreateListSceneAsync(ulong role = 555)
