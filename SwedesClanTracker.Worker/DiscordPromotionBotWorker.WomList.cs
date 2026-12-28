@@ -30,6 +30,8 @@ public partial class DiscordPromotionBotWorker
     {
         // Players who left while the list was being taken. They are not in Names.
         public WomListChange[] Left { get; init; } = [];
+        // Outside players who are new on the list.
+        public string[] Joined { get; init; } = [];
         public Dictionary<ulong, string> People { get; init; } = [];
         public Dictionary<ulong, DateTimeOffset> Updated { get; init; } = [];
         // Set when nobody has to act on this card any more.
@@ -89,6 +91,7 @@ public partial class DiscordPromotionBotWorker
         var cards = (await db.LifecycleEvents.Where(x => x.EventType == WomListPostedEventType &&
                 (x.CreatedAt >= since || x.Status == "OPEN")).OrderBy(x => x.Id).ToListAsync(ct))
             .Select(x => (Row: x, Card: ReadWomListCard(x)!)).Where(x => x.Card is not null).ToList();
+
         // Follow later renames, so that nobody is told to use a name that is gone too.
         string Current(WomListPair pair)
         {
@@ -113,7 +116,42 @@ public partial class DiscordPromotionBotWorker
             if (changedBack.Value) changed.Add(back);
             else stale.Add(pair);
         }
-        var names = womRoles.Where(x => RankRules.IsWomMember(x.Value)).Select(x => x.Key)
+
+        // Member alone does not mean that the list keeps someone: /add starts everybody as
+        // Member until a promotion or an in-game sync gives them a rank. An outside player is
+        // one whose Member role an admin chose to ignore. Not while a promotion waits, because
+        // approving it is what gives a new clan member their rank.
+        var tracked = await db.Players.AsNoTracking().Where(x => x.Status != PlayerStatus.REMOVED_CONFIRMED)
+            .Select(x => new { x.Id, x.Username }).ToListAsync(ct);
+        var ignored = (await db.LifecycleEvents.AsNoTracking().Where(x => x.EventType == "WOM_RANK_MISMATCH_IGNORED" && x.Status == "OPEN").ToListAsync(ct))
+            .Where(x => RankRules.IsWomMember(PickLifecycleValue(ReadLifecycleMetadata(x.MetadataJson), "ActualWomRole")))
+            .Select(x => x.PlayerId).ToHashSet();
+        var promoting = (await db.PromotionCandidates.AsNoTracking().Where(x => x.Status == PromotionStatus.PENDING)
+            .Select(x => x.PlayerId).ToListAsync(ct)).ToHashSet();
+        var outside = tracked.Where(x => ignored.Contains(x.Id) && !promoting.Contains(x.Id)).Select(x => x.Username).ToList();
+
+        // The first time, everybody on the list is already known to the people who sync.
+        var remembered = await db.LifecycleEvents.FirstOrDefaultAsync(x => x.EventType == WomListNamesEventType, ct);
+        var before = remembered is not null ? JsonSerializer.Deserialize<WomListNames>(remembered.MetadataJson)?.Names ?? []
+            : [.. womRoles.Where(x => RankRules.IsWomMember(x.Value)).Select(x => x.Key)
+                .Union(tracked.Where(x => ignored.Contains(x.Id)).Select(x => x.Username), StringComparer.OrdinalIgnoreCase)];
+        // Gone from WOM without a decision. The player may be there under a name nobody knows yet.
+        var gone = before.Where(name => !OnWom(name) && !stale.Any(x => WomNameChanges.SameName(Current(x), name)) &&
+            !pairs.Any(x => WomNameChanges.SameName(x.Previous, name))).ToList();
+        var renamedUnseen = gone.Any(name => tracked.Any(x => WomNameChanges.SameName(x.Username, name)));
+
+        // Approving a promotion shows a rank on WOM until the next sync makes them Member again.
+        var ranked = new List<string>();
+        foreach (var name in before)
+            if (WomNameChanges.FindName(womRoles.Keys, name) is { } key && !RankRules.IsWomMember(womRoles[key]) &&
+                tracked.FirstOrDefault(x => WomNameChanges.SameName(x.Username, name)) is { } player &&
+                await WasRankSetHereAsync(db, player.Id, womRoles[key], ct))
+                ranked.Add(key);
+
+        bool Listed(string name) => WomNameChanges.FindName(before, name) is not null || WomNameChanges.FindName(outside, name) is not null ||
+            changed.Any(x => WomNameChanges.SameName(x.New, name));
+        var members = womRoles.Where(x => RankRules.IsWomMember(x.Value)).Select(x => x.Key).ToList();
+        var names = members.Where(name => Listed(name) || renamedUnseen).Concat(ranked)
             .Where(name => !stale.Any(x => WomNameChanges.SameName(x.Previous, name)))
             .Concat(stale.Select(Current)).Distinct(StringComparer.OrdinalIgnoreCase)
             .Order(StringComparer.OrdinalIgnoreCase).ToArray();
@@ -131,13 +169,12 @@ public partial class DiscordPromotionBotWorker
 
         // Nobody is taking a list right now. A name can also be gone because somebody
         // synced a list that never had it, so wait until an admin has removed the player.
-        var remembered = await db.LifecycleEvents.FirstOrDefaultAsync(x => x.EventType == WomListNamesEventType, ct);
-        var before = remembered is null ? [] : JsonSerializer.Deserialize<WomListNames>(remembered.MetadataJson)?.Names ?? [];
-        var gone = before.Where(name => !OnWom(name) && WomNameChanges.FindName(names, name) is null &&
-            !pairs.Any(x => WomNameChanges.SameName(x.Previous, name))).ToList();
         foreach (var name in gone)
             if (!left.Any(x => WomNameChanges.SameName(x.New, name)) && await HasLeftAsync(name, confirmed: true)) left.Add(LeftAs(name));
-        string[] now = [.. names, .. gone.Where(name => !left.Any(x => WomNameChanges.SameName(x.New, name)))];
+        // A renamed player is announced by the rename, not as somebody new.
+        var joined = members.Where(name => WomNameChanges.FindName(outside, name) is not null && WomNameChanges.FindName(before, name) is null &&
+            !pairs.Any(x => WomNameChanges.SameName(x.New, name) || WomNameChanges.SameName(x.Previous, name))).ToList();
+        string[] now = [.. names.Where(name => Listed(name) || stale.Any(x => WomNameChanges.SameName(Current(x), name))), .. gone.Where(name => !left.Any(x => WomNameChanges.SameName(x.New, name)))];
         if (remembered is null)
             db.LifecycleEvents.Add(new LifecycleEvent
             {
@@ -171,24 +208,27 @@ public partial class DiscordPromotionBotWorker
         // WOM's roster can show a new name before the rename itself is known. Whoever
         // took that list has this name too, so nobody has to do it again.
         var newest = cards.LastOrDefault(x => x.Card.Kind == ListChanged);
-        if (unposted.Count > 0 && newest.Card is not null &&
+        if (unposted.Count + joined.Count > 0 && newest.Card is not null &&
             newest.Card.Names.ToHashSet(StringComparer.OrdinalIgnoreCase).SetEquals(names))
         {
-            Save(newest.Row, newest.Card with { Changes = [.. newest.Card.Changes, .. added] });
+            Save(newest.Row, newest.Card with { Changes = [.. newest.Card.Changes, .. added], Joined = [.. newest.Card.Joined.Union(joined, StringComparer.OrdinalIgnoreCase)] });
         }
-        else if (unposted.Count > 0 || left.Count > 0)
+        else if (unposted.Count > 0 || left.Count > 0 || joined.Count > 0)
         {
             // One card to act on at a time. A newer list replaces the one still waiting,
             // and everybody has to take it, also those who had updated to the old one.
             var changes = waiting.SelectMany(x => x.Card.Changes).Where(x => !left.Any(leaver => WomNameChanges.SameName(leaver.New, x.New)))
                 .Concat(added).ToArray();
             var leavers = waiting.SelectMany(x => x.Card.Left).Where(x => !OnWom(x.New)).Concat(left).ToArray();
+            var arrivals = waiting.SelectMany(x => x.Card.Joined).Union(joined, StringComparer.OrdinalIgnoreCase)
+                .Where(name => WomNameChanges.FindName(names, name) is not null).ToArray();
             foreach (var (row, card) in waiting) Save(row, card with { ClosedText = "Replaced by a newer list." });
+            var subject = left.FirstOrDefault()?.New ?? joined.FirstOrDefault() ?? "";
             var about = unposted.LastOrDefault()?.PlayerId ?? waiting.LastOrDefault().Row?.PlayerId ??
-                pairs.LastOrDefault(x => WomNameChanges.SameName(x.New, left[0].New))?.PlayerId ??
+                pairs.LastOrDefault(x => WomNameChanges.SameName(x.New, subject))?.PlayerId ??
                 (await db.Players.AsNoTracking().Select(x => new { x.Id, x.Username }).ToListAsync(ct))
-                    .FirstOrDefault(x => WomNameChanges.SameName(x.Username, left[0].New))?.Id ?? 0;
-            Add(about, new WomListCard(ListChanged, changes, names) { Left = leavers });
+                    .FirstOrDefault(x => WomNameChanges.SameName(x.Username, subject))?.Id ?? 0;
+            Add(about, new WomListCard(ListChanged, changes, names) { Left = leavers, Joined = arrivals });
         }
         // One sync can bring back several old names. That is still one thing to fix.
         var unwarned = stale.Where(x => !Warned(x)).ToList();
@@ -201,6 +241,16 @@ public partial class DiscordPromotionBotWorker
             PlayerId = playerId, EventType = WomListPostedEventType, Status = "OPEN", CreatedAt = DateTimeOffset.UtcNow,
             MetadataJson = JsonUtil.Serialize(card with { ChannelId = _options.ChannelId })
         });
+    }
+
+    // Whether the bot or the web app wrote the role that WOM shows, instead of an in-game sync.
+    private static async Task<bool> WasRankSetHereAsync(TrackerDbContext db, int playerId, string role, CancellationToken ct)
+    {
+        var rows = await db.LifecycleEvents.AsNoTracking().Where(x => x.PlayerId == playerId &&
+                (x.EventType == "WOM_ROLE_UPDATE_APPLIED" || x.EventType == "WOM_RANK_MISMATCH_ACTION_APPLIED"))
+            .OrderByDescending(x => x.Id).Take(20).ToListAsync(ct);
+        return rows.Select(x => PickLifecycleValue(ReadLifecycleMetadata(x.MetadataJson), "UpdatedRole"))
+            .FirstOrDefault(x => !string.IsNullOrWhiteSpace(x)) is { } written && RankRules.IsExactKnownClanRankMatch(written, role);
     }
 
     private static void Save(LifecycleEvent row, WomListCard card) => row.MetadataJson = JsonUtil.Serialize(card);
@@ -272,7 +322,7 @@ public partial class DiscordPromotionBotWorker
         var embed = BuildWomListEmbed(card);
         var buttons = new ComponentBuilder();
         if (!closed && card.Kind == ListChanged) buttons.WithButton("I've updated my list", $"womlist:done:{row.Id}", ButtonStyle.Success);
-        var fingerprint = ComputeRenderFingerprint(new { card.Kind, card.Changes, card.Left, card.Names, card.ClosedText,
+        var fingerprint = ComputeRenderFingerprint(new { card.Kind, card.Changes, card.Left, card.Joined, card.Names, card.ClosedText,
             People = card.People.OrderBy(x => x.Key).Select(x => new { x.Key, x.Value, Updated = card.Updated.ContainsKey(x.Key) }) });
         void ShowCard(MessageProperties props)
         {
@@ -355,6 +405,7 @@ public partial class DiscordPromotionBotWorker
         else
         {
             var renames = string.Join("\n", card.Changes.Select(x => $"`{x.Previous}` is now called `{x.New}`.")
+                .Concat(card.Joined.Select(x => $"`{x}` is new on the list."))
                 .Concat(card.Left.Select(x => $"`{x.New}`{(WomNameChanges.SameName(x.Previous, x.New) ? "" : $" (was `{x.Previous}`)")} has left and is no longer on the list.")));
             builder.WithTitle("Update your Always Included list").WithColor(new Color(59, 130, 246)).WithDescription(
                 $"{renames}\n\n" +

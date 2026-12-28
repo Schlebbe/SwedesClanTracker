@@ -75,6 +75,49 @@ public sealed partial class DiscordMissingActionBehaviorTests
 
         public TrackerDbContext Db() => new(options);
 
+        // What Ignore on the rank mismatch card leaves behind.
+        public async Task IgnoreMismatchAsync(string username)
+        {
+            await using var db = Db();
+            var player = await db.Players.SingleAsync(x => x.Username == username);
+            var required = await db.LifecycleEvents.SingleAsync(x => x.PlayerId == player.Id && x.EventType == "WOM_RANK_MISMATCH_REQUIRED" && x.Status == "OPEN");
+            required.Status = "DONE";
+            db.LifecycleEvents.Add(new LifecycleEvent
+            {
+                PlayerId = player.Id, EventType = "WOM_RANK_MISMATCH_IGNORED", Status = "OPEN", CreatedAt = DateTimeOffset.UtcNow,
+                MetadataJson = JsonUtil.Serialize(new { Player = username, ExpectedRank = player.CurrentRank, ActualWomRole = Wom.Roles[username], IgnoredBy = "tester" })
+            });
+            await db.SaveChangesAsync();
+        }
+
+        public async Task ProposePromotionAsync(string username, string rank)
+        {
+            await using var db = Db();
+            var player = await db.Players.SingleAsync(x => x.Username == username);
+            db.PromotionCandidates.Add(new PromotionCandidate { PlayerId = player.Id, OldRank = player.CurrentRank, NewRank = rank, CreatedAt = DateTimeOffset.UtcNow });
+            await db.SaveChangesAsync();
+        }
+
+        // What an approved promotion leaves behind: the rank on WOM and no ignore any more.
+        public async Task ApprovePromotionAsync(string username)
+        {
+            await using var db = Db();
+            var player = await db.Players.SingleAsync(x => x.Username == username);
+            var candidate = await db.PromotionCandidates.SingleAsync(x => x.PlayerId == player.Id && x.Status == PromotionStatus.PENDING);
+            candidate.Status = PromotionStatus.APPROVED;
+            player.CurrentRank = candidate.NewRank;
+            foreach (var row in await db.LifecycleEvents.Where(x => x.PlayerId == player.Id && x.Status == "OPEN" &&
+                x.EventType.StartsWith("WOM_RANK_MISMATCH_")).ToListAsync()) row.Status = "DONE";
+            db.LifecycleEvents.Add(new LifecycleEvent
+            {
+                PlayerId = player.Id, EventType = "WOM_ROLE_UPDATE_APPLIED", Status = "DONE", CreatedAt = DateTimeOffset.UtcNow,
+                MetadataJson = JsonUtil.Serialize(new { Player = username, RequestedRole = candidate.NewRank, PreviousWomRole = Wom.Roles[username],
+                    UpdatedRole = candidate.NewRank.ToLowerInvariant(), Success = true })
+            });
+            Wom.Roles[username] = candidate.NewRank.ToLowerInvariant();
+            await db.SaveChangesAsync();
+        }
+
         // What Remove on the missing card leaves behind.
         public async Task RemoveAsync(string username)
         {
@@ -1234,6 +1277,9 @@ public sealed partial class DiscordMissingActionBehaviorTests
     {
         await using var scene = await CreateListSceneAsync();
         await scene.AddPlayerAsync("Zaxxs", "member");
+        await scene.SyncAsync();
+        await scene.IgnoreMismatchAsync("Zaxxs");
+        await scene.TickAsync();
         foreach (var user in new ulong[] { 77, 78, 79 }) await scene.PressListAsync(scene.Card(ListTitle), user);
         if (templeUpdated) scene.RenameOnTemple("Alkolistt", "Acrophy");
         for (var i = 0; i < 2; i++) await scene.TickAsync();
@@ -1254,6 +1300,174 @@ public sealed partial class DiscordMissingActionBehaviorTests
         Assert.Contains("```\nZaxxs\n```", scene.Card(ListTitle).State.Description);
         for (var i = 0; i < 3; i++) await scene.TickAsync();
         Assert.Equal(1, ListCards(scene));
+    }
+
+    private static async Task TickTimesAsync(RenameScene scene, int times)
+    {
+        for (var i = 0; i < times; i++) await scene.TickAsync();
+    }
+
+    [Fact]
+    public async Task New_outside_player_gives_a_list_only_when_their_member_role_is_ignored()
+    {
+        await using var scene = await RenameScene.CreateAsync(role: 555, womRole: "member");
+        await scene.TickAsync();
+
+        // /add: Member on WOM first, then Temple, a promotion card and a rank.
+        scene.Wom.Roles["Zaxxs"] = "member";
+        await TickTimesAsync(scene, 2);
+        scene.Wom.Roles.Remove("Zaxxs");
+        var zaxxs = await scene.AddPlayerAsync("Zaxxs", "member");
+        await TickTimesAsync(scene, 2);
+        await scene.ProposePromotionAsync("Zaxxs", "Admiral");
+        await TickTimesAsync(scene, 2);
+        await scene.ApprovePromotionAsync("Zaxxs");
+        await TickTimesAsync(scene, 2);
+        Assert.Equal(0, ListCards(scene));
+
+        // The next in-game sync does not know them, but the list of whoever synced does.
+        scene.Wom.Roles["Zaxxs"] = "member";
+        await TickTimesAsync(scene, 2);
+        Assert.Equal(0, ListCards(scene));
+        await scene.IgnoreMismatchAsync("Zaxxs");
+        await TickTimesAsync(scene, 3);
+        var card = scene.Card(ListTitle);
+        Assert.StartsWith("`Zaxxs` is new on the list.\n\n1.", card.State.Description);
+        Assert.Contains("```\nAlkolistt, Zaxxs\n```", card.State.Description);
+        Assert.Equal("<@77> <@78> <@79>", card.State.SentText);
+        Assert.Equal(zaxxs, Assert.Single(await scene.EventsAsync("WOM_LIST_UPDATE_DISCORD_POSTED")).PlayerId);
+
+        foreach (var user in new ulong[] { 77, 78, 79 }) await scene.PressListAsync(card, user);
+        await TickTimesAsync(scene, 2);
+        await scene.CleanUpAsync();
+        await TickTimesAsync(scene, 3);
+        Assert.Equal(0, ListCards(scene));
+        Assert.Single(await scene.EventsAsync("WOM_LIST_UPDATE_DISCORD_POSTED"));
+
+        // From now on they count as known, so their leaving is announced too.
+        scene.Wom.Roles.Remove("Zaxxs");
+        await TickTimesAsync(scene, 2);
+        await scene.RemoveAsync("Zaxxs");
+        await TickTimesAsync(scene, 2);
+        Assert.StartsWith("`Zaxxs` has left and is no longer on the list.", scene.Card(ListTitle).State.Description);
+    }
+
+    [Theory]
+    [InlineData("promotion")]
+    [InlineData("in-game sync")]
+    [InlineData("ignored too early")] // Somebody pressed Ignore before the promotion was approved.
+    [InlineData("added, then removed")]
+    public async Task New_clan_member_is_never_put_on_the_list(string how)
+    {
+        await using var scene = await RenameScene.CreateAsync(role: 555, womRole: "member");
+        await scene.TickAsync();
+        await scene.AddPlayerAsync("Newbie", "member");
+        await TickTimesAsync(scene, 2);
+        if (how is "promotion" or "ignored too early") await scene.ProposePromotionAsync("Newbie", "Admiral");
+        if (how == "ignored too early") await scene.IgnoreMismatchAsync("Newbie");
+        await TickTimesAsync(scene, 2);
+        Assert.Equal(0, ListCards(scene));
+
+        // A card for somebody else in the meantime must not list them either.
+        scene.RenameOnWom("Alkolistt", "Acrophy");
+        scene.Names.Record("Alkolistt", "Acrophy", "approved", 1);
+        await TickTimesAsync(scene, 3);
+        Assert.Contains("```\nAcrophy\n```", scene.Card(ListTitle).State.Description);
+
+        if (how == "in-game sync") scene.Wom.Roles["Newbie"] = "Colonel";
+        else if (how == "added, then removed")
+        {
+            scene.Wom.Roles.Remove("Newbie");
+            await scene.RemoveAsync("Newbie");
+        }
+        else await scene.ApprovePromotionAsync("Newbie");
+        await TickTimesAsync(scene, 3);
+        Assert.Single(await scene.EventsAsync("WOM_LIST_UPDATE_DISCORD_POSTED"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // The very first scan happens while a bad sync has removed half of them.
+    public async Task Outside_players_from_before_the_bot_kept_a_list_are_not_new(bool someAreGone)
+    {
+        await using var scene = await RenameScene.CreateAsync(role: 555, womRole: "member");
+        var known = Enumerable.Range(1, 15).Select(x => $"Outside {x}").ToList();
+        foreach (var name in known) await scene.AddPlayerAsync(name, "member");
+        await scene.SyncAsync();
+        foreach (var name in known.Append("Alkolistt")) await scene.IgnoreMismatchAsync(name);
+        await scene.ProposePromotionAsync("Outside 1", "Admiral");
+        if (someAreGone) foreach (var name in known.Take(7)) scene.Wom.Roles.Remove(name);
+
+        await TickTimesAsync(scene, 3);
+        foreach (var name in known) scene.Wom.Roles[name] = "member";
+        await TickTimesAsync(scene, 3);
+        Assert.Empty(await scene.EventsAsync("WOM_LIST_UPDATE_DISCORD_POSTED"));
+        var row = Assert.Single(await scene.EventsAsync("WOM_LIST_NAMES"));
+        Assert.All(known.Append("Alkolistt"), name => Assert.Contains($"\"{name}\"", row.MetadataJson));
+    }
+
+    [Fact]
+    public async Task Promoted_outside_player_stays_on_the_list_and_is_not_new_again()
+    {
+        await using var scene = await RenameScene.CreateAsync(role: 555, womRole: "member");
+        await scene.AddPlayerAsync("Zaxxs", "member");
+        await scene.SyncAsync();
+        await scene.IgnoreMismatchAsync("Zaxxs");
+        await scene.TickAsync();
+        await scene.ProposePromotionAsync("Zaxxs", "Admiral");
+        await scene.ApprovePromotionAsync("Zaxxs");
+        await TickTimesAsync(scene, 2);
+
+        // WOM shows a rank until the next sync. A list posted now must still have them.
+        scene.RenameOnWom("Alkolistt", "Acrophy");
+        scene.Names.Record("Alkolistt", "Acrophy", "approved", 1);
+        await TickTimesAsync(scene, 3);
+        Assert.Contains("```\nAcrophy, Zaxxs\n```", scene.Card(ListTitle).State.Description);
+
+        scene.Wom.Roles["Zaxxs"] = "member";
+        await TickTimesAsync(scene, 2);
+        await scene.IgnoreMismatchAsync("Zaxxs");
+        await TickTimesAsync(scene, 3);
+        Assert.Single(await scene.EventsAsync("WOM_LIST_UPDATE_DISCORD_POSTED"));
+    }
+
+    [Fact]
+    public async Task New_outside_player_joins_the_card_that_is_waiting()
+    {
+        await using var scene = await CreateListSceneAsync();
+        var first = scene.Card(ListTitle);
+        await scene.PressListAsync(first, 77);
+        await scene.AddPlayerAsync("Zaxxs", "member");
+        await TickTimesAsync(scene, 2);
+        await scene.IgnoreMismatchAsync("Zaxxs");
+        await TickTimesAsync(scene, 3);
+        Assert.Equal("Replaced by a newer list.", first.State.ModifiedEmbed!.Footer!.Value.Text);
+        var second = scene.Card(ListTitle);
+        Assert.StartsWith("`Alkolistt` is now called `Acrophy`.\n`Zaxxs` is new on the list.", second.State.Description);
+        Assert.Contains("```\nAcrophy, Zaxxs\n```", second.State.Description);
+
+        scene.Wom.Roles.Remove("Zaxxs");
+        await scene.RemoveAsync("Zaxxs");
+        await TickTimesAsync(scene, 3);
+        Assert.StartsWith("`Alkolistt` is now called `Acrophy`.\n`Zaxxs` has left and is no longer on the list.", scene.Card(ListTitle).State.Description);
+    }
+
+    [Fact]
+    public async Task Outside_player_who_joins_the_clan_and_leaves_it_again_is_new_again()
+    {
+        await using var scene = await RenameScene.CreateAsync(role: 555, womRole: "member");
+        await scene.AddPlayerAsync("Vietcongs", "member");
+        await scene.SyncAsync();
+        await scene.IgnoreMismatchAsync("Vietcongs");
+        await scene.TickAsync();
+        scene.Wom.Roles["Vietcongs"] = "Colonel";
+        await TickTimesAsync(scene, 2);
+        scene.Wom.Roles["Vietcongs"] = "member";
+        await TickTimesAsync(scene, 2);
+        Assert.Equal(0, ListCards(scene));
+        await scene.IgnoreMismatchAsync("Vietcongs");
+        await TickTimesAsync(scene, 2);
+        Assert.StartsWith("`Vietcongs` is new on the list.", scene.Card(ListTitle).State.Description);
     }
 
     private static async Task<RenameScene> CreateListSceneAsync(ulong role = 555)

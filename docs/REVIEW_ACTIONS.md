@@ -97,7 +97,15 @@ says so and leaves them out. If the role is `0`, unknown or empty, one press by 
 The bot also remembers who belongs on the list. When one of them is gone from WOM and
 an admin has removed them with the missing card, it posts the list without them. It
 waits for that decision because a name also disappears when somebody syncs a list that
-never had it. New players on the list are not announced.
+never had it.
+
+A new outside player gets a list card once an admin presses **Ignore** on their rank
+mismatch card while WOM shows `Member`. The `Member` role alone is not enough: `/add`
+starts everybody as `Member`, and an approved promotion or an in-game sync gives them a
+rank later. Until that Ignore they are not on the posted list either, and never while a
+promotion waits for them. Approving a promotion for an outside player shows a rank on
+WOM until the next sync, so the bot keeps them on the list meanwhile. The first scan
+only records who is already there and announces nobody.
 
 If the old name returns and the new one disappears, someone synced with an old
 list. The bot says so, in one warning for all the names that sync brought back, and holds back the missing and WOM-only cards for that
