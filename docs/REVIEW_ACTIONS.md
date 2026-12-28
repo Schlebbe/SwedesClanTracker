@@ -99,13 +99,21 @@ an admin has removed them with the missing card, it posts the list without them.
 waits for that decision because a name also disappears when somebody syncs a list that
 never had it.
 
-A new outside player gets a list card once an admin presses **Ignore** on their rank
-mismatch card while WOM shows `Member`. The `Member` role alone is not enough: `/add`
-starts everybody as `Member`, and an approved promotion or an in-game sync gives them a
-rank later. Until that Ignore they are not on the posted list either, and never while a
-promotion waits for them. Approving a promotion for an outside player shows a rank on
-WOM until the next sync, so the bot keeps them on the list meanwhile. The first scan
-only records who is already there and announces nobody.
+`/outside <players>` marks someone as an outside player, and the bot then posts the list
+with them on it. Use it right after `/add`; if the tracker doesn't know the player yet,
+the request waits for up to a day. Pressing **Ignore** on a rank mismatch card while WOM
+shows `Member` does the same, except while a promotion waits for that player. The
+`Member` role alone is not enough: `/add` starts everybody as `Member`, and an approved
+promotion or an in-game sync gives them a rank later. Until someone is marked they are
+not on the posted list either. The first scan only records who is already there and
+announces nobody.
+
+The mark is the open `WOM_RANK_MISMATCH_IGNORED` row with `Outside` set. While it holds,
+approving a promotion updates only the database and leaves WOM alone. It clears by itself
+when WOM shows a clan rank, because an in-game sync gives everybody in the clan theirs;
+from then on promotions update WOM too. A rank that WOM already showed when the player
+was marked doesn't clear it, since that is there until the next sync. `/unignore` clears
+the mark by hand.
 
 If the old name returns and the new one disappears, someone synced with an old
 list. The bot says so, in one warning for all the names that sync brought back, and holds back the missing and WOM-only cards for that

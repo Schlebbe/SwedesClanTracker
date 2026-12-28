@@ -420,6 +420,10 @@ public partial class DiscordPromotionBotWorker(
             var candidateType = RankRules.IsWomRankAbove(womRole, c.NewRank)
                 ? PromotionCandidateType.wom_already_at_new_rank
                 : c.CandidateType;
+            var updateTarget = candidateType != PromotionCandidateType.wom_already_at_new_rank &&
+                (await db.LifecycleEvents.AsNoTracking().Where(x => x.PlayerId == c.PlayerId &&
+                    x.EventType == OutsidePlayers.IgnoredEventType && x.Status == "OPEN").ToListAsync(ct)).Any(OutsidePlayers.IsMarked)
+                ? "Database only (outside the in-game clan)" : ToPromotionUpdateTargetLabel(candidateType);
             var discordGuess = await GuessDiscordMemberForPlayerAsync(db, c.PlayerId, c.PlayerName, ct);
             var exactDiscordMatch = PromotionDiscordActionRules.FindUniqueExactMatch(discordGuess);
             var renameCandidates = await GetRenameCandidateOptionsAsync(
@@ -436,7 +440,7 @@ public partial class DiscordPromotionBotWorker(
                 c.OldRank,
                 c.NewRank,
                 string.IsNullOrWhiteSpace(womRole) ? "Unknown" : womRole,
-                ToPromotionUpdateTargetLabel(candidateType),
+                updateTarget,
                 discordGuess,
                 statsSummary,
                 c.Reason,
@@ -453,6 +457,7 @@ public partial class DiscordPromotionBotWorker(
                 c.NewRank,
                 WomRole = string.IsNullOrWhiteSpace(womRole) ? "Unknown" : womRole,
                 CandidateType = candidateType.ToString(),
+                UpdateTarget = updateTarget,
                 DiscordGuess = FormatDiscordGuessForFingerprint(discordGuess),
                 DiscordRankActionTargetUserId = exactDiscordMatch?.UserId,
                 ReviewVersion = owner.Version,
@@ -770,6 +775,10 @@ public partial class DiscordPromotionBotWorker(
                 .WithName("add")
                 .WithDescription("Add one or more players to both TempleOSRS and WiseOldMan.")
                 .AddOption("players", ApplicationCommandOptionType.String, "Comma-separated player names", isRequired: true);
+            var outside = new SlashCommandBuilder()
+                .WithName(OutsideCommand)
+                .WithDescription("Mark players who aren't in the in-game clan, so WiseOldMan keeps them as Member.")
+                .AddOption("players", ApplicationCommandOptionType.String, "Comma-separated player names", isRequired: true);
             var remove = new SlashCommandBuilder()
                 .WithName("remove")
                 .WithDescription("Remove one or more players from both TempleOSRS and WiseOldMan.")
@@ -821,6 +830,7 @@ public partial class DiscordPromotionBotWorker(
             await socketGuild.CreateApplicationCommandAsync(rankConditions.Build());
             await socketGuild.CreateApplicationCommandAsync(update.Build());
             await socketGuild.CreateApplicationCommandAsync(add.Build());
+            await socketGuild.CreateApplicationCommandAsync(outside.Build());
             await socketGuild.CreateApplicationCommandAsync(remove.Build());
             await socketGuild.CreateApplicationCommandAsync(templeAdd.Build());
             await socketGuild.CreateApplicationCommandAsync(templeRemove.Build());
@@ -9763,6 +9773,12 @@ public partial class DiscordPromotionBotWorker(
                 return;
             }
 
+            if (string.Equals(command.Data.Name, OutsideCommand, StringComparison.OrdinalIgnoreCase))
+            {
+                await HandleOutsideSlashCommandAsync(command);
+                return;
+            }
+
             if (string.Equals(command.Data.Name, "unignore", StringComparison.OrdinalIgnoreCase))
             {
                 await HandleWomUnignoreSlashCommandAsync(command);
@@ -11623,6 +11639,9 @@ Removes one or more players from Wise Old Man.
 **/add <players>**  
 Combo command: adds players to both TempleOSRS and Wise Old Man.
 
+**/outside <players>**
+For players who aren't in the in-game clan. Use it right after `/add`. The bot posts a new Always Included list, and promotions leave them as Member on Wise Old Man. It clears by itself if they join the clan in game; `/unignore` clears it by hand.
+
 **/remove <players>**  
 Combo command: removes players from both TempleOSRS and Wise Old Man.
 
@@ -11647,7 +11666,8 @@ Shows all currently ignored players in:
 - WOM rank mismatch
 """;
 
-        await RespondAndAutoDeleteAsync(command, helpText, ephemeral: true);
+        // Longer than a plain Discord message may be.
+        await RespondAndAutoDeleteAsync(command, new EmbedBuilder().WithDescription(helpText).Build(), ephemeral: true);
     }
 
     private async Task HandleRankConditionsSlashCommandAsync(SocketSlashCommand command)
@@ -11898,6 +11918,7 @@ Shows all currently ignored players in:
             string.Equals(commandName, "clear", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "set-pets", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "add", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(commandName, OutsideCommand, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "remove", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "temple-add", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "temple-remove", StringComparison.OrdinalIgnoreCase) ||

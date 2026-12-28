@@ -119,16 +119,18 @@ public partial class DiscordPromotionBotWorker
 
         // Member alone does not mean that the list keeps someone: /add starts everybody as
         // Member until a promotion or an in-game sync gives them a rank. An outside player is
-        // one whose Member role an admin chose to ignore. Not while a promotion waits, because
-        // approving it is what gives a new clan member their rank.
+        // one marked with /outside, or whose Member role an admin chose to ignore. Not the latter
+        // while a promotion waits, because approving it is what gives a new clan member their rank.
         var tracked = await db.Players.AsNoTracking().Where(x => x.Status != PlayerStatus.REMOVED_CONFIRMED)
             .Select(x => new { x.Id, x.Username }).ToListAsync(ct);
-        var ignored = (await db.LifecycleEvents.AsNoTracking().Where(x => x.EventType == "WOM_RANK_MISMATCH_IGNORED" && x.Status == "OPEN").ToListAsync(ct))
-            .Where(x => RankRules.IsWomMember(PickLifecycleValue(ReadLifecycleMetadata(x.MetadataJson), "ActualWomRole")))
-            .Select(x => x.PlayerId).ToHashSet();
+        await MarkRequestedOutsidePlayersAsync(db, womRoles, ct);
+        var ignores = (await db.LifecycleEvents.Where(x => x.EventType == OutsidePlayers.IgnoredEventType && x.Status == "OPEN").ToListAsync(ct))
+            .Where(x => OutsidePlayers.IsMarked(x) || OutsidePlayers.IgnoresMember(x)).ToList();
+        var ignored = ignores.Select(x => x.PlayerId).ToHashSet();
+        var marked = ignores.Where(OutsidePlayers.IsMarked).Select(x => x.PlayerId).ToHashSet();
         var promoting = (await db.PromotionCandidates.AsNoTracking().Where(x => x.Status == PromotionStatus.PENDING)
             .Select(x => x.PlayerId).ToListAsync(ct)).ToHashSet();
-        var outside = tracked.Where(x => ignored.Contains(x.Id) && !promoting.Contains(x.Id)).Select(x => x.Username).ToList();
+        var outside = tracked.Where(x => marked.Contains(x.Id) || ignored.Contains(x.Id) && !promoting.Contains(x.Id)).Select(x => x.Username).ToList();
 
         // The first time, everybody on the list is already known to the people who sync.
         var remembered = await db.LifecycleEvents.FirstOrDefaultAsync(x => x.EventType == WomListNamesEventType, ct);
@@ -140,18 +142,13 @@ public partial class DiscordPromotionBotWorker
             !pairs.Any(x => WomNameChanges.SameName(x.Previous, name))).ToList();
         var renamedUnseen = gone.Any(name => tracked.Any(x => WomNameChanges.SameName(x.Username, name)));
 
-        // Approving a promotion shows a rank on WOM until the next sync makes them Member again.
-        var ranked = new List<string>();
-        foreach (var name in before)
-            if (WomNameChanges.FindName(womRoles.Keys, name) is { } key && !RankRules.IsWomMember(womRoles[key]) &&
-                tracked.FirstOrDefault(x => WomNameChanges.SameName(x.Username, name)) is { } player &&
-                await WasRankSetHereAsync(db, player.Id, womRoles[key], ct))
-                ranked.Add(key);
-
         bool Listed(string name) => WomNameChanges.FindName(before, name) is not null || WomNameChanges.FindName(outside, name) is not null ||
             changed.Any(x => WomNameChanges.SameName(x.New, name));
-        var members = womRoles.Where(x => RankRules.IsWomMember(x.Value)).Select(x => x.Key).ToList();
-        var names = members.Where(name => Listed(name) || renamedUnseen).Concat(ranked)
+        // Marked after a promotion was approved: WOM shows the rank until the next sync.
+        var ranked = tracked.Where(x => marked.Contains(x.Id)).Select(x => WomNameChanges.FindName(womRoles.Keys, x.Username));
+        var members = womRoles.Where(x => RankRules.IsWomMember(x.Value)).Select(x => x.Key)
+            .Union(ranked.OfType<string>(), StringComparer.OrdinalIgnoreCase).ToList();
+        var names = members.Where(name => Listed(name) || renamedUnseen)
             .Where(name => !stale.Any(x => WomNameChanges.SameName(x.Previous, name)))
             .Concat(stale.Select(Current)).Distinct(StringComparer.OrdinalIgnoreCase)
             .Order(StringComparer.OrdinalIgnoreCase).ToArray();
@@ -171,6 +168,10 @@ public partial class DiscordPromotionBotWorker
         // synced a list that never had it, so wait until an admin has removed the player.
         foreach (var name in gone)
             if (!left.Any(x => WomNameChanges.SameName(x.New, name)) && await HasLeftAsync(name, confirmed: true)) left.Add(LeftAs(name));
+        // From here on their promotions leave WOM alone.
+        foreach (var row in ignores.Where(x => !OutsidePlayers.IsMarked(x)))
+            if (tracked.FirstOrDefault(x => x.Id == row.PlayerId)?.Username is { } name && Listed(name)) OutsidePlayers.Mark(row, null);
+
         // A renamed player is announced by the rename, not as somebody new.
         var joined = members.Where(name => WomNameChanges.FindName(outside, name) is not null && WomNameChanges.FindName(before, name) is null &&
             !pairs.Any(x => WomNameChanges.SameName(x.New, name) || WomNameChanges.SameName(x.Previous, name))).ToList();
@@ -241,16 +242,6 @@ public partial class DiscordPromotionBotWorker
             PlayerId = playerId, EventType = WomListPostedEventType, Status = "OPEN", CreatedAt = DateTimeOffset.UtcNow,
             MetadataJson = JsonUtil.Serialize(card with { ChannelId = _options.ChannelId })
         });
-    }
-
-    // Whether the bot or the web app wrote the role that WOM shows, instead of an in-game sync.
-    private static async Task<bool> WasRankSetHereAsync(TrackerDbContext db, int playerId, string role, CancellationToken ct)
-    {
-        var rows = await db.LifecycleEvents.AsNoTracking().Where(x => x.PlayerId == playerId &&
-                (x.EventType == "WOM_ROLE_UPDATE_APPLIED" || x.EventType == "WOM_RANK_MISMATCH_ACTION_APPLIED"))
-            .OrderByDescending(x => x.Id).Take(20).ToListAsync(ct);
-        return rows.Select(x => PickLifecycleValue(ReadLifecycleMetadata(x.MetadataJson), "UpdatedRole"))
-            .FirstOrDefault(x => !string.IsNullOrWhiteSpace(x)) is { } written && RankRules.IsExactKnownClanRankMatch(written, role);
     }
 
     private static void Save(LifecycleEvent row, WomListCard card) => row.MetadataJson = JsonUtil.Serialize(card);
