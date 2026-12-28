@@ -122,6 +122,9 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
                 ReviewCases.AwaitingTempleHandoff(templeHandoffs, player.Id, player.Username) &&
                 (missingInWom || !rosterSet.Contains(NormalizeUsername(player.Username))))
                 continue;
+            if (player.Status == PlayerStatus.MISSING_PENDING_REVIEW && !missingInWom &&
+                ReviewCases.OldNameIsSomebodyElse(templeHandoffs, player.Id, player.Username, womRoles.Keys))
+                continue;
 
             if (rosterSet.Contains(NormalizeUsername(player.Username)))
             {

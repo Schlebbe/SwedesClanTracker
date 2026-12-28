@@ -8342,7 +8342,7 @@ public partial class DiscordPromotionBotWorker(
                 .Distinct()
                 .OrderBy(x => x)
                 .ToArray(),
-            Source = detection.WomNameChangeId.HasValue ? "wise-old-man-name-change" : "discord-worker-conservative-detection",
+            Source = detection.WomNameChangeId.HasValue ? TempleNameChangeReviewEventTypes.RecordedByWom : "discord-worker-conservative-detection",
             DetectedAt = DateTimeOffset.UtcNow
         });
 

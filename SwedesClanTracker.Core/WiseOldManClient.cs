@@ -470,8 +470,29 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
     {
         var name = UsernameRules.WomRoleKey(username);
         if (name.Length == 0) return [];
+        // WOM also returns every name that starts the same way, newest first. One page
+        // is enough unless a short name has so many of them that recent ones don't fit.
+        var found = new List<WomNameChange>();
+        var recent = DateTimeOffset.UtcNow - RecentNameChanges;
+        for (var page = 0; page < MaxNameChangePages; page++)
+        {
+            var rows = await ReadNameChangesAsync(name, page * NameChangePageSize, ct);
+            found.AddRange(rows);
+            if (rows.Count < NameChangePageSize || rows.Min(x => x.CreatedAt) < recent) break;
+        }
+        // A change made between two pages moves a row to the next one.
+        return found.DistinctBy(x => x.Id).ToList();
+    }
+
+    private const int NameChangePageSize = 50;
+    private const int MaxNameChangePages = 4;
+    private static readonly TimeSpan RecentNameChanges = TimeSpan.FromDays(21);
+
+    private async Task<List<WomNameChange>> ReadNameChangesAsync(string name, int offset, CancellationToken ct)
+    {
         using var request = new HttpRequestMessage(HttpMethod.Get,
-            $"https://api.wiseoldman.net/v2/names?username={Uri.EscapeDataString(name)}&limit=50");
+            $"https://api.wiseoldman.net/v2/names?username={Uri.EscapeDataString(name)}&limit={NameChangePageSize}" +
+            (offset == 0 ? "" : $"&offset={offset}"));
         using var response = await SendNameRequestAsync(request, ct);
         response.EnsureSuccessStatusCode();
         try

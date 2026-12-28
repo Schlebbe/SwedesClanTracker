@@ -6,6 +6,8 @@ public static class TempleNameChangeReviewEventTypes
     public const string DiscordPosted = "TEMPLE_NAME_CHANGE_DISCORD_POSTED";
     public const string ActionApplied = "TEMPLE_NAME_CHANGE_ACTION_APPLIED";
     public const string SuppressedCard = "TEMPLE_NAME_CHANGE_SUPPRESSED_CARD";
+    /// <summary>The Source of a rename that Wise Old Man has a record of.</summary>
+    public const string RecordedByWom = "wise-old-man-name-change";
 }
 
 public sealed record TempleNameChangeOldCandidate(

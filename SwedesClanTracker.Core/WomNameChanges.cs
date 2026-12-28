@@ -4,6 +4,8 @@ namespace SwedesClanTracker.Core;
 public sealed record WomNameChange(
     long Id, string OldName, string NewName, string Status, DateTimeOffset CreatedAt, DateTimeOffset? ResolvedAt)
 {
+    // The account that changed name. A free name can be taken by somebody else.
+    public long PlayerId { get; init; }
     public bool IsApproved => string.Equals(Status, "approved", StringComparison.OrdinalIgnoreCase);
     public bool IsPending => string.Equals(Status, "pending", StringComparison.OrdinalIgnoreCase);
     public DateTimeOffset At => ResolvedAt ?? CreatedAt;
@@ -31,12 +33,32 @@ public static class WomNameChanges
         names.FirstOrDefault(name => SameName(name, username));
 
     /// <summary>
-    /// The latest approved change that involves this exact name. It is a rename away
-    /// from the name only when that name is its old side.
+    /// Approved changes away from this exact name, newest first. A change that the same
+    /// account has undone is left out. A free name can be taken by somebody else, and
+    /// their change to it says nothing about the account that left it.
     /// </summary>
-    public static WomNameChange? Latest(IEnumerable<WomNameChange> changes, string username) => changes
-        .Where(x => x.IsApproved && x.ChangesName && (SameName(x.OldName, username) || SameName(x.NewName, username)))
-        .OrderByDescending(x => x.At).ThenByDescending(x => x.Id).FirstOrDefault();
+    public static IEnumerable<WomNameChange> Away(IReadOnlyCollection<WomNameChange> changes, string username) =>
+        Real(changes).Where(x => SameName(x.OldName, username) && !Real(changes).Any(later =>
+            SameName(later.NewName, username) && SameAccount(later, x) && (later.At, later.Id).CompareTo((x.At, x.Id)) > 0));
+
+    /// <summary>The latest approved change to this exact name, by whoever has it now.</summary>
+    public static WomNameChange? Into(IReadOnlyCollection<WomNameChange> changes, string username) =>
+        Real(changes).FirstOrDefault(x => SameName(x.NewName, username));
+
+    /// <summary>
+    /// Whether the account that went from the first name to the second has the first one
+    /// back. WOM may have missed the first change, so the names count as well as the account.
+    /// </summary>
+    public static bool ChangedBack(IReadOnlyCollection<WomNameChange> changes, string first, string second) =>
+        Into(changes, first) is { } back && !Away(changes, first).Any(x => SameAccount(x, back)) &&
+        (SameName(back.OldName, second) || Real(changes).Any(x => SameName(x.OldName, first) && SameAccount(x, back)));
+
+    // Without both IDs nothing shows that they differ.
+    public static bool SameAccount(WomNameChange left, WomNameChange right) =>
+        left.PlayerId == right.PlayerId || left.PlayerId == 0 || right.PlayerId == 0;
+
+    private static IOrderedEnumerable<WomNameChange> Real(IEnumerable<WomNameChange> changes) => changes
+        .Where(x => x.IsApproved && x.ChangesName).OrderByDescending(x => x.At).ThenByDescending(x => x.Id);
 
     /// <summary>
     /// Whether one account can have gone from the saved stats to the current ones.

@@ -208,9 +208,10 @@ public sealed partial class DiscordMissingActionBehaviorTests
         public Func<WomNameChangeSubmission>? OnSubmit { get; set; }
         public Exception? Failure { get; set; }
 
-        public void Record(string old, string next, string status = "approved", double hoursAgo = 0.1) =>
+        public void Record(string old, string next, string status = "approved", double hoursAgo = 0.1, long player = 1) =>
             Changes.Add(new(id++, old.ToLowerInvariant(), next.ToLowerInvariant(), status,
-                DateTimeOffset.UtcNow.AddHours(-hoursAgo), status == "approved" ? DateTimeOffset.UtcNow.AddHours(-hoursAgo) : null));
+                DateTimeOffset.UtcNow.AddHours(-hoursAgo), status == "approved" ? DateTimeOffset.UtcNow.AddHours(-hoursAgo) : null)
+            { PlayerId = player });
 
         public Task<IReadOnlyList<WomNameChange>> FindNameChangesAsync(string username, CancellationToken ct)
         {
@@ -683,6 +684,129 @@ public sealed partial class DiscordMissingActionBehaviorTests
         Assert.Equal(["OPEN", "DONE"], (await scene.EventsAsync("WOM_LIST_UPDATE_DISCORD_POSTED")).Select(x => x.Status));
         Assert.Equal(PlayerStatus.ACTIVE, (await scene.PlayersAsync()).Single(x => x.Id == scene.PlayerId).Status);
         Assert.Equal(0, scene.Wom.Writes);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Stranger_taking_the_old_name_does_not_hide_the_rename(bool strangerJoinsTheClan)
+    {
+        await using var scene = await RenameScene.CreateAsync();
+        scene.RenameOnWom("Alkolistt", "Acrophy");
+        scene.Names.Record("Alkolistt", "Acrophy", hoursAgo: 2);
+        scene.Names.Record("Stranger", "Alkolistt", hoursAgo: 1, player: 2);
+        await scene.TickAsync();
+        await scene.TickAsync();
+        Assert.Contains("`Alkolistt` is now `Acrophy`", scene.Card(KnownTitle).State.Description);
+        Assert.False(scene.Has(GuessTitle));
+
+        scene.RenameOnTemple("Alkolistt", "Acrophy");
+        await scene.PressAsync(scene.Card(KnownTitle));
+        Assert.Equal("Acrophy", (await scene.PlayersAsync()).Single(x => x.Id == scene.PlayerId).Username);
+        if (!strangerJoinsTheClan) return;
+
+        // The stranger joins under a name that used to be ours. They are a new player.
+        scene.Temple.Add("Alkolistt");
+        scene.Wom.Roles["Alkolistt"] = "Colonel";
+        for (var i = 0; i < 3; i++) await scene.TickAsync();
+        var players = await scene.PlayersAsync();
+        Assert.Equal(["Anchor", "Acrophy", "Alkolistt"], players.Select(x => x.Username));
+        Assert.Equal((scene.PlayerId, PlayerStatus.ACTIVE), (players[1].Id, players[1].Status));
+        // Nobody is asked anything: the finished card is still the only one ever posted.
+        Assert.Equal(1, scene.Channel.Live.Count + scene.Channel.Deleted.Count);
+        Assert.Empty(await scene.EventsAsync("MERGE_DISCORD_POSTED"));
+        Assert.Single(await scene.EventsAsync(TempleNameChangeReviewEventTypes.Required));
+    }
+
+    [Fact]
+    public async Task Stranger_can_take_the_first_name_after_two_quick_renames()
+    {
+        // The game holds an old name for its owner, but only until they change name again.
+        await using var scene = await RenameScene.CreateAsync();
+        scene.RenameOnWom("Alkolistt", "Third");
+        scene.Names.Record("Alkolistt", "Middle", hoursAgo: 4);
+        scene.Names.Record("Middle", "Third", hoursAgo: 3);
+        scene.Names.Record("Stranger", "Alkolistt", hoursAgo: 2, player: 2);
+        scene.Names.Record("Other", "Middle", hoursAgo: 2, player: 3);
+        await scene.TickAsync();
+        Assert.Contains("`Alkolistt` is now `Third`", scene.Card(KnownTitle).State.Description);
+
+        scene.RenameOnTemple("Alkolistt", "Third");
+        await scene.PressAsync(scene.Card(KnownTitle));
+        Assert.Equal("Third", (await scene.PlayersAsync()).Single(x => x.Id == scene.PlayerId).Username);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Stranger_joining_with_the_old_name_does_not_close_the_rename(bool pressed)
+    {
+        // They join before anyone updated Temple, so the old name is on both rosters again.
+        await using var scene = await RenameScene.CreateAsync();
+        scene.RenameOnWom("Alkolistt", "Third");
+        scene.Names.Record("Alkolistt", "Middle", hoursAgo: 4);
+        scene.Names.Record("Middle", "Third", hoursAgo: 3);
+        await scene.TickAsync();
+        var card = scene.Card(KnownTitle);
+
+        scene.Names.Record("Stranger", "Alkolistt", hoursAgo: 1, player: 2);
+        scene.Wom.Roles["Alkolistt"] = "Brassican";
+        for (var i = 0; i < 3; i++) await scene.TickAsync();
+        Assert.Equal(card.Id, scene.Card(KnownTitle).Id);
+        Assert.Equal(1, scene.Channel.Live.Count + scene.Channel.Deleted.Count);
+
+        scene.RenameOnTemple("Alkolistt", "Third");
+        if (pressed) await scene.PressAsync(card);
+        for (var i = 0; i < 3; i++) await scene.TickAsync();
+        var ours = (await scene.PlayersAsync()).Single(x => x.Id == scene.PlayerId);
+        Assert.Equal(("Third", PlayerStatus.ACTIVE, "Colonel"), (ours.Username, ours.Status, ours.CurrentRank));
+
+        // Now the stranger is what they are: somebody who is only on Wise Old Man.
+        var waiting = Assert.Single(await scene.EventsAsync("WOM_ONLY_ACTION_REQUIRED"), x => x.Status == "OPEN");
+        Assert.Contains("Alkolistt", waiting.MetadataJson, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Player_who_changes_back_before_temple_is_updated_closes_the_rename()
+    {
+        await using var scene = await RenameScene.CreateAsync();
+        scene.RenameOnWom("Alkolistt", "Acrophy");
+        scene.Names.Record("Alkolistt", "Acrophy", hoursAgo: 2);
+        await scene.TickAsync();
+        Assert.True(scene.Has(KnownTitle));
+
+        scene.Names.Record("Acrophy", "Alkolistt", hoursAgo: 1);
+        scene.RenameOnWom("Acrophy", "Alkolistt");
+        for (var i = 0; i < 3; i++) await scene.TickAsync();
+        var ours = (await scene.PlayersAsync()).Single(x => x.Id == scene.PlayerId);
+        Assert.Equal(("Alkolistt", PlayerStatus.ACTIVE), (ours.Username, ours.Status));
+        Assert.DoesNotContain(await scene.EventsAsync(TempleNameChangeReviewEventTypes.Required), x => x.Status == "OPEN");
+    }
+
+    [Fact]
+    public async Task Stranger_who_leaves_the_name_again_is_not_followed()
+    {
+        await using var scene = await RenameScene.CreateAsync();
+        scene.RenameOnWom("Alkolistt", "Acrophy");
+        scene.Names.Record("Alkolistt", "Acrophy", hoursAgo: 4);
+        scene.Names.Record("Stranger", "Alkolistt", hoursAgo: 3, player: 2);
+        scene.Names.Record("Alkolistt", "Elsewhere", hoursAgo: 2, player: 2);
+        await scene.TickAsync();
+        Assert.Contains("`Alkolistt` is now `Acrophy`", scene.Card(KnownTitle).State.Description);
+    }
+
+    [Fact]
+    public async Task Stranger_with_the_old_name_is_not_put_on_the_list()
+    {
+        await using var scene = await CreateListSceneAsync();
+        scene.RenameOnTemple("Alkolistt", "Acrophy");
+        await scene.TickAsync();
+        scene.Names.Record("Stranger", "Alkolistt", player: 2);
+        scene.RenameOnWom("Acrophy", "Alkolistt"); // An old list was synced.
+        for (var i = 0; i < 3; i++) await scene.TickAsync();
+        var warning = scene.Card(StaleTitle).State.Description;
+        Assert.Contains("```\nAcrophy\n```", warning);
+        Assert.Contains("```\nAcrophy\n```", scene.Card(ListTitle).State.Description);
     }
 
     private static async Task<RenameScene> CreateListSceneAsync(ulong role = 555)

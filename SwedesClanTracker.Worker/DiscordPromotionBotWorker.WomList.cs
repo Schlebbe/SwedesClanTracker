@@ -104,7 +104,7 @@ public partial class DiscordPromotionBotWorker
             // Not an old list if the player really took the old name back. One lookup settles it.
             var back = pair with { Previous = Current(pair), New = pair.Previous };
             var changedBack = cards.Any(x => x.Row.CreatedAt >= pair.At && x.Card.Kind == ListChanged && x.Card.Has(back.Previous, back.New)) ? true
-                : Warned(pair) ? false : await ChangedBackAsync(services, pair, ct);
+                : Warned(pair) ? false : await ChangedBackAsync(services, pair, back.Previous, ct);
             if (changedBack is null) return;
             if (changedBack.Value) changed.Add(back);
             else stale.Add(pair);
@@ -142,15 +142,14 @@ public partial class DiscordPromotionBotWorker
     private static void Save(LifecycleEvent row, WomListCard card) => row.MetadataJson = JsonUtil.Serialize(card);
 
     // Null means that WOM could not say, so nobody is told anything yet.
-    private async Task<bool?> ChangedBackAsync(IServiceProvider services, WomListPair pair, CancellationToken ct)
+    private async Task<bool?> ChangedBackAsync(IServiceProvider services, WomListPair pair, string current, CancellationToken ct)
     {
         if (services.GetService(typeof(IWomNameChangeClient)) is not IWomNameChangeClient wom) return false;
         var key = $"list:{pair.RequiredEventId}";
         if (_renameNotBefore.TryGetValue(key, out var notBefore) && DateTimeOffset.UtcNow < notBefore) return null;
         try
         {
-            var latest = WomNameChanges.Latest(await wom.FindNameChangesAsync(pair.Previous, ct), pair.Previous);
-            return latest is not null && WomNameChanges.SameName(latest.NewName, pair.Previous);
+            return WomNameChanges.ChangedBack(await wom.FindNameChangesAsync(pair.Previous, ct), pair.Previous, current);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or
             WiseOldManRateLimitException or OperationCanceledException)

@@ -44,6 +44,10 @@ is missing.
    10 minutes, 1 hour, 6 hours and daily, seven times in all. It asks about at
    most two players per scan, not at all if more than 15 names vanish together,
    and stops for every request while WOM rate limits.
+   A free name can be taken by somebody else. WOM records which account changed name,
+   so their changes are not mixed up with ours. If they join the clan under the old
+   name before Temple is updated, the rename stays open: WOM then has both names,
+   which one account cannot.
 3. If WOM has an approved record, the card says so and asks for the Temple
    update. Otherwise the card is a guess from rank, timing or stats. It says
    that, and it is replaced when a WOM record arrives.

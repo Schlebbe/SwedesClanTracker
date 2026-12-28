@@ -148,7 +148,9 @@ internal static class WomRenameLookup
         IReadOnlyCollection<string> knownNames, DateTimeOffset now, CancellationToken ct)
     {
         var changes = await wom.FindNameChangesAsync(state.Username, ct);
-        var record = WomNameChanges.Latest(changes, state.Username);
+        // If more than one account has left this name lately, ours is the one still in the clan.
+        var record = WomNameChanges.Away(changes, state.Username).Where(x => x.At >= state.MissingAt - OldestRecord)
+            .OrderByDescending(x => WomNameChanges.FindName(knownNames, x.NewName) is not null).FirstOrDefault();
         var attempts = state.Attempts + 1;
         var next = state with
         {
@@ -160,16 +162,16 @@ internal static class WomRenameLookup
             RenamedFrom = null,
             RenamedFromAt = null
         };
-        if (record is null) return next;
-        if (!WomNameChanges.SameName(record.OldName, state.Username))
-            return next with { RenamedFrom = record.OldName, RenamedFromAt = record.At };
-        if (record.At < state.MissingAt - OldestRecord) return next;
+        if (record is null)
+            return WomNameChanges.Into(changes, state.Username) is { } into
+                ? next with { RenamedFrom = into.OldName, RenamedFromAt = into.At } : next;
 
         // Two quick renames leave the middle name on neither roster.
         for (var step = 1; step < MaxRenamesInARow && WomNameChanges.FindName(knownNames, record.NewName) is null; step++)
         {
-            var later = WomNameChanges.Latest(await wom.FindNameChangesAsync(record.NewName, ct), record.NewName);
-            if (later is null || later.At < record.At || !WomNameChanges.SameName(later.OldName, record.NewName)) break;
+            var later = WomNameChanges.Away(await wom.FindNameChangesAsync(record.NewName, ct), record.NewName)
+                .FirstOrDefault(x => x.At >= record.At && WomNameChanges.SameAccount(x, record));
+            if (later is null) break;
             record = later;
         }
         if (WomNameChanges.SameName(record.NewName, state.Username)) return next;
