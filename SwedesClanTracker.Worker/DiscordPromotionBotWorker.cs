@@ -779,6 +779,9 @@ public partial class DiscordPromotionBotWorker(
                 .WithName(OutsideCommand)
                 .WithDescription("Mark players who aren't in the in-game clan, so WiseOldMan keeps them as Member.")
                 .AddOption("players", ApplicationCommandOptionType.String, "Comma-separated player names", isRequired: true);
+            var outsideList = new SlashCommandBuilder()
+                .WithName(OutsideListCommand)
+                .WithDescription("Show the Always Included list for the WiseOldMan plugin, ready to copy.");
             var remove = new SlashCommandBuilder()
                 .WithName("remove")
                 .WithDescription("Remove one or more players from both TempleOSRS and WiseOldMan.")
@@ -831,6 +834,7 @@ public partial class DiscordPromotionBotWorker(
             await socketGuild.CreateApplicationCommandAsync(update.Build());
             await socketGuild.CreateApplicationCommandAsync(add.Build());
             await socketGuild.CreateApplicationCommandAsync(outside.Build());
+            await socketGuild.CreateApplicationCommandAsync(outsideList.Build());
             await socketGuild.CreateApplicationCommandAsync(remove.Build());
             await socketGuild.CreateApplicationCommandAsync(templeAdd.Build());
             await socketGuild.CreateApplicationCommandAsync(templeRemove.Build());
@@ -9789,6 +9793,12 @@ public partial class DiscordPromotionBotWorker(
                 return;
             }
 
+            if (string.Equals(command.Data.Name, OutsideListCommand, StringComparison.OrdinalIgnoreCase))
+            {
+                await HandleOutsideListSlashCommandAsync(command);
+                return;
+            }
+
             if (string.Equals(command.Data.Name, "unignore", StringComparison.OrdinalIgnoreCase))
             {
                 await HandleWomUnignoreSlashCommandAsync(command);
@@ -11652,6 +11662,9 @@ Combo command: adds players to both TempleOSRS and Wise Old Man.
 **/outside <players>**
 For players who aren't in the in-game clan. Use it right after `/add`. The bot posts a new Always Included list, and promotions leave them as Member on Wise Old Man. It clears by itself if they join the clan in game; `/unignore` clears it by hand.
 
+**/outside-list**
+Shows you the current Always Included list, ready to copy into the Wise Old Man plugin.
+
 **/remove <players>**  
 Combo command: removes players from both TempleOSRS and Wise Old Man.
 
@@ -11898,6 +11911,7 @@ Shows all currently ignored players in:
                string.Equals(commandName, DiscordRankAuditCommandName, StringComparison.OrdinalIgnoreCase) ||
                string.Equals(commandName, RequeueCommand, StringComparison.OrdinalIgnoreCase) ||
                string.Equals(commandName, "wom-cache-refresh", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(commandName, OutsideListCommand, StringComparison.OrdinalIgnoreCase) ||
                string.Equals(commandName, "show-ignored", StringComparison.OrdinalIgnoreCase);
     }
 
@@ -11929,6 +11943,7 @@ Shows all currently ignored players in:
             string.Equals(commandName, "set-pets", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "add", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, OutsideCommand, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(commandName, OutsideListCommand, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "remove", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "temple-add", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "temple-remove", StringComparison.OrdinalIgnoreCase) ||

@@ -112,6 +112,10 @@ promotion or an in-game sync gives them a rank later. Until someone is marked th
 not on the posted list either. The first scan only records who is already there and
 announces nobody.
 
+`/outside-list` shows an admin the current list, ready to copy. Only they see the reply. It is
+the same list as on the cards, and says so if someone marked with `/outside` isn't on it yet or
+if a name on it isn't on WOM right now.
+
 The mark is the open `WOM_RANK_MISMATCH_IGNORED` row with `Outside` set. While it holds,
 approving a promotion updates only the database and leaves WOM alone. It clears by itself
 when WOM shows a clan rank, because an in-game sync gives everybody in the clan theirs;

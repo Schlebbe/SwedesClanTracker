@@ -1,3 +1,5 @@
+using System.Text.Json;
+using Discord;
 using Discord.WebSocket;
 using Microsoft.EntityFrameworkCore;
 using SwedesClanTracker.Core;
@@ -7,6 +9,7 @@ namespace SwedesClanTracker.Worker;
 public partial class DiscordPromotionBotWorker
 {
     private const string OutsideCommand = "outside";
+    private const string OutsideListCommand = "outside-list";
     // Right after /add the tracker doesn't know the player yet, so the request waits for them.
     private const string OutsideRequestedEventType = "OUTSIDE_PLAYER_REQUESTED";
     private static readonly TimeSpan OutsideRequestLifetime = TimeSpan.FromDays(1);
@@ -51,6 +54,40 @@ public partial class DiscordPromotionBotWorker
         }
         await db.SaveChangesAsync(ct);
         return string.Join("\n", lines);
+    }
+
+    private async Task HandleOutsideListSlashCommandAsync(SocketSlashCommand command)
+    {
+        await using var scope = scopeFactory.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
+        var womRoles = await ReadWomRolesForRenamesAsync(scope.ServiceProvider, CancellationToken.None);
+        await RespondAndAutoDeleteAsync(command, await BuildOutsideListEmbedAsync(db, womRoles, CancellationToken.None), ephemeral: true);
+    }
+
+    // The names that the last scan kept, so this is the same list as on the cards.
+    private static async Task<Embed> BuildOutsideListEmbedAsync(TrackerDbContext db, IReadOnlyDictionary<string, string>? womRoles, CancellationToken ct)
+    {
+        var builder = new EmbedBuilder().WithTitle("Always Included list").WithColor(new Color(59, 130, 246));
+        var row = await db.LifecycleEvents.AsNoTracking().FirstOrDefaultAsync(x => x.EventType == WomListNamesEventType, ct);
+        if (row is null || JsonSerializer.Deserialize<WomListNames>(row.MetadataJson) is not { } remembered)
+            return builder.WithDescription("The bot hasn't read the list yet. Try again in a few minutes.").Build();
+
+        string[] names = [.. remembered.Names.Order(StringComparer.OrdinalIgnoreCase)];
+        var text = names.Length == 0 ? "The list is empty."
+            : $"{names.Length} {(names.Length == 1 ? "player" : "players")}. Paste this into **Always Included** in the Wise Old Man plugin.\n```\n{string.Join(", ", names)}\n```";
+        static string Quote(IEnumerable<string> values) => string.Join(", ", values.Select(x => $"`{EscapeInlineCode(x)}`"));
+
+        var waiting = (await db.LifecycleEvents.AsNoTracking().Where(x => x.EventType == OutsideRequestedEventType && x.Status == "OPEN").ToListAsync(ct))
+            .Select(x => PickLifecycleValue(ReadLifecycleMetadata(x.MetadataJson), "Username") ?? "")
+            .Where(x => x.Length > 0 && WomNameChanges.FindName(names, x) is null).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (waiting.Count > 0) text += $"\nNot on the list yet: {Quote(waiting)}. Marked with `/outside`, and added as soon as the tracker has them.";
+
+        // After a sync with an old list the right name is gone too. The warning explains that one.
+        var stale = await ReadStaleWomListNamesAsync(db, ct);
+        var gone = womRoles is null ? [] : names.Where(x => WomNameChanges.FindName(womRoles.Keys, x) is null &&
+            !stale.Any(change => WomNameChanges.SameName(change.New, x))).ToList();
+        if (gone.Count > 0) text += $"\nNot on Wise Old Man right now: {Quote(gone)}. If they left or changed name, a card with a new list follows.";
+        return builder.WithDescription(text).Build();
     }
 
     private static async Task MarkRequestedOutsidePlayersAsync(TrackerDbContext db, IReadOnlyDictionary<string, string> womRoles, CancellationToken ct)

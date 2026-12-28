@@ -124,6 +124,15 @@ public sealed partial class DiscordMissingActionBehaviorTests
                 .Invoke(null, [db, names, "tester", CancellationToken.None])!;
         }
 
+        // What /outside-list answers.
+        public async Task<string> ListCommandAsync(bool womAnswers = true)
+        {
+            await using var db = Db();
+            var roles = womAnswers ? await Wom.GetMemberRolesAsync(default) : null;
+            return (await (Task<Discord.Embed>)typeof(DiscordPromotionBotWorker).GetMethod("BuildOutsideListEmbedAsync", BindingFlags.Static | BindingFlags.NonPublic)!
+                .Invoke(null, [db, roles, CancellationToken.None])!).Description;
+        }
+
         public async Task<int> OpenMismatchesAsync(string username)
         {
             await using var db = Db();
@@ -1964,6 +1973,48 @@ public sealed partial class DiscordMissingActionBehaviorTests
         await scene.PressListAsync(card, 77);
         await scene.TickAsync();
         Assert.StartsWith("Updated (1 of 3)", Status(scene.Card(ListTitle).State));
+    }
+
+    [Fact]
+    public async Task List_command_shows_the_same_list_as_the_cards()
+    {
+        await using var scene = await RenameScene.CreateAsync(role: 555, womRole: "member");
+        Assert.Contains("hasn't read the list yet", await scene.ListCommandAsync());
+        await scene.TickAsync();
+        Assert.StartsWith("1 player. ", await scene.ListCommandAsync());
+        Assert.EndsWith("```\nAlkolistt\n```", await scene.ListCommandAsync());
+
+        // Asked for right after /outside, before the scan has added them.
+        await scene.AddPlayerAsync("Zaxxs", "member");
+        await scene.OutsideAsync("zaxxs");
+        Assert.Contains("```\nAlkolistt\n```\nNot on the list yet: `Zaxxs`.", await scene.ListCommandAsync(), StringComparison.OrdinalIgnoreCase);
+        await TickTimesAsync(scene, 2);
+        Assert.EndsWith("```\nAlkolistt, Zaxxs\n```", await scene.ListCommandAsync());
+
+        scene.RenameOnWom("Alkolistt", "Acrophy");
+        scene.Names.Record("Alkolistt", "Acrophy");
+        await TickTimesAsync(scene, 2);
+        Assert.EndsWith("```\nAcrophy, Zaxxs\n```", await scene.ListCommandAsync());
+        Assert.Contains("```\nAcrophy, Zaxxs\n```", scene.Card(ListTitle).State.Description);
+
+        // An old list still means the new names, and the warning already explains why one is gone.
+        scene.RenameOnWom("Acrophy", "Alkolistt");
+        await TickTimesAsync(scene, 2);
+        Assert.True(scene.Has(StaleTitle));
+        Assert.EndsWith("```\nAcrophy, Zaxxs\n```", await scene.ListCommandAsync());
+        scene.RenameOnWom("Alkolistt", "Acrophy");
+        await scene.TickAsync();
+
+        // Gone, and nobody has decided why. Without an answer from WOM nothing is claimed.
+        var card = scene.Card(ListTitle);
+        foreach (var user in scene.People.Keys) await scene.PressListAsync(card, user);
+        scene.Wom.Roles.Remove("Zaxxs");
+        await scene.TickAsync();
+        Assert.Contains("Not on Wise Old Man right now: `Zaxxs`.", await scene.ListCommandAsync());
+        Assert.EndsWith("```\nAcrophy, Zaxxs\n```", await scene.ListCommandAsync(womAnswers: false));
+        await scene.RemoveAsync("Zaxxs");
+        await TickTimesAsync(scene, 2);
+        Assert.EndsWith("```\nAcrophy\n```", await scene.ListCommandAsync());
     }
 
     [Fact]

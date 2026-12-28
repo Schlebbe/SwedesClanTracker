@@ -259,6 +259,7 @@ public sealed class DiscordRankAuditPrivacyTests
         var trace = await DispatchAsync("help");
         var text = trace.Packets[1].GetProperty("embeds")[0].GetProperty("description").GetString()!;
         Assert.Contains("**/outside <players>**", text);
+        Assert.Contains("**/outside-list**", text);
         Assert.InRange(text.Length, 1, EmbedBuilder.MaxDescriptionLength);
     }
 
@@ -271,6 +272,19 @@ public sealed class DiscordRankAuditPrivacyTests
         Assert.Equal((true, member), trace.Decision);
         Assert.Equal(member ? "`Fixture` will be marked as outside the in-game clan in a moment. The new Always Included list follows." : null,
             member ? trace.Packets[1].GetProperty("content").GetString() : null);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Outside_list_command_is_private_and_for_admins(bool member)
+    {
+        var trace = await DispatchAsync("outside-list", member: member);
+        Assert.Equal((true, member), trace.Decision);
+        Assert.True(IsPrivate(trace.Packets[0].GetProperty("data")));
+        Assert.All(trace.Packets.Skip(1), x => Assert.True(IsPrivate(x)));
+        if (member) Assert.Equal("Always Included list", trace.Packets[1].GetProperty("embeds")[0].GetProperty("title").GetString());
+        else Assert.DoesNotContain(trace.Packets, x => x.ToString().Contains("Always Included"));
     }
 
     [Fact]
