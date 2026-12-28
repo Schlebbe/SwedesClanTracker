@@ -15,6 +15,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
     [Theory]
     [InlineData("confirm", 1, 0, true)]
     [InlineData("decline", 1, 0, true)]
+    [InlineData("mismatch-ignored", 1, 0, true)]
     [InlineData("stale-click", 1, 0, true)]
     [InlineData("pet-rank", 1, 1, true)]
     [InlineData("pets-unavailable", 1, 1, false)]
@@ -98,6 +99,11 @@ public sealed partial class DiscordMissingActionBehaviorTests
         if (scenario == "old-unrelated")
             read.Add(new LifecycleEvent { PlayerId = anchor.Id, EventType = "WOM_MISSING_ACTION_REQUIRED",
                 CreatedAt = DateTimeOffset.UtcNow.AddHours(-7), MetadataJson = JsonUtil.Serialize(new { anchor.Username }) });
+        // The usual state of a tracked player outside the in-game clan.
+        if (scenario == "mismatch-ignored")
+            read.Add(new LifecycleEvent { PlayerId = old.Id, EventType = "WOM_RANK_MISMATCH_IGNORED",
+                CreatedAt = DateTimeOffset.UtcNow.AddMonths(-1),
+                MetadataJson = JsonUtil.Serialize(new { Player = old.Username, ExpectedRank = "Brigadier", ActualWomRole = "member" }) });
         if (scenario == "ignored")
             read.Add(new LifecycleEvent { PlayerId = anchor.Id, EventType = "WOM_ONLY_IGNORED",
                 CreatedAt = DateTimeOffset.UtcNow, MetadataJson = joined.MetadataJson });
