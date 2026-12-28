@@ -1082,6 +1082,35 @@ public class TrackerSyncServiceTests
     }
 
     [Fact]
+    public async Task An_ignored_alt_with_a_higher_wom_rank_is_promoted_in_the_database_and_stays_ignored()
+    {
+        await using var db = CreateDbContext();
+        var player = new Player { Username = "Alt", CurrentRank = "Captain", EligibleRank = "Captain", Status = PlayerStatus.ACTIVE };
+        db.Players.Add(player);
+        await db.SaveChangesAsync();
+        db.LifecycleEvents.Add(new LifecycleEvent { PlayerId = player.Id, EventType = "WOM_RANK_MISMATCH_IGNORED" });
+        await db.SaveChangesAsync();
+        var wom = new FakeWiseOldManClient(new Dictionary<string, string> { [player.Username] = "colonel" });
+        var service = new TrackerSyncService(db, new FakeTempleClient([], new PlayerStatsDto(2200, 1250, 0, 0)), wom);
+
+        await service.ProcessPlayerAsync(player.Id, CancellationToken.None);
+        var candidate = await db.PromotionCandidates.SingleAsync();
+        Assert.Equal("General", candidate.NewRank);
+        Assert.Equal(PromotionCandidateType.wom_already_at_new_rank, candidate.CandidateType);
+
+        // Neither a WOM read nor a write is needed for a stored higher rank.
+        var approval = await new PromotionApprovalService(db, wom).ApproveAsync(candidate, player, "tester", "discord", default);
+        Assert.True(approval.Approved, approval.Details);
+        await service.ProcessPlayerAsync(player.Id, CancellationToken.None);
+
+        db.ChangeTracker.Clear();
+        Assert.Equal("General", (await db.Players.SingleAsync()).CurrentRank);
+        Assert.False(await db.PromotionCandidates.AnyAsync(x => x.Status == PromotionStatus.PENDING));
+        Assert.True(await db.LifecycleEvents.AnyAsync(x => x.EventType == "WOM_RANK_MISMATCH_IGNORED" && x.Status == "OPEN"));
+        Assert.False(await db.LifecycleEvents.AnyAsync(x => x.EventType == "WOM_RANK_MISMATCH_REQUIRED" && x.Status == "OPEN"));
+    }
+
+    [Fact]
     public async Task ProcessPlayerAsync_persists_database_only_promotion_classification()
     {
         await using var db = CreateDbContext();

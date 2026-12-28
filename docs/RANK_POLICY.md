@@ -74,15 +74,20 @@ ID) with the current pet value, without changing that snapshot. An open
 rename review involving the player can block approval.
 
 Approval can update Wise Old Man (WOM) as well as local standing. A stored
-exact match always remains a database-only approval. It skips even the WOM
+clan rank **at or above** the target always remains a database-only approval
+(for example an alt that holds a higher rank than its own stats earn): the
+standing changes, WOM does not. It skips even the WOM
 read unless a prior write for this member is unresolved. In that case the
-fresh role must match the target; if not, verify the roster and dismiss the
+fresh role must match the target exactly; if not, verify the roster and dismiss the
 stale proposal before requesting a new one. A stored observation
 (`WomRoleAtEvaluation`) is not permission to overwrite a live role. Any
 approval that might write to WOM, including a retry or a candidate with an
 unknown role, first checks a fresh roster.
 
-- A fresh match needs no role write. A known lower clan rank allows a
+- A fresh match or a higher clan rank needs no role write, whatever role
+  the proposal stored. When WOM stays higher, an ignored mismatch remains
+  ignored; without an ignore, the next sync opens a mismatch with the new
+  standing. A known lower clan rank allows a
   promotion write. If the fresh role is `Member`, review the player and
   approve **individually** on the Discord card or through the single
   web approval endpoint. `approve-all` skips this player, leaves the proposal
@@ -91,8 +96,9 @@ unknown role, first checks a fresh roster.
   For example, a proposal created for `Member` can proceed in bulk if WOM
   now shows a lower clan rank. The reverse requires individual approval.
   Neither action bypasses an unresolved write or a verified rank floor.
-- An unavailable roster, absent member, higher rank, or protected role leaves
-  the promotion pending. Ignoring a mismatch does not authorize a downgrade.
+- An unavailable roster, absent member or protected role leaves the promotion
+  pending. So does a higher rank while an earlier role write or verified
+  observation for this member is unresolved. Ignoring a mismatch does not authorize a downgrade.
 - The approval event records the role used for the decision. A fresh check
   and a role write are separate requests, not a conditional update. Neither
   verifies an in-game change or a Discord role.

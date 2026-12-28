@@ -2144,6 +2144,52 @@ public sealed partial class DiscordMissingActionBehaviorTests
     }
 
     [Fact]
+    public async Task An_older_card_for_an_alt_with_a_higher_wom_rank_shows_and_applies_a_database_only_approval()
+    {
+        await using var db = CreateDbContext();
+        var player = new Player
+        {
+            Username = "Alt", CurrentRank = "Captain", EligibleRank = "General", Status = PlayerStatus.ACTIVE,
+            Snapshots = { new PlayerSnapshot { Timestamp = DateTimeOffset.UtcNow, Ehb = 1250 } }
+        };
+        // Stored before higher WOM ranks counted as database only.
+        var candidate = new PromotionCandidate
+        {
+            Player = player, OldRank = "Captain", NewRank = "General", Reason = "EHB", CreatedAt = DateTimeOffset.UtcNow,
+            CandidateType = PromotionCandidateType.needs_wom_rank_update, WomRoleAtEvaluation = "colonel"
+        };
+        db.Add(candidate);
+        await db.SaveChangesAsync();
+        db.Add(new LifecycleEvent { PlayerId = player.Id, EventType = "WOM_RANK_MISMATCH_IGNORED" });
+        await db.SaveChangesAsync();
+        var wom = new FakeWiseOldManClient(new Dictionary<string, string?> { [player.Username] = "colonel" });
+        var state = new FakeMessageState();
+        var channel = CreateFakeMessageChannel(state, 321UL, 900UL);
+        await using var provider = new ServiceCollection()
+            .AddSingleton(db)
+            .AddSingleton<IPromotionApprovalService>(new PromotionApprovalService(db, wom))
+            .BuildServiceProvider();
+        var worker = CreateWorker(provider, new RecordingHttpClientFactory(), new DiscordPromotionBotWorkerTestHooks
+        {
+            ResolveMessageChannelAsync = _ => Task.FromResult<object?>(channel),
+            RespondToComponentAsync = (_, _, _) => Task.CompletedTask,
+            UpdateComponentMessageAsync = (_, _) => Task.CompletedTask
+        });
+        SetWorkerDiscordState(worker, 321UL);
+
+        await InvokePrivateAsync(worker, "PostPendingPromotionCandidates", CancellationToken.None);
+        Assert.Equal("Database only", Assert.Single(state.SentEmbed!.Fields, x => x.Name == "Update Target").Value);
+
+        await InvokeHandlerAsync(worker, "ProcessButtonActionAsync", CreateComponent(), ["promo", "approve", candidate.Id.ToString()]);
+
+        db.ChangeTracker.Clear();
+        Assert.Equal(0, wom.Writes);
+        Assert.Equal("General", (await db.Players.SingleAsync()).CurrentRank);
+        Assert.Equal(PromotionStatus.APPROVED, (await db.PromotionCandidates.SingleAsync()).Status);
+        Assert.Equal("OPEN", (await db.LifecycleEvents.SingleAsync(x => x.EventType == "WOM_RANK_MISMATCH_IGNORED")).Status);
+    }
+
+    [Fact]
     public async Task Manual_pets_reproposes_a_target_from_the_new_standing_without_waiting_for_sync()
     {
         await using var db = CreateDbContext();
@@ -2216,9 +2262,8 @@ public sealed partial class DiscordMissingActionBehaviorTests
     [InlineData(true, false)]
     [InlineData(false, false)]
     [InlineData(false, true)]
-    [InlineData(false, true, "iMp")]
     public async Task Stale_promotion_button_does_not_record_an_action_or_offer_a_discord_rank_change(
-        bool legacy, bool validTrackerRank, string current = "Captain")
+        bool legacy, bool validTrackerRank)
     {
         await using var db = CreateDbContext();
         var player = new Player { Username = "Synthetic", CurrentRank = "Captain", EligibleRank = "Captain", Status = PlayerStatus.ACTIVE };
@@ -2243,7 +2288,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
 
         var responses = new List<string>();
         var http = new RecordingHttpClientFactory();
-        var wom = new FakeWiseOldManClient(new Dictionary<string, string?> { [player.Username] = current });
+        var wom = new FakeWiseOldManClient(new Dictionary<string, string?> { [player.Username] = "iMp" });
         await using var provider = new ServiceCollection()
             .AddSingleton(db)
             .AddSingleton<IPromotionApprovalService>(new PromotionApprovalService(db, wom))
@@ -2259,7 +2304,7 @@ public sealed partial class DiscordMissingActionBehaviorTests
 
         await InvokeHandlerAsync(worker, "ProcessButtonActionAsync", CreateComponent(), ["promo", "approve", candidate.Id.ToString()]);
 
-        var reason = !validTrackerRank ? "upward promotion" : current == "Captain" ? "higher" : "protected";
+        var reason = validTrackerRank ? "protected" : "upward promotion";
         Assert.Contains(reason, Assert.Single(responses), StringComparison.OrdinalIgnoreCase);
         Assert.Equal(0, wom.Writes);
         Assert.Equal(0, http.RequestCount);

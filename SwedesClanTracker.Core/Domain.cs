@@ -176,6 +176,12 @@ public static class RankRules
         return string.Equals(NormalizeRankName(left), NormalizeRankName(right), StringComparison.OrdinalIgnoreCase);
     }
 
+    // Alts can hold a higher clan rank in WOM than their own stats earn.
+    // RankOrder alone cannot tell: unknown and special roles also sort at zero.
+    public static bool IsWomRankAbove(string? womRole, string rank) =>
+        IsKnownClanRank(womRole ?? "") && IsKnownClanRank(rank) && RankOrder(womRole!) > RankOrder(rank);
+
+    // wom_already_at_new_rank means "at or above": the approval is database only.
     public static PromotionCandidateType ClassifyPromotionCandidate(string newRank, string? womRole)
     {
         if (string.IsNullOrWhiteSpace(womRole)) return PromotionCandidateType.unknown_wom_role;
@@ -183,7 +189,8 @@ public static class RankRules
         if (IsSpecialWomRole(womRole)) return PromotionCandidateType.unknown_wom_role;
         if (!IsKnownClanRank(womRole)) return PromotionCandidateType.unknown_wom_role;
 
-        return string.Equals(NormalizeRankName(newRank), NormalizeRankName(womRole), StringComparison.OrdinalIgnoreCase)
+        return string.Equals(NormalizeRankName(newRank), NormalizeRankName(womRole), StringComparison.OrdinalIgnoreCase) ||
+               IsWomRankAbove(womRole, newRank)
             ? PromotionCandidateType.wom_already_at_new_rank
             : PromotionCandidateType.needs_wom_rank_update;
     }
