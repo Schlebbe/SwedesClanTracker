@@ -49,6 +49,7 @@ public partial class DiscordPromotionBotWorker
             // Without WOM's roster nothing can be said about where the new name is.
             await WomRenameLookup.RunAsync(db, lookups, womRoles is null ? [] : [.. womRoles.Keys, .. temple.Usernames],
                 logger, DateTimeOffset.UtcNow, ct);
+            if (womRoles is not null && temple.Succeeded) await CloseRenamesOfLeaversAsync(db, womRoles, temple, ct);
             foreach (var pair in await FindRenamesRecordedByWomAsync(db, womRoles, temple, ct))
                 await ReserveTempleNameChangeAsync(db, pair, ct);
         }
@@ -58,6 +59,52 @@ public partial class DiscordPromotionBotWorker
             ?? await MemberRenameEvidence.VerifiedAsync(db, ct);
         if (guess is not null && await MayGuessRenameAsync(db, services, guess, ct))
             await ReserveTempleNameChangeAsync(db, guess, ct);
+    }
+
+    // Someone can leave between their rename and the Temple update. Following the card
+    // would then put them back, and it would hold back the missing card that fits.
+    private static async Task CloseRenamesOfLeaversAsync(TrackerDbContext db, IReadOnlyDictionary<string, string> womRoles,
+        TempleRosterLookupResult temple, CancellationToken ct)
+    {
+        var open = await db.LifecycleEvents.AsNoTracking().Where(x =>
+            x.EventType == TempleNameChangeReviewEventTypes.Required && x.Status == "OPEN").ToListAsync(ct);
+        foreach (var shown in open)
+        {
+            if (ReadTempleDetection(shown) is not { WomNameChangeId: not null } pair || IsTempleNameChangeConfirmed(ReadLifecycleMetadata(shown.MetadataJson)) ||
+                WomNameChanges.FindName(womRoles.Keys, pair.NewUsername) is not null || WomNameChanges.FindName(womRoles.Keys, pair.PreviousUsername) is not null ||
+                WomNameChanges.FindName(temple.Usernames, pair.NewUsername) is not null) continue;
+            var removed = await db.Players.AnyAsync(x => x.Id == pair.PreviousPlayerId && x.Status == PlayerStatus.REMOVED_CONFIRMED, ct);
+            if (!removed && !await WomRenameLookup.IsGoneAsync(db, pair.PreviousPlayerId, pair.PreviousUsername, pair.NewUsername, ct)) continue;
+
+            await using var tx = await ReviewCases.LockAsync(db, ct, shown.PlayerId);
+            var required = await db.LifecycleEvents.SingleAsync(x => x.Id == shown.Id, ct);
+            await db.Entry(required).ReloadAsync(ct);
+            // Somebody may have pressed the button in the meantime.
+            if (required.Status != "OPEN" || required.MetadataJson != shown.MetadataJson) continue;
+            var metadata = JsonNode.Parse(required.MetadataJson)!.AsObject();
+            metadata["LeftAt"] = DateTimeOffset.UtcNow;
+            required.MetadataJson = metadata.ToJsonString();
+            required.Status = "DONE";
+            await db.SaveChangesAsync(ct);
+            if (tx is not null) await tx.CommitAsync(ct);
+        }
+    }
+
+    // The name WOM has for a missing player, unless an admin said that it is wrong.
+    // Adding them back under the old name would only create an empty profile.
+    private static async Task<string?> ReadChangedNameAsync(TrackerDbContext db, Player player, CancellationToken ct)
+    {
+        if (await WomRenameLookup.LatestAsync(db, player.Id, player.Username, ct) is not { RecordId: { } id, NewUsername: { } name }) return null;
+        var decisions = await db.LifecycleEvents.AsNoTracking().Where(x => x.PlayerId == player.Id &&
+            x.EventType == TempleNameChangeReviewEventTypes.ActionApplied).ToListAsync(ct);
+        return decisions.Any(x => MetadataStringEquals(x.MetadataJson, "Action", "decline") &&
+            MetadataStringEquals(x.MetadataJson, "WomNameChangeId", id.ToString())) ? null : name;
+    }
+
+    private static void AddChangedNameField(EmbedBuilder builder, string? changedName)
+    {
+        if (changedName is not null)
+            builder.AddField("Changed name", $"Wise Old Man says they are now called `{EscapeInlineCode(changedName)}`.");
     }
 
     private static async Task<IReadOnlyList<TempleNameChangeDetection>> FindRenamesRecordedByWomAsync(
@@ -158,7 +205,8 @@ public partial class DiscordPromotionBotWorker
         if (hasPrevious)
             return Result(TempleRenameState.NotUpdated, $"Temple still shows `{previous}`. Change the name on Temple, then press the button again.");
         if (onTemple is null)
-            return Result(TempleRenameState.NotUpdated, $"Neither `{previous}` nor `{next}` is in our Temple group. Add `{next}` there, then press the button again.");
+            return Result(TempleRenameState.NotUpdated, $"Neither `{previous}` nor `{next}` is in our Temple group. " +
+                $"Add `{next}` there, then press the button again. If they have left the clan, do nothing: this card goes away by itself.");
 
         var saved = await db.PlayerSnapshots.AsNoTracking().Where(x => x.PlayerId == pair.PreviousPlayerId)
             .OrderByDescending(x => x.Timestamp).ThenByDescending(x => x.Id).FirstOrDefaultAsync(ct);
@@ -552,7 +600,9 @@ public partial class DiscordPromotionBotWorker
                 handled.Any(x => x.EventType == TempleNameChangeReviewEventTypes.ActionApplied && x.CreatedAt > now.AddMinutes(-2) &&
                     MetadataIntEquals(x.MetadataJson, "RequiredEventId", id))) continue;
             await SuppressTempleNameChangeNoisyCardAsync(db, required, post, pair.PreviousUsername, pair.NewUsername, ct,
-                "No longer needed: something changed. If there is more to do, a newer card says so.", finished: true);
+                string.IsNullOrWhiteSpace(PickLifecycleValue(ReadLifecycleMetadata(required.MetadataJson), "LeftAt"))
+                    ? "No longer needed: something changed. If there is more to do, a newer card says so."
+                    : $"No longer needed: {pair.NewUsername} has left the clan.", finished: true);
             await db.SaveChangesAsync(ct);
         }
     }

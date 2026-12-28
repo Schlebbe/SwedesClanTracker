@@ -6474,6 +6474,8 @@ public partial class DiscordPromotionBotWorker(
                 .AddField("Temple", "Missing", true)
                 .AddField("WiseOldMan", FormatWomMembership(womAdded), true)
                 .AddField("Pets", pets > 0 ? pets.ToString() : "N/A", true);
+            var changedName = await ReadChangedNameAsync(db, player, ct);
+            AddChangedNameField(embedBuilder, changedName);
             AddDiscordGuessField(embedBuilder, "Player", discordGuess);
             var embed = embedBuilder
                 .AddField("Last Synced (Swedish Time)", FormatSwedishTime(player.LastSynced), false)
@@ -6489,13 +6491,15 @@ public partial class DiscordPromotionBotWorker(
                 PlayerStatus = player.Status.ToString(),
                 Temple = "Missing",
                 Wom = FormatWomMembership(womAdded),
+                ChangedName = changedName,
                 DiscordGuess = FormatDiscordGuessForFingerprint(discordGuess),
                 Pets = pets,
                 LastSynced = FormatSwedishTime(player.LastSynced)
             });
 
-            var buttons = new ComponentBuilder()
-                .WithButton("Add back to Temple", $"missing:add:{player.Id}:{review.Version}", ButtonStyle.Success)
+            var buttons = new ComponentBuilder();
+            if (changedName is null) buttons.WithButton("Add back to Temple", $"missing:add:{player.Id}:{review.Version}", ButtonStyle.Success);
+            buttons
                 .WithButton("Review rename", $"missingrename:choose:{player.Id}:{review.Version}", ButtonStyle.Primary)
                 .WithButton("Remove from WOM (keep history)", $"missing:remove:{player.Id}:{review.Version}", ButtonStyle.Danger);
 
@@ -6745,6 +6749,8 @@ public partial class DiscordPromotionBotWorker(
                 .AddField("Temple", templeAdded is true ? "Added" : "Missing", true)
                 .AddField("WiseOldMan", "Missing", true)
                 .AddField("Pets", pets > 0 ? pets.ToString() : "N/A", true);
+            var changedName = await ReadChangedNameAsync(db, player, ct);
+            AddChangedNameField(embedBuilder, changedName);
             AddDiscordGuessField(embedBuilder, "Player", discordGuess);
             var embed = embedBuilder
                 .AddField("Last Synced (Swedish Time)", FormatSwedishTime(player.LastSynced), false)
@@ -6760,13 +6766,15 @@ public partial class DiscordPromotionBotWorker(
                 PlayerStatus = player.Status.ToString(),
                 Temple = templeAdded is true ? "Added" : "Missing",
                 Wom = "Missing",
+                ChangedName = changedName,
                 DiscordGuess = FormatDiscordGuessForFingerprint(discordGuess),
                 Pets = pets,
                 LastSynced = FormatSwedishTime(player.LastSynced)
             });
 
-            var buttons = new ComponentBuilder()
-                .WithButton("Reinstate in WiseOldMan", $"wommissing:reinstate:{player.Id}:{review.Version}", ButtonStyle.Success)
+            var buttons = new ComponentBuilder();
+            if (changedName is null) buttons.WithButton("Reinstate in WiseOldMan", $"wommissing:reinstate:{player.Id}:{review.Version}", ButtonStyle.Success);
+            buttons
                 .WithButton("Review rename", $"missingrename:choose:{player.Id}:{review.Version}", ButtonStyle.Primary)
                 .WithButton("Remove from Temple (keep history)", $"wommissing:remove:{player.Id}:{review.Version}", ButtonStyle.Danger);
 

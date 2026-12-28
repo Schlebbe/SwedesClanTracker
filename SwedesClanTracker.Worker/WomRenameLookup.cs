@@ -15,7 +15,8 @@ internal static class WomRenameLookup
     private const int MaxNewNamesPerPass = 15;
     private const int MaxRenamesInARow = 3;
     private static readonly TimeSpan NewestEpisode = TimeSpan.FromDays(4);
-    private static readonly TimeSpan RecheckGoneName = TimeSpan.FromHours(6);
+    // The new name can leave the rosters too: another rename, or they left the clan.
+    private static readonly TimeSpan[] RecheckGoneName = [TimeSpan.FromMinutes(10), TimeSpan.FromHours(6), TimeSpan.FromDays(1)];
     // A name can be reused, so an old record says nothing about today's owner.
     private static readonly TimeSpan OldestRecord = TimeSpan.FromDays(14);
     private static readonly TimeSpan[] RetryAfter =
@@ -53,6 +54,15 @@ internal static class WomRenameLookup
             .OrderByDescending(x => x.Id).Take(5).ToListAsync(ct);
         return rows.Select(Read).FirstOrDefault(x => x is not null && WomNameChanges.SameName(x.Username, username));
     }
+
+    /// <summary>
+    /// Whether WOM was asked again after the new name had left the rosters, and still
+    /// knows no later name. Then they did not change name once more; they left.
+    /// </summary>
+    public static async Task<bool> IsGoneAsync(TrackerDbContext db, int playerId, string username, string newUsername, CancellationToken ct) =>
+        (await db.LifecycleEvents.AsNoTracking().Where(x => x.PlayerId == playerId && x.EventType == EventType).ToListAsync(ct))
+        .Select(Read).Count(x => x is not null && WomNameChanges.SameName(x.Username, username) &&
+            WomNameChanges.SameName(x.NewUsername, newUsername)) > 1;
 
     public static async Task RunAsync(TrackerDbContext db, IWomNameChangeClient wom, IReadOnlyCollection<string> knownNames,
         ILogger logger, DateTimeOffset now, CancellationToken ct)
@@ -107,7 +117,7 @@ internal static class WomRenameLookup
         var cutoff = now - NewestEpisode;
         var missing = await (from row in db.LifecycleEvents.AsNoTracking()
             join player in db.Players on row.PlayerId equals player.Id
-            where row.Status == "OPEN" && MissingTypes.Contains(row.EventType) && row.CreatedAt >= cutoff &&
+            where row.Status == "OPEN" && MissingTypes.Contains(row.EventType) &&
                 player.Status == PlayerStatus.MISSING_PENDING_REVIEW
             select new { row.Id, row.PlayerId, row.CreatedAt, player.Username }).ToListAsync(ct);
         if (missing.Count == 0) return;
@@ -121,19 +131,24 @@ internal static class WomRenameLookup
         {
             // A second roster can lose the same name later. That is still one episode.
             var first = episode.MinBy(x => x.Id)!;
-            if (known.Any(x => x.PlayerId == episode.Key && (x.Status == "OPEN" ||
-                    x.State is { } state && WomNameChanges.SameName(state.Username, first.Username) &&
-                    episode.Any(row => row.Id == state.EpisodeEventId || row.CreatedAt <= state.CheckedAt) &&
-                    !HasMovedOn(state)))) continue;
+            var mine = known.Where(x => x.PlayerId == episode.Key).ToList();
+            if (mine.Any(x => x.Status == "OPEN")) continue;
+            var asked = mine.Select(x => x.State).OfType<State>().Where(x => WomNameChanges.SameName(x.Username, first.Username) &&
+                episode.Any(row => row.Id == x.EpisodeEventId || row.CreatedAt <= x.CheckedAt)).OrderBy(x => x.CheckedAt).ToList();
+            if (asked.Count == 0 ? episode.All(x => x.CreatedAt < cutoff) : !HasMovedOn(asked)) continue;
             added.Add(new LifecycleEvent
             {
                 PlayerId = episode.Key, EventType = EventType, Status = "OPEN", CreatedAt = now,
                 MetadataJson = JsonUtil.Serialize(new State(first.Username, first.Id, episode.Min(x => x.CreatedAt)))
             });
         }
-        // The new name left the rosters as well, so they may have changed name again.
-        bool HasMovedOn(State state) => state.NewUsername is not null && state.CheckedAt < now - RecheckGoneName &&
-            knownNames.Count > 0 && WomNameChanges.FindName(knownNames, state.NewUsername) is null;
+        bool HasMovedOn(List<State> asked)
+        {
+            var last = asked[^1];
+            var times = asked.Count(x => last.NewUsername is not null && WomNameChanges.SameName(x.NewUsername, last.NewUsername));
+            return times > 0 && times <= RecheckGoneName.Length && last.CheckedAt < now - RecheckGoneName[times - 1] &&
+                knownNames.Count > 0 && WomNameChanges.FindName(knownNames, last.NewUsername) is null;
+        }
 
         if (added.Count > MaxNewNamesPerPass)
         {

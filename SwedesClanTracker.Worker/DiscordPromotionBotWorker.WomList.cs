@@ -24,6 +24,8 @@ public partial class DiscordPromotionBotWorker
 
     private sealed record WomListCard(string Kind, WomListChange[] Changes, string[] Names)
     {
+        // Players who left while the list was being taken. They are not in Names.
+        public WomListChange[] Left { get; init; } = [];
         public Dictionary<ulong, string> People { get; init; } = [];
         public Dictionary<ulong, DateTimeOffset> Updated { get; init; } = [];
         // Set when nobody has to act on this card any more.
@@ -118,7 +120,34 @@ public partial class DiscordPromotionBotWorker
             if (card.Changes.All(change => !OnWom(change.Previous) || OnWom(change.New)))
                 Save(row, card with { ClosedText = "Fixed: Wise Old Man has the right name again." });
 
-        var unposted = changed.Where(x => !cards.Any(card => card.Card.Kind == ListChanged && card.Card.Has(x.Previous, x.New))).ToList();
+        // The list that people are taking right now must not bring back someone who left.
+        var waiting = cards.Where(x => x.Row.Status == "OPEN" && x.Card is { Kind: ListChanged, ClosedText: null }).ToList();
+        var left = new List<WomListChange>();
+        foreach (var name in waiting.SelectMany(x => x.Card.Names).Distinct(StringComparer.OrdinalIgnoreCase))
+            if (!OnWom(name) && !stale.Any(x => WomNameChanges.SameName(Current(x), name)) && await HasLeftAsync(name))
+                left.Add(new(pairs.LastOrDefault(x => WomNameChanges.SameName(x.New, name))?.Previous ?? name, name));
+
+        async Task<bool> HasLeftAsync(string name)
+        {
+            var required = rows.FirstOrDefault(x => x.EventType == TempleNameChangeReviewEventTypes.Required &&
+                MetadataStringEquals(x.MetadataJson, "NewUsername", name));
+            if (required is not null && !string.IsNullOrWhiteSpace(PickLifecycleValue(ReadLifecycleMetadata(required.MetadataJson), "LeftAt"))) return true;
+            var players = await db.Players.AsNoTracking().Where(x => x.Status == PlayerStatus.REMOVED_CONFIRMED ||
+                x.Status == PlayerStatus.MISSING_PENDING_REVIEW).Select(x => new { x.Id, x.Username, x.Status }).ToListAsync(ct);
+            // Without a rename on record, a name that is gone from WOM has left.
+            return players.FirstOrDefault(x => WomNameChanges.SameName(x.Username, name)) is { } player &&
+                (player.Status == PlayerStatus.REMOVED_CONFIRMED ||
+                 await WomRenameLookup.LatestAsync(db, player.Id, player.Username, ct) is { CheckedAt: not null, RecordId: null });
+        }
+
+        // Someone who left and came back is missing from the list that people have now.
+        bool Told(WomListPair pair)
+        {
+            bool Gone(WomListCard card) => card.Left.Any(x => WomNameChanges.SameName(x.New, pair.New));
+            var latest = cards.Select(x => x.Card).LastOrDefault(x => x.Kind == ListChanged && (x.Has(pair.Previous, pair.New) || Gone(x)));
+            return latest is not null && !Gone(latest);
+        }
+        var unposted = changed.Where(x => OnWom(x.New) && !Told(x)).ToList();
         var added = unposted.Select(x => new WomListChange(x.Previous, x.New));
         // WOM's roster can show a new name before the rename itself is known. Whoever
         // took that list has this name too, so nobody has to do it again.
@@ -128,14 +157,15 @@ public partial class DiscordPromotionBotWorker
         {
             Save(newest.Row, newest.Card with { Changes = [.. newest.Card.Changes, .. added] });
         }
-        else if (unposted.Count > 0)
+        else if (unposted.Count > 0 || left.Count > 0)
         {
             // One card to act on at a time. A newer list replaces the one still waiting,
             // and everybody has to take it, also those who had updated to the old one.
-            var waiting = cards.Where(x => x.Row.Status == "OPEN" && x.Card is { Kind: ListChanged, ClosedText: null }).ToList();
-            var changes = waiting.SelectMany(x => x.Card.Changes).Concat(added).ToArray();
+            var changes = waiting.SelectMany(x => x.Card.Changes).Where(x => !left.Any(gone => WomNameChanges.SameName(gone.New, x.New)))
+                .Concat(added).ToArray();
+            var gone = waiting.SelectMany(x => x.Card.Left).Where(x => !OnWom(x.New)).Concat(left).ToArray();
             foreach (var (row, card) in waiting) Save(row, card with { ClosedText = "Replaced by a newer list." });
-            Add(unposted[^1].PlayerId, new WomListCard(ListChanged, changes, names));
+            Add(unposted.Count > 0 ? unposted[^1].PlayerId : waiting[^1].Row.PlayerId, new WomListCard(ListChanged, changes, names) { Left = gone });
         }
         // One sync can bring back several old names. That is still one thing to fix.
         var unwarned = stale.Where(x => !Warned(x)).ToList();
@@ -219,7 +249,7 @@ public partial class DiscordPromotionBotWorker
         var embed = BuildWomListEmbed(card);
         var buttons = new ComponentBuilder();
         if (!closed && card.Kind == ListChanged) buttons.WithButton("I've updated my list", $"womlist:done:{row.Id}", ButtonStyle.Success);
-        var fingerprint = ComputeRenderFingerprint(new { card.Kind, card.Changes, card.Names, card.ClosedText,
+        var fingerprint = ComputeRenderFingerprint(new { card.Kind, card.Changes, card.Left, card.Names, card.ClosedText,
             People = card.People.OrderBy(x => x.Key).Select(x => new { x.Key, x.Value, Updated = card.Updated.ContainsKey(x.Key) }) });
         void ShowCard(MessageProperties props)
         {
@@ -287,7 +317,7 @@ public partial class DiscordPromotionBotWorker
 
     private static Embed BuildWomListEmbed(WomListCard card)
     {
-        var list = $"```\n{string.Join(", ", card.Names)}\n```";
+        var list = card.Names.Length == 0 ? "The list is empty now." : $"```\n{string.Join(", ", card.Names)}\n```";
         var builder = new EmbedBuilder();
         if (card.Kind == ListStale)
         {
@@ -301,7 +331,8 @@ public partial class DiscordPromotionBotWorker
         }
         else
         {
-            var renames = string.Join("\n", card.Changes.Select(x => $"`{x.Previous}` is now called `{x.New}`."));
+            var renames = string.Join("\n", card.Changes.Select(x => $"`{x.Previous}` is now called `{x.New}`.")
+                .Concat(card.Left.Select(x => $"`{x.New}`{(WomNameChanges.SameName(x.Previous, x.New) ? "" : $" (was `{x.Previous}`)")} has left and is no longer on the list.")));
             builder.WithTitle("Update your Always Included list").WithColor(new Color(59, 130, 246)).WithDescription(
                 $"{renames}\n\n" +
                 "1. Replace the **Always Included** list in the Wise Old Man plugin with the one below, **before you sync again**.\n" +

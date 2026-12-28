@@ -72,6 +72,11 @@ A finished rename is not suggested in reverse for an hour, because rosters lag.
 A WOM record of the change back is used at once. Declining a WOM record stops
 that record from being suggested again.
 
+If the new name leaves the rosters too, WOM is asked again after 10 minutes, 6 hours
+and a day. A later name replaces the card. Without one the player has left: the rename
+card closes and the ordinary missing card follows. That card shows the name WOM has
+for them, and has no button for adding the old name back.
+
 ### The plugin's Always Included list
 
 Clan players outside the in-game clan are `Member` on WOM and stay there only
@@ -86,7 +91,8 @@ when someone joins or leaves it, and finishes when all of them have pressed.
 Another rename while the card waits replaces it with one newer list that everyone
 has to take. If that newer list is the same, because WOM's roster showed the name
 before the rename was known, the rename is only added to the card and every press
-still counts. If the role is `0`, unknown or empty, one press by an admin is enough.
+still counts. If someone on the list leaves WOM while the card waits, a newer card
+says so and leaves them out. If the role is `0`, unknown or empty, one press by an admin is enough.
 
 If the old name returns and the new one disappears, someone synced with an old
 list. The bot says so, in one warning for all the names that sync brought back, and holds back the missing and WOM-only cards for that

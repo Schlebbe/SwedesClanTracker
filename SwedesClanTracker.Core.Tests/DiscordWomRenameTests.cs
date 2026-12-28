@@ -166,6 +166,14 @@ public sealed partial class DiscordMissingActionBehaviorTests
             row.MetadataJson = metadata.ToJsonString();
         });
 
+        // As if WOM's last answer about a name was this many minutes older.
+        public Task AgeLookupsAsync(int minutes) => EditAsync("WOM_NAME_CHANGE_LOOKUP", row =>
+        {
+            var metadata = JsonNode.Parse(row.MetadataJson)!.AsObject();
+            if (metadata["CheckedAt"] is { } at) metadata["CheckedAt"] = at.GetValue<DateTimeOffset>().AddMinutes(-minutes);
+            row.MetadataJson = metadata.ToJsonString();
+        });
+
         public (ulong Id, FakeMessageState State) Card(string title)
         {
             var card = Assert.Single(Channel.Live, x => (x.Value.ModifiedEmbed ?? x.Value.SentEmbed)?.Title == title &&
@@ -1002,6 +1010,133 @@ public sealed partial class DiscordMissingActionBehaviorTests
         Assert.DoesNotContain(await scene.EventsAsync(TempleNameChangeReviewEventTypes.Required), x => x.Status == "OPEN");
         Assert.Contains("```\nAlkolistt, Third\n```", scene.Card(ListTitle).State.Description);
         Assert.False(scene.Has(StaleTitle));
+    }
+
+    private const string MissingTitle = "WiseOldMan Membership Missing";
+    private static string? FieldOf(FakeMessageState card, string name) =>
+        (card.ModifiedEmbed ?? card.SentEmbed)!.Fields.Where(x => x.Name == name).Select(x => x.Value).SingleOrDefault();
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Player_who_renames_and_leaves_gets_the_missing_card(bool leftBeforeTheCard)
+    {
+        await using var scene = await RenameScene.CreateAsync();
+        scene.RenameOnWom("Alkolistt", "Acrophy");
+        scene.Names.Record("Alkolistt", "Acrophy");
+        if (!leftBeforeTheCard)
+        {
+            await scene.TickAsync();
+            var card = scene.Card(KnownTitle);
+            scene.Wom.Roles.Remove("Acrophy");
+            for (var i = 0; i < 2; i++) await scene.TickAsync();
+            // They may have changed name once more, so ask WOM again before saying anything.
+            Assert.Equal(card.Id, scene.Card(KnownTitle).Id);
+            Assert.False(scene.Has(MissingTitle));
+            await scene.AgeLookupsAsync(11);
+            for (var i = 0; i < 2; i++) await scene.TickAsync();
+            Assert.Equal("No longer needed: Acrophy has left the clan.", card.State.ModifiedEmbed!.Footer!.Value.Text);
+            Assert.Empty(ReadMessageButtons(card.State.Message!));
+        }
+        scene.Wom.Roles.Remove("Acrophy");
+        for (var i = 0; i < 2; i++) await scene.TickAsync();
+
+        // The old name is all the tracker knows, so say who it is. Adding that name back would be wrong.
+        var missing = scene.Card(MissingTitle);
+        Assert.Contains("`acrophy`", FieldOf(missing.State, "Changed name"));
+        Assert.Equal(["Review rename", "Remove from Temple (keep history)"], ReadMessageButtons(missing.State.Message!).Select(x => x.Label));
+
+        // It settles: WOM is asked three more times at most.
+        for (var i = 0; i < 8; i++)
+        {
+            await scene.AgeLookupsAsync(60 * 25);
+            await scene.TickAsync();
+        }
+        // Each time also asks whether the new name was changed again.
+        Assert.Equal(4, scene.Names.Lookups.Count(x => x == "Alkolistt"));
+        await scene.CleanUpAsync();
+        Assert.Equal([MissingTitle], scene.LiveTitles());
+
+        // They come back under the new name.
+        scene.Wom.Roles["Acrophy"] = "Colonel";
+        for (var i = 0; i < 2; i++) await scene.TickAsync();
+        Assert.Contains("`Alkolistt` is now `Acrophy`", scene.Card(KnownTitle).State.Description);
+        scene.RenameOnTemple("Alkolistt", "Acrophy");
+        await scene.PressAsync(scene.Card(KnownTitle));
+        Assert.Equal(("Acrophy", PlayerStatus.ACTIVE), (await scene.PlayersAsync()).Where(x => x.Id == scene.PlayerId).Select(x => (x.Username, x.Status)).Single());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task List_leaves_out_someone_who_left_while_it_was_taken(bool templeUpdatedFirst)
+    {
+        await using var scene = await RenameScene.CreateAsync(role: 555, womRole: "member");
+        await scene.AddPlayerAsync("Zaxxs", "member");
+        scene.RenameOnWom("Alkolistt", "Acrophy");
+        scene.Names.Record("Alkolistt", "Acrophy");
+        await scene.TickAsync();
+        var first = scene.Card(ListTitle);
+        await scene.PressListAsync(first, 77);
+        if (templeUpdatedFirst)
+        {
+            scene.RenameOnTemple("Alkolistt", "Acrophy");
+            for (var i = 0; i < 2; i++) await scene.TickAsync();
+        }
+
+        scene.Wom.Roles.Remove("Acrophy");
+        await scene.TickAsync();
+        await scene.AgeLookupsAsync(11);
+        for (var i = 0; i < 3; i++) await scene.TickAsync();
+        Assert.Equal("Replaced by a newer list.", first.State.ModifiedEmbed!.Footer!.Value.Text);
+        var second = scene.Card(ListTitle);
+        Assert.Contains("`Acrophy` (was `Alkolistt`) has left and is no longer on the list.", second.State.Description);
+        Assert.DoesNotContain("is now called", second.State.Description);
+        Assert.Contains("```\nZaxxs\n```", second.State.Description);
+        Assert.StartsWith("Updated (0 of 3)", Status(second.State));
+        Assert.False(scene.Has(StaleTitle));
+
+        // Coming back makes that list wrong again.
+        scene.Wom.Roles["Acrophy"] = "member";
+        for (var i = 0; i < 3; i++) await scene.TickAsync();
+        Assert.Contains("```\nAcrophy, Zaxxs\n```", scene.Card(ListTitle).State.Description);
+        Assert.Equal(3, (await scene.EventsAsync("WOM_LIST_UPDATE_DISCORD_POSTED")).Count);
+    }
+
+    [Fact]
+    public async Task Third_name_while_the_card_waits_is_not_taken_for_leaving()
+    {
+        await using var scene = await RenameScene.CreateAsync(role: 555, womRole: "member");
+        scene.RenameOnWom("Alkolistt", "Acrophy");
+        scene.Names.Record("Alkolistt", "Acrophy", hoursAgo: 1);
+        await scene.TickAsync();
+        var first = scene.Card(KnownTitle);
+
+        scene.RenameOnWom("Acrophy", "Third");
+        scene.Names.Record("Acrophy", "Third");
+        for (var i = 0; i < 2; i++) await scene.TickAsync();
+        await scene.AgeLookupsAsync(11);
+        for (var i = 0; i < 2; i++) await scene.TickAsync();
+        Assert.StartsWith("No longer needed: something changed", first.State.ModifiedEmbed!.Footer!.Value.Text);
+        Assert.Contains("`Alkolistt` is now `Third`", scene.Card(KnownTitle).State.Description);
+        Assert.Contains("```\nThird\n```", scene.Card(ListTitle).State.Description);
+        Assert.DoesNotContain("has left", scene.Card(ListTitle).State.Description);
+        Assert.False(scene.Has(MissingTitle));
+    }
+
+    [Fact]
+    public async Task Unavailable_wom_never_means_that_someone_left()
+    {
+        await using var scene = await RenameScene.CreateAsync();
+        scene.RenameOnWom("Alkolistt", "Acrophy");
+        scene.Names.Record("Alkolistt", "Acrophy");
+        await scene.TickAsync();
+        scene.Wom.Roles.Remove("Acrophy");
+        await scene.AgeLookupsAsync(11);
+        scene.Names.Failure = new HttpRequestException("down");
+        for (var i = 0; i < 3; i++) await scene.TickAsync();
+        Assert.True(scene.Has(KnownTitle));
+        Assert.Null(scene.Card(KnownTitle).State.ModifiedEmbed?.Footer);
     }
 
     private static async Task<RenameScene> CreateListSceneAsync(ulong role = 555)
