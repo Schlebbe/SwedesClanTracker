@@ -61,6 +61,10 @@ public class WiseOldManNameChangeTests
         Assert.Empty(WomNameChanges.Away([.. history, Change(1, "sur", "urghh fml", 99)], "Urghh Fml"));
         // WOM only knows how they once got the first name. That is not a change back to it.
         Assert.False(WomNameChanges.ChangedBack([Change(1, "even older", "yannickh", 1)], "YannickH", "Pog tank"));
+        // How they got the name long ago is not a change back to it, even when WOM missed the change since.
+        var got = Change(1, "acrophy", "alkolistt", 1);
+        Assert.False(WomNameChanges.ChangedBack([got], "Alkolistt", "Acrophy", got.At.AddDays(1)));
+        Assert.True(WomNameChanges.ChangedBack([got], "Alkolistt", "Acrophy", got.At));
     }
 
     [Theory]

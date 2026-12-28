@@ -2160,6 +2160,11 @@ public partial class DiscordPromotionBotWorker(
                 ephemeral: true);
             return null;
         }
+        if (await WhyMissingActionIsWrongAsync(db, playerId, adding: parts[1] != "remove", CancellationToken.None) is { } wrong)
+        {
+            await RespondToComponentAsync(component, wrong, ephemeral: true);
+            return null;
+        }
         if (parts[1] != "remove") return review;
         if (!MissingReviewLifecycle.HasSingleOwner(cases, review))
         {
@@ -3257,6 +3262,11 @@ public partial class DiscordPromotionBotWorker(
         if (requiredEvent.Status != "OPEN")
         {
             await RespondToComponentAsync(component, "This alert was already handled.", ephemeral: true);
+            return;
+        }
+        if ((await ReadStaleWomListNamesAsync(db, default)).Any(x => WomNameChanges.SameName(x.Previous, normalizedUsername)))
+        {
+            await RespondToComponentAsync(component, StaleListAction, ephemeral: true);
             return;
         }
 

@@ -181,8 +181,9 @@ internal static class WomRenameLookup
             return WomNameChanges.Into(changes, state.Username) is { } into
                 ? next with { RenamedFrom = into.OldName, RenamedFromAt = into.At } : next;
 
-        // Two quick renames leave the middle name on neither roster.
-        for (var step = 1; step < MaxRenamesInARow && WomNameChanges.FindName(knownNames, record.NewName) is null; step++)
+        // Follow quick renames to the last name. A middle name that is on a roster can
+        // belong to somebody who took it, so that is no reason to stop there.
+        for (var step = 1; step < MaxRenamesInARow; step++)
         {
             var later = WomNameChanges.Away(await wom.FindNameChangesAsync(record.NewName, ct), record.NewName)
                 .FirstOrDefault(x => x.At >= record.At && WomNameChanges.SameAccount(x, record));

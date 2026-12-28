@@ -330,7 +330,7 @@ public sealed class PromotionApprovalService(
             PreviousWomRole = womRoleBefore,
             UpdatedRole = womUpdate?.UpdatedRole ?? womRoleBefore,
             Success = true,
-            Skipped = candidateType == PromotionCandidateType.wom_already_at_new_rank,
+            Skipped = womUpdate is null,
             CandidateType = candidateType,
             HttpStatus = womUpdate?.HttpStatus ?? 0,
             WiseOldManPlayerId = womUpdate?.WomPlayerId,

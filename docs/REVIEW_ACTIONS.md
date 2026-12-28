@@ -44,6 +44,8 @@ is missing.
    10 minutes, 1 hour, 6 hours and daily, seven times in all. It asks about at
    most two players per scan, not at all if more than 15 names vanish together,
    and stops for every request while WOM rate limits.
+   When WOM has a new name, it is asked once more about that name, because the player may
+   have changed again and somebody in the clan may have the name in between now.
    A free name can be taken by somebody else. WOM records which account changed name,
    so their changes are not mixed up with ours. If they join the clan under the old
    name before Temple is updated, the rename stays open: WOM then has both names,
@@ -66,7 +68,8 @@ is missing.
 If WOM has the record, the worker also finishes by itself once Temple is updated.
 A guess always needs the button. When someone confirms a guess, the name change
 is submitted to WOM after the Temple check, with only the two names. This needs
-`WiseOldMan:VerificationCode`, so a development setup never submits.
+`WiseOldMan:VerificationCode`, so a development setup never submits, not even what a
+copied database has waiting.
 
 A finished rename is not suggested in reverse for an hour, because rosters lag.
 A WOM record of the change back is used at once. Declining a WOM record stops
@@ -75,7 +78,7 @@ that record from being suggested again.
 If the new name leaves the rosters too, WOM is asked again after 10 minutes, 6 hours
 and a day. A later name replaces the card. Without one the player has left: the rename
 card closes and the ordinary missing card follows. That card shows the name WOM has
-for them, and has no button for adding the old name back.
+for them, and has no button for adding the old name back. A press on an older button is refused.
 
 ### The plugin's Always Included list
 
@@ -89,7 +92,8 @@ once. Only they can press
 **I've updated my list**; the admin role is not needed. The card follows the role
 when someone joins or leaves it, and finishes when all of them have pressed.
 Another rename while the card waits replaces it with one newer list that everyone
-has to take. If that newer list is the same, because WOM's roster showed the name
+has to take. Right after a restart the card waits, for ten minutes at most, until Discord
+has loaded everyone in the role. If that newer list is the same, because WOM's roster showed the name
 before the rename was known, the rename is only added to the card and every press
 still counts. If someone on the list leaves WOM while the card waits, a newer card
 says so and leaves them out. If the role is `0`, unknown or empty, one press by an admin is enough.
@@ -116,8 +120,9 @@ was marked doesn't clear it, since that is there until the next sync. `/unignore
 the mark by hand.
 
 If the old name returns and the new one disappears, someone synced with an old
-list. The bot says so, in one warning for all the names that sync brought back, and holds back the missing and WOM-only cards for that
-player until the list is right.
+list. The bot says so, in one warning for all the names that sync brought back, and holds
+back the missing and WOM-only cards for that player until the list is right. If such a card
+was already there, its buttons do nothing. The list in the warning is kept up to date.
 
 ### When cards go away
 

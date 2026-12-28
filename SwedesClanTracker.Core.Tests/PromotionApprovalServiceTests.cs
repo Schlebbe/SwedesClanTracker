@@ -623,6 +623,9 @@ public sealed class PromotionApprovalServiceTests
         Assert.Equal(target, player.CurrentRank);
         Assert.Equal(writes, wom.UpdateMemberRoleCalls);
         Assert.Equal(writes == 0 ? "OPEN" : "DONE", ignore.Status);
+        // The history must not say that WOM was updated when nothing was sent.
+        var applied = await db.LifecycleEvents.SingleAsync(x => x.EventType == "WOM_ROLE_UPDATE_APPLIED");
+        Assert.Contains(writes == 0 ? "\"Skipped\":true" : "\"Skipped\":false", applied.MetadataJson);
     }
 
     private static (Player Player, PromotionCandidate Candidate) AddPromotion(

@@ -19,6 +19,7 @@ public partial class DiscordPromotionBotWorker
     private const string ListChanged = "changed";
     private const string ListStale = "stale";
     private static readonly TimeSpan WomListNoticeWindow = TimeSpan.FromDays(30);
+    private static readonly TimeSpan WomListMemberWait = TimeSpan.FromMinutes(10);
     // Presses and scans write the same row and edit the same message.
     private readonly SemaphoreSlim _womListGate = new(1, 1);
 
@@ -156,6 +157,8 @@ public partial class DiscordPromotionBotWorker
         foreach (var (row, card) in cards.Where(x => x.Row.Status == "OPEN" && x.Card is { Kind: ListStale, ClosedText: null }))
             if (card.Changes.All(change => !OnWom(change.Previous) || OnWom(change.New)))
                 Save(row, card with { ClosedText = "Fixed: Wise Old Man has the right name again." });
+            // People copy the list from this card too, so it must not undo a newer change.
+            else if (!card.Names.SequenceEqual(names)) Save(row, card with { Names = names });
 
         // The list that people are taking right now must not bring back someone who left.
         var waiting = cards.Where(x => x.Row.Status == "OPEN" && x.Card is { Kind: ListChanged, ClosedText: null }).ToList();
@@ -254,7 +257,7 @@ public partial class DiscordPromotionBotWorker
         if (_renameNotBefore.TryGetValue(key, out var notBefore) && DateTimeOffset.UtcNow < notBefore) return null;
         try
         {
-            return WomNameChanges.ChangedBack(await wom.FindNameChangesAsync(pair.Previous, ct), pair.Previous, current);
+            return WomNameChanges.ChangedBack(await wom.FindNameChangesAsync(pair.Previous, ct), pair.Previous, current, pair.At.AddDays(-1));
         }
         catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or
             WiseOldManRateLimitException or OperationCanceledException)
@@ -267,11 +270,13 @@ public partial class DiscordPromotionBotWorker
     // Everyone in the role right now. While Discord's member list is still loading,
     // keep the people already on the card: a missing name must not finish it early.
     // Null means that nothing is known yet.
-    private Dictionary<ulong, string>? ReadWomListPeople(Dictionary<ulong, string> known)
+    private Dictionary<ulong, string>? ReadWomListPeople(Dictionary<ulong, string> known) => ReadWomListPeople(known, out _);
+
+    private Dictionary<ulong, string>? ReadWomListPeople(Dictionary<ulong, string> known, out bool complete)
     {
+        complete = true;
         if (_options.WomListRoleId == 0) return [];
         IReadOnlyDictionary<ulong, string>? people;
-        bool complete;
         if (testHooks?.ReadWomListPeople is { } read)
         {
             (people, complete) = read();
@@ -300,7 +305,10 @@ public partial class DiscordPromotionBotWorker
         }
         if (card.ClosedText is null)
         {
-            if (ReadWomListPeople(card.People) is not { } people) return;
+            if (ReadWomListPeople(card.People, out var complete) is not { } people) return;
+            // Right after a restart only some of the role may be loaded. Posting then would
+            // leave the others untagged, and the card could finish without them.
+            if (!complete && card.DiscordMessageId is null && DateTimeOffset.UtcNow - row.CreatedAt < WomListMemberWait) return;
             card = card with { People = people };
             // Someone may have left the role, which can leave nobody to wait for.
             if (card.Finished)

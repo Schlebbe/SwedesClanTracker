@@ -101,6 +101,20 @@ public partial class DiscordPromotionBotWorker
             MetadataStringEquals(x.MetadataJson, "WomNameChangeId", id.ToString())) ? null : name;
     }
 
+    // A card can be older than what the bot knows now, and so can its buttons.
+    private static async Task<string?> WhyMissingActionIsWrongAsync(TrackerDbContext db, int playerId, bool adding, CancellationToken ct)
+    {
+        var player = await db.Players.AsNoTracking().SingleAsync(x => x.Id == playerId, ct);
+        if ((await ReadStaleWomListNamesAsync(db, ct)).Any(x => WomNameChanges.SameName(x.New, player.Username))) return StaleListAction;
+        return adding && await ReadChangedNameAsync(db, player, ct) is { } name
+            ? $"Wise Old Man says `{EscapeInlineCode(player.Username)}` is now called `{EscapeInlineCode(name)}`. Adding the old name back would only create an empty profile. " +
+              "If they are still in the clan, add the new name instead."
+            : null;
+    }
+
+    private const string StaleListAction = "Someone synced with an old Always Included list, and that is the only reason for this card. " +
+        "Nothing was changed. Follow the red message about the old list instead.";
+
     private static void AddChangedNameField(EmbedBuilder builder, string? changedName)
     {
         if (changedName is not null)
@@ -533,6 +547,8 @@ public partial class DiscordPromotionBotWorker
 
     private async Task SubmitConfirmedRenamesAsync(TrackerDbContext db, IServiceProvider services, CancellationToken ct)
     {
+        // A copied database can hold submissions that only the real setup may send.
+        if (string.IsNullOrWhiteSpace(configuration["WiseOldMan:VerificationCode"])) return;
         var open = await db.LifecycleEvents.Where(x => x.EventType == WomSubmitEventType && x.Status == "OPEN")
             .OrderBy(x => x.Id).ToListAsync(ct);
         if (open.Count == 0 || services.GetService<IWomNameChangeClient>() is not { } wom) return;

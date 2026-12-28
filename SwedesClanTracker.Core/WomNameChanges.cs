@@ -48,9 +48,10 @@ public static class WomNameChanges
     /// <summary>
     /// Whether the account that went from the first name to the second has the first one
     /// back. WOM may have missed the first change, so the names count as well as the account.
+    /// A record from before that change is how the account got the name in the first place.
     /// </summary>
-    public static bool ChangedBack(IReadOnlyCollection<WomNameChange> changes, string first, string second) =>
-        Into(changes, first) is { } back && !Away(changes, first).Any(x => SameAccount(x, back)) &&
+    public static bool ChangedBack(IReadOnlyCollection<WomNameChange> changes, string first, string second, DateTimeOffset since = default) =>
+        Into(changes, first) is { } back && back.At >= since && !Away(changes, first).Any(x => SameAccount(x, back)) &&
         (SameName(back.OldName, second) || Real(changes).Any(x => SameName(x.OldName, first) && SameAccount(x, back)));
 
     // Without both IDs nothing shows that they differ.
