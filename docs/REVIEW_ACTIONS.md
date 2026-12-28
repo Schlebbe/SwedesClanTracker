@@ -112,8 +112,9 @@ promotion or an in-game sync gives them a rank later. Until someone is marked th
 not on the posted list either. The first scan only records who is already there and
 announces nobody.
 
-`/outside-list` shows an admin the current list, ready to copy. Only they see the reply. It is
-the same list as on the cards, and says so if someone marked with `/outside` isn't on it yet or
+`/outside-list` shows the current list, ready to copy. Only admins can use it, but everyone in
+the channel sees the reply until it is deleted after the usual delay. It is the same list as on
+the cards, and says so if someone marked with `/outside` isn't on it yet or
 if a name on it isn't on WOM right now.
 
 The mark is the open `WOM_RANK_MISMATCH_IGNORED` row with `Outside` set. While it holds,

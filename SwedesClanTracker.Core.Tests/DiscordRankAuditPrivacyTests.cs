@@ -277,14 +277,23 @@ public sealed class DiscordRankAuditPrivacyTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task Outside_list_command_is_private_and_for_admins(bool member)
+    public async Task Outside_list_command_is_for_admins_and_its_public_reply_is_deleted(bool member)
     {
         var trace = await DispatchAsync("outside-list", member: member);
         Assert.Equal((true, member), trace.Decision);
-        Assert.True(IsPrivate(trace.Packets[0].GetProperty("data")));
-        Assert.All(trace.Packets.Skip(1), x => Assert.True(IsPrivate(x)));
-        if (member) Assert.Equal("Always Included list", trace.Packets[1].GetProperty("embeds")[0].GetProperty("title").GetString());
-        else Assert.DoesNotContain(trace.Packets, x => x.ToString().Contains("Always Included"));
+        // A refusal is only for the person who tried.
+        Assert.Equal(!member, IsPrivate(trace.Packets[0].GetProperty("data")));
+        if (!member)
+        {
+            Assert.DoesNotContain("Always Included", Assert.Single(trace.Packets).ToString());
+            return;
+        }
+        Assert.False(IsPrivate(trace.Packets[1]));
+        Assert.Equal("Always Included list", trace.Packets[1].GetProperty("embeds")[0].GetProperty("title").GetString());
+        Assert.Contains("DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED", trace.Events);
+        // Everyone in the channel can read it, but nobody is notified.
+        Assert.True(!trace.Packets[1].TryGetProperty("content", out var content) || string.IsNullOrEmpty(content.GetString()));
+        Assert.DoesNotContain("@", trace.Packets[1].GetProperty("embeds").ToString());
     }
 
     [Fact]

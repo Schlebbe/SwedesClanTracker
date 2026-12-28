@@ -130,7 +130,8 @@ public sealed partial class DiscordMissingActionBehaviorTests
             await using var db = Db();
             var roles = womAnswers ? await Wom.GetMemberRolesAsync(default) : null;
             return (await (Task<Discord.Embed>)typeof(DiscordPromotionBotWorker).GetMethod("BuildOutsideListEmbedAsync", BindingFlags.Static | BindingFlags.NonPublic)!
-                .Invoke(null, [db, roles, CancellationToken.None])!).Description;
+                .Invoke(null, [db, roles, CancellationToken.None])!) is var embed && !embed.Description.Contains('@')
+                ? embed.Description : throw new InvalidOperationException("The list must not tag anybody.");
         }
 
         public async Task<int> OpenMismatchesAsync(string username)

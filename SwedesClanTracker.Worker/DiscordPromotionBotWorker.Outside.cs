@@ -61,7 +61,7 @@ public partial class DiscordPromotionBotWorker
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TrackerDbContext>();
         var womRoles = await ReadWomRolesForRenamesAsync(scope.ServiceProvider, CancellationToken.None);
-        await RespondAndAutoDeleteAsync(command, await BuildOutsideListEmbedAsync(db, womRoles, CancellationToken.None), ephemeral: true);
+        await RespondAndAutoDeleteAsync(command, await BuildOutsideListEmbedAsync(db, womRoles, CancellationToken.None), ephemeral: false);
     }
 
     // The names that the last scan kept, so this is the same list as on the cards.

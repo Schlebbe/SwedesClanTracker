@@ -11663,7 +11663,7 @@ Combo command: adds players to both TempleOSRS and Wise Old Man.
 For players who aren't in the in-game clan. Use it right after `/add`. The bot posts a new Always Included list, and promotions leave them as Member on Wise Old Man. It clears by itself if they join the clan in game; `/unignore` clears it by hand.
 
 **/outside-list**
-Shows you the current Always Included list, ready to copy into the Wise Old Man plugin.
+Shows the current Always Included list in the channel, ready to copy into the Wise Old Man plugin.
 
 **/remove <players>**  
 Combo command: removes players from both TempleOSRS and Wise Old Man.
@@ -11911,7 +11911,6 @@ Shows all currently ignored players in:
                string.Equals(commandName, DiscordRankAuditCommandName, StringComparison.OrdinalIgnoreCase) ||
                string.Equals(commandName, RequeueCommand, StringComparison.OrdinalIgnoreCase) ||
                string.Equals(commandName, "wom-cache-refresh", StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(commandName, OutsideListCommand, StringComparison.OrdinalIgnoreCase) ||
                string.Equals(commandName, "show-ignored", StringComparison.OrdinalIgnoreCase);
     }
 
