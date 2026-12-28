@@ -75,6 +75,18 @@ public sealed partial class DiscordMissingActionBehaviorTests
 
         public TrackerDbContext Db() => new(options);
 
+        // What Remove on the missing card leaves behind.
+        public async Task RemoveAsync(string username)
+        {
+            Temple.Remove(username);
+            await using var db = Db();
+            var player = await db.Players.SingleAsync(x => x.Username == username);
+            player.Status = PlayerStatus.REMOVED_CONFIRMED;
+            foreach (var row in await db.LifecycleEvents.Where(x => x.PlayerId == player.Id && x.Status == "OPEN" &&
+                x.EventType.EndsWith("MISSING_ACTION_REQUIRED")).ToListAsync()) row.Status = "DONE";
+            await db.SaveChangesAsync();
+        }
+
         // Same rank and same stats as the first player, so only the names tell them apart.
         public async Task<int> AddPlayerAsync(string username, string womRole)
         {
@@ -1137,6 +1149,111 @@ public sealed partial class DiscordMissingActionBehaviorTests
         for (var i = 0; i < 3; i++) await scene.TickAsync();
         Assert.True(scene.Has(KnownTitle));
         Assert.Null(scene.Card(KnownTitle).State.ModifiedEmbed?.Footer);
+    }
+
+    private static int ListCards(RenameScene scene) => scene.Channel.Live.Values.Count(x => x.SentEmbed?.Title == ListTitle);
+
+    [Fact]
+    public async Task Outside_player_who_leaves_gives_a_new_list_once_they_are_removed()
+    {
+        await using var scene = await RenameScene.CreateAsync(role: 555, womRole: "member");
+        var zaxxs = await scene.AddPlayerAsync("Zaxxs", "member");
+        await scene.AddPlayerAsync("Bifur", "member");
+        await scene.TickAsync();
+        Assert.Equal(0, ListCards(scene));
+
+        // Gone from WOM can also mean that somebody synced a list without them.
+        scene.Wom.Roles.Remove("Zaxxs");
+        for (var i = 0; i < 3; i++) await scene.TickAsync();
+        Assert.True(scene.Has(MissingTitle));
+        Assert.Equal(0, ListCards(scene));
+
+        await scene.RemoveAsync("Zaxxs");
+        for (var i = 0; i < 3; i++) await scene.TickAsync();
+        var first = scene.Card(ListTitle);
+        Assert.StartsWith("`Zaxxs` has left and is no longer on the list.", first.State.Description);
+        Assert.Contains("```\nAlkolistt, Bifur\n```", first.State.Description);
+        Assert.Equal("<@77> <@78> <@79>", first.State.SentText);
+        Assert.Equal(zaxxs, Assert.Single(await scene.EventsAsync("WOM_LIST_UPDATE_DISCORD_POSTED")).PlayerId);
+
+        // Another one leaves before everybody has taken it: one list for both.
+        await scene.PressListAsync(first, 77);
+        scene.Wom.Roles.Remove("Bifur");
+        await scene.RemoveAsync("Bifur");
+        for (var i = 0; i < 3; i++) await scene.TickAsync();
+        Assert.Equal("Replaced by a newer list.", first.State.ModifiedEmbed!.Footer!.Value.Text);
+        var second = scene.Card(ListTitle);
+        Assert.StartsWith("`Zaxxs` has left and is no longer on the list.\n`Bifur` has left and is no longer on the list.", second.State.Description);
+        Assert.Contains("```\nAlkolistt\n```", second.State.Description);
+
+        foreach (var user in new ulong[] { 77, 78, 79 }) await scene.PressListAsync(second, user);
+        for (var i = 0; i < 3; i++) await scene.TickAsync();
+        await scene.CleanUpAsync();
+        for (var i = 0; i < 3; i++) await scene.TickAsync();
+        Assert.Equal(0, ListCards(scene));
+        Assert.Equal(2, (await scene.EventsAsync("WOM_LIST_UPDATE_DISCORD_POSTED")).Count);
+        Assert.Single(await scene.EventsAsync("WOM_LIST_NAMES"));
+    }
+
+    [Theory]
+    [InlineData("comes back")] // Somebody synced a list without them, and it was put right.
+    [InlineData("in the clan")] // The list never kept them.
+    [InlineData("joined the clan")] // They got a rank before they left, so the list no longer kept them.
+    [InlineData("left long ago")] // Before the tracker started to remember the list.
+    [InlineData("empty group")] // One bad sync removes everybody.
+    public async Task No_list_is_posted_when_the_list_is_not_why(string why)
+    {
+        await using var scene = await RenameScene.CreateAsync(role: 555, womRole: "member");
+        await scene.AddPlayerAsync("Zaxxs", why == "in the clan" ? "Colonel" : "member");
+        if (why == "left long ago")
+        {
+            scene.Wom.Roles.Remove("Zaxxs");
+            await scene.RemoveAsync("Zaxxs");
+        }
+        await scene.TickAsync();
+        if (why == "joined the clan")
+        {
+            scene.Wom.Roles["Zaxxs"] = "Colonel";
+            await scene.TickAsync();
+        }
+        var roles = scene.Wom.Roles.ToList();
+        if (why == "empty group") scene.Wom.Roles.Clear();
+        scene.Wom.Roles.Remove("Zaxxs");
+        for (var i = 0; i < 2; i++) await scene.TickAsync();
+        if (why is "in the clan" or "joined the clan") await scene.RemoveAsync("Zaxxs");
+        if (why is "comes back" or "empty group") foreach (var (name, role) in roles) scene.Wom.Roles[name] = role;
+        for (var i = 0; i < 3; i++) await scene.TickAsync();
+        Assert.Equal(0, ListCards(scene));
+        Assert.Empty(await scene.EventsAsync("WOM_LIST_UPDATE_DISCORD_POSTED"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Renamed_player_who_leaves_after_everyone_has_the_list_gives_a_new_one(bool templeUpdated)
+    {
+        await using var scene = await CreateListSceneAsync();
+        await scene.AddPlayerAsync("Zaxxs", "member");
+        foreach (var user in new ulong[] { 77, 78, 79 }) await scene.PressListAsync(scene.Card(ListTitle), user);
+        if (templeUpdated) scene.RenameOnTemple("Alkolistt", "Acrophy");
+        for (var i = 0; i < 2; i++) await scene.TickAsync();
+        await scene.CleanUpAsync();
+        Assert.Equal(0, ListCards(scene));
+
+        scene.Wom.Roles.Remove("Acrophy");
+        await scene.TickAsync();
+        await scene.AgeLookupsAsync(11);
+        for (var i = 0; i < 2; i++) await scene.TickAsync();
+        if (templeUpdated)
+        {
+            Assert.Equal(0, ListCards(scene));
+            await scene.RemoveAsync("Acrophy");
+            for (var i = 0; i < 2; i++) await scene.TickAsync();
+        }
+        Assert.StartsWith("`Acrophy` (was `Alkolistt`) has left and is no longer on the list.", scene.Card(ListTitle).State.Description);
+        Assert.Contains("```\nZaxxs\n```", scene.Card(ListTitle).State.Description);
+        for (var i = 0; i < 3; i++) await scene.TickAsync();
+        Assert.Equal(1, ListCards(scene));
     }
 
     private static async Task<RenameScene> CreateListSceneAsync(ulong role = 555)

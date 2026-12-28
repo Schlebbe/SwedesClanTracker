@@ -94,6 +94,11 @@ before the rename was known, the rename is only added to the card and every pres
 still counts. If someone on the list leaves WOM while the card waits, a newer card
 says so and leaves them out. If the role is `0`, unknown or empty, one press by an admin is enough.
 
+The bot also remembers who belongs on the list. When one of them is gone from WOM and
+an admin has removed them with the missing card, it posts the list without them. It
+waits for that decision because a name also disappears when somebody syncs a list that
+never had it. New players on the list are not announced.
+
 If the old name returns and the new one disappears, someone synced with an old
 list. The bot says so, in one warning for all the names that sync brought back, and holds back the missing and WOM-only cards for that
 player until the list is right.

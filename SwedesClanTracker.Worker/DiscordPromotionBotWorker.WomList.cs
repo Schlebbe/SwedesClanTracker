@@ -13,6 +13,9 @@ namespace SwedesClanTracker.Worker;
 public partial class DiscordPromotionBotWorker
 {
     private const string WomListPostedEventType = "WOM_LIST_UPDATE_DISCORD_POSTED";
+    // One row with the names that belong on the list. Once a name is gone from WOM,
+    // nothing there says that it was ever kept by the list.
+    private const string WomListNamesEventType = "WOM_LIST_NAMES";
     private const string ListChanged = "changed";
     private const string ListStale = "stale";
     private static readonly TimeSpan WomListNoticeWindow = TimeSpan.FromDays(30);
@@ -21,6 +24,7 @@ public partial class DiscordPromotionBotWorker
 
     private sealed record WomListPair(int RequiredEventId, int PlayerId, string Previous, string New, DateTimeOffset At);
     private sealed record WomListChange(string Previous, string New);
+    private sealed record WomListNames(string[] Names);
 
     private sealed record WomListCard(string Kind, WomListChange[] Changes, string[] Names)
     {
@@ -85,8 +89,6 @@ public partial class DiscordPromotionBotWorker
         var cards = (await db.LifecycleEvents.Where(x => x.EventType == WomListPostedEventType &&
                 (x.CreatedAt >= since || x.Status == "OPEN")).OrderBy(x => x.Id).ToListAsync(ct))
             .Select(x => (Row: x, Card: ReadWomListCard(x)!)).Where(x => x.Card is not null).ToList();
-        if (pairs.Count == 0 && cards.Count == 0) return;
-
         // Follow later renames, so that nobody is told to use a name that is gone too.
         string Current(WomListPair pair)
         {
@@ -125,9 +127,26 @@ public partial class DiscordPromotionBotWorker
         var left = new List<WomListChange>();
         foreach (var name in waiting.SelectMany(x => x.Card.Names).Distinct(StringComparer.OrdinalIgnoreCase))
             if (!OnWom(name) && !stale.Any(x => WomNameChanges.SameName(Current(x), name)) && await HasLeftAsync(name))
-                left.Add(new(pairs.LastOrDefault(x => WomNameChanges.SameName(x.New, name))?.Previous ?? name, name));
+                left.Add(LeftAs(name));
 
-        async Task<bool> HasLeftAsync(string name)
+        // Nobody is taking a list right now. A name can also be gone because somebody
+        // synced a list that never had it, so wait until an admin has removed the player.
+        var remembered = await db.LifecycleEvents.FirstOrDefaultAsync(x => x.EventType == WomListNamesEventType, ct);
+        var before = remembered is null ? [] : JsonSerializer.Deserialize<WomListNames>(remembered.MetadataJson)?.Names ?? [];
+        var gone = before.Where(name => !OnWom(name) && WomNameChanges.FindName(names, name) is null &&
+            !pairs.Any(x => WomNameChanges.SameName(x.Previous, name))).ToList();
+        foreach (var name in gone)
+            if (!left.Any(x => WomNameChanges.SameName(x.New, name)) && await HasLeftAsync(name, confirmed: true)) left.Add(LeftAs(name));
+        string[] now = [.. names, .. gone.Where(name => !left.Any(x => WomNameChanges.SameName(x.New, name)))];
+        if (remembered is null)
+            db.LifecycleEvents.Add(new LifecycleEvent
+            {
+                EventType = WomListNamesEventType, Status = "DONE", CreatedAt = DateTimeOffset.UtcNow, MetadataJson = JsonUtil.Serialize(new WomListNames(now))
+            });
+        else if (!now.SequenceEqual(before)) remembered.MetadataJson = JsonUtil.Serialize(new WomListNames(now));
+
+        WomListChange LeftAs(string name) => new(pairs.LastOrDefault(x => WomNameChanges.SameName(x.New, name))?.Previous ?? name, name);
+        async Task<bool> HasLeftAsync(string name, bool confirmed = false)
         {
             var required = rows.FirstOrDefault(x => x.EventType == TempleNameChangeReviewEventTypes.Required &&
                 MetadataStringEquals(x.MetadataJson, "NewUsername", name));
@@ -136,7 +155,7 @@ public partial class DiscordPromotionBotWorker
                 x.Status == PlayerStatus.MISSING_PENDING_REVIEW).Select(x => new { x.Id, x.Username, x.Status }).ToListAsync(ct);
             // Without a rename on record, a name that is gone from WOM has left.
             return players.FirstOrDefault(x => WomNameChanges.SameName(x.Username, name)) is { } player &&
-                (player.Status == PlayerStatus.REMOVED_CONFIRMED ||
+                (player.Status == PlayerStatus.REMOVED_CONFIRMED || !confirmed &&
                  await WomRenameLookup.LatestAsync(db, player.Id, player.Username, ct) is { CheckedAt: not null, RecordId: null });
         }
 
@@ -161,11 +180,15 @@ public partial class DiscordPromotionBotWorker
         {
             // One card to act on at a time. A newer list replaces the one still waiting,
             // and everybody has to take it, also those who had updated to the old one.
-            var changes = waiting.SelectMany(x => x.Card.Changes).Where(x => !left.Any(gone => WomNameChanges.SameName(gone.New, x.New)))
+            var changes = waiting.SelectMany(x => x.Card.Changes).Where(x => !left.Any(leaver => WomNameChanges.SameName(leaver.New, x.New)))
                 .Concat(added).ToArray();
-            var gone = waiting.SelectMany(x => x.Card.Left).Where(x => !OnWom(x.New)).Concat(left).ToArray();
+            var leavers = waiting.SelectMany(x => x.Card.Left).Where(x => !OnWom(x.New)).Concat(left).ToArray();
             foreach (var (row, card) in waiting) Save(row, card with { ClosedText = "Replaced by a newer list." });
-            Add(unposted.Count > 0 ? unposted[^1].PlayerId : waiting[^1].Row.PlayerId, new WomListCard(ListChanged, changes, names) { Left = gone });
+            var about = unposted.LastOrDefault()?.PlayerId ?? waiting.LastOrDefault().Row?.PlayerId ??
+                pairs.LastOrDefault(x => WomNameChanges.SameName(x.New, left[0].New))?.PlayerId ??
+                (await db.Players.AsNoTracking().Select(x => new { x.Id, x.Username }).ToListAsync(ct))
+                    .FirstOrDefault(x => WomNameChanges.SameName(x.Username, left[0].New))?.Id ?? 0;
+            Add(about, new WomListCard(ListChanged, changes, names) { Left = leavers });
         }
         // One sync can bring back several old names. That is still one thing to fix.
         var unwarned = stale.Where(x => !Warned(x)).ToList();
