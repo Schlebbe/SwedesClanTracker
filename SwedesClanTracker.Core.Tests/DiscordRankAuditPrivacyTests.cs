@@ -254,6 +254,49 @@ public sealed class DiscordRankAuditPrivacyTests
     }
 
     [Fact]
+    public async Task Help_fits_in_one_discord_message()
+    {
+        var trace = await DispatchAsync("help");
+        var text = trace.Packets[1].GetProperty("embeds")[0].GetProperty("description").GetString()!;
+        Assert.Contains("**/outside <players>**", text);
+        Assert.Contains("**/outside-list**", text);
+        Assert.InRange(text.Length, 1, EmbedBuilder.MaxDescriptionLength);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Outside_command_is_for_admins(bool member)
+    {
+        var trace = await DispatchAsync("outside", member: member);
+        Assert.Equal((true, member), trace.Decision);
+        Assert.Equal(member ? "`Fixture` will be marked as outside the in-game clan in a moment. The new Always Included list follows." : null,
+            member ? trace.Packets[1].GetProperty("content").GetString() : null);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Outside_list_command_is_for_admins_and_its_public_reply_is_deleted(bool member)
+    {
+        var trace = await DispatchAsync("outside-list", member: member);
+        Assert.Equal((true, member), trace.Decision);
+        // A refusal is only for the person who tried.
+        Assert.Equal(!member, IsPrivate(trace.Packets[0].GetProperty("data")));
+        if (!member)
+        {
+            Assert.DoesNotContain("Always Included", Assert.Single(trace.Packets).ToString());
+            return;
+        }
+        Assert.False(IsPrivate(trace.Packets[1]));
+        Assert.Equal("Always Included list", trace.Packets[1].GetProperty("embeds")[0].GetProperty("title").GetString());
+        Assert.Contains("DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED", trace.Events);
+        // Everyone in the channel can read it, but nobody is notified.
+        Assert.True(!trace.Packets[1].TryGetProperty("content", out var content) || string.IsNullOrEmpty(content.GetString()));
+        Assert.DoesNotContain("@", trace.Packets[1].GetProperty("embeds").ToString());
+    }
+
+    [Fact]
     public async Task Manual_role_command_rejects_Member_as_a_target_before_reading_the_roster()
     {
         var trace = await DispatchAsync("wom-role-update", current: "Brassican", target: "member");
@@ -505,6 +548,7 @@ public sealed class DiscordRankAuditPrivacyTests
         var options = name switch
         {
             "discord-rank-check" => """[{"name":"player","type":3,"value":"Fixture"}]""",
+            "outside" => """[{"name":"players","type":3,"value":"fixture"}]""",
             "wom-role-update" => $$"""[{"name":"player","type":3,"value":"{{player}}"},{"name":"rank","type":3,"value":"{{target}}"}]""",
             "requeue-review-card" when target.Length == 0 => $$"""[{"name":"player","type":3,"value":"{{player}}"}]""",
             "requeue-review-card" => $$"""[{"name":"player","type":3,"value":"{{player}}"},{"name":"replace","type":3,"value":"{{target}}"}]""",

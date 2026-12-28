@@ -6,6 +6,8 @@ public static class TempleNameChangeReviewEventTypes
     public const string DiscordPosted = "TEMPLE_NAME_CHANGE_DISCORD_POSTED";
     public const string ActionApplied = "TEMPLE_NAME_CHANGE_ACTION_APPLIED";
     public const string SuppressedCard = "TEMPLE_NAME_CHANGE_SUPPRESSED_CARD";
+    /// <summary>The Source of a rename that Wise Old Man has a record of.</summary>
+    public const string RecordedByWom = "wise-old-man-name-change";
 }
 
 public sealed record TempleNameChangeOldCandidate(
@@ -49,7 +51,11 @@ public sealed record TempleNameChangeDetection(
     string WomRole,
     int? WomMissingEventId,
     int? TempleMissingEventId,
-    int WomOnlyEventId);
+    int? WomOnlyEventId)
+{
+    /// <summary>Set when Wise Old Man itself recorded this exact rename. Otherwise the pair is only a guess.</summary>
+    public long? WomNameChangeId { get; init; }
+}
 
 public static class TempleNameChangeDetector
 {

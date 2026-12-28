@@ -122,6 +122,9 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
                 ReviewCases.AwaitingTempleHandoff(templeHandoffs, player.Id, player.Username) &&
                 (missingInWom || !rosterSet.Contains(NormalizeUsername(player.Username))))
                 continue;
+            if (player.Status == PlayerStatus.MISSING_PENDING_REVIEW && !missingInWom &&
+                ReviewCases.OldNameIsSomebodyElse(templeHandoffs, player.Id, player.Username, womRoles.Keys))
+                continue;
 
             if (rosterSet.Contains(NormalizeUsername(player.Username)))
             {
@@ -486,9 +489,13 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
     private async Task EnsureWomRankMismatchLifecycleAsync(Player player, string womRole, DateTimeOffset now, CancellationToken ct)
     {
         if (player.Status != PlayerStatus.ACTIVE) return;
+        var ignores = await db.LifecycleEvents.Where(x => x.PlayerId == player.Id &&
+            x.EventType == OutsidePlayers.IgnoredEventType && x.Status == "OPEN").ToListAsync(ct);
+        foreach (var ignore in ignores) OutsidePlayers.Follow(ignore, womRole);
         if (RankRules.IsExactKnownClanRankMatch(player.CurrentRank, womRole))
         {
-            await CloseOpenLifecycleEventsAsync(player.Id, ct, "WOM_RANK_MISMATCH_REQUIRED", "WOM_RANK_MISMATCH_IGNORED");
+            foreach (var ignore in ignores.Where(x => !OutsidePlayers.Covers(x, womRole))) ignore.Status = "DONE";
+            await CloseOpenLifecycleEventsAsync(player.Id, ct, "WOM_RANK_MISMATCH_REQUIRED");
             return;
         }
 
@@ -502,11 +509,7 @@ public class TrackerSyncService(TrackerDbContext db, ITempleClient templeClient,
             return;
         }
 
-        var isIgnored = await db.LifecycleEvents.AnyAsync(x =>
-            x.PlayerId == player.Id &&
-            x.EventType == "WOM_RANK_MISMATCH_IGNORED" &&
-            x.Status == "OPEN", ct);
-        if (isIgnored)
+        if (ignores.Any(x => x.Status == "OPEN"))
         {
             await CloseOpenLifecycleEventsAsync(player.Id, ct, "WOM_RANK_MISMATCH_REQUIRED");
             return;

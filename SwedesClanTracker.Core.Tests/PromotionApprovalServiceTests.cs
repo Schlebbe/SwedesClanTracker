@@ -592,6 +592,42 @@ public sealed class PromotionApprovalServiceTests
             x => x.EventType == "WOM_ROLE_UPDATE_APPLIED");
     }
 
+    [Theory]
+    [InlineData(true, "member", "member", 0)]
+    [InlineData(true, "captain", "Captain", 0)] // Marked while WOM still showed an earlier rank.
+    [InlineData(true, "member", "Captain", 1)] // Any other rank came from an in-game sync, so they are in the clan again.
+    [InlineData(false, "member", "Member", 1)] // Ignored, but not marked as outside.
+    public async Task Outside_player_is_promoted_in_the_database_only(bool marked, string markedWith, string womRole, int writes)
+    {
+        await using var db = CreateDbContext();
+        var (player, candidate) = AddPromotion(db, PromotionCandidateType.needs_wom_rank_update, womRole);
+        var target = "Commander";
+        if (womRole == "Captain")
+        {
+            // Captain is above Commander, so promote to whatever these stats give.
+            player.Snapshots.Single().Ehb = 5000;
+            player.Snapshots.Single().Ehp = 5000;
+            target = RankEvaluator.Evaluate(player.Snapshots.Single()).Rank;
+            Assert.True(RankRules.RankOrder(target) > RankRules.RankOrder("Captain"), target);
+        }
+        player.EligibleRank = candidate.NewRank = target;
+        var ignore = new LifecycleEvent { PlayerId = player.Id, EventType = "WOM_RANK_MISMATCH_IGNORED", MetadataJson = $$"""{"ActualWomRole":"{{markedWith}}"}""" };
+        if (marked) OutsidePlayers.Mark(ignore, markedWith);
+        db.LifecycleEvents.Add(ignore);
+        await db.SaveChangesAsync();
+        var wom = new FakeWiseOldManClient { Role = womRole };
+
+        var result = await new PromotionApprovalService(db, wom).ApproveAsync(candidate, player, "tester", "discord", CancellationToken.None);
+
+        Assert.True(result.Approved, result.Details);
+        Assert.Equal(target, player.CurrentRank);
+        Assert.Equal(writes, wom.UpdateMemberRoleCalls);
+        Assert.Equal(writes == 0 ? "OPEN" : "DONE", ignore.Status);
+        // The history must not say that WOM was updated when nothing was sent.
+        var applied = await db.LifecycleEvents.SingleAsync(x => x.EventType == "WOM_ROLE_UPDATE_APPLIED");
+        Assert.Contains(writes == 0 ? "\"Skipped\":true" : "\"Skipped\":false", applied.MetadataJson);
+    }
+
     private static (Player Player, PromotionCandidate Candidate) AddPromotion(
         TrackerDbContext db,
         PromotionCandidateType candidateType,

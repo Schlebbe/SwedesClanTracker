@@ -182,6 +182,9 @@ public sealed class PromotionApprovalService(
         var storedMatch = databaseOnly && !pending.RequiresVerification;
         LifecycleEvent? write = null;
         WomRoleUpdateResult? womUpdate = null;
+        var ignored = await db.LifecycleEvents.AsNoTracking().Where(x => x.PlayerId == player.Id &&
+            x.EventType == OutsidePlayers.IgnoredEventType && x.Status == "OPEN").ToListAsync(ct);
+        bool IsOutside() => ignored.Any(x => OutsidePlayers.Covers(x, womRoleBefore));
         if (!storedMatch)
         {
             // Share the existing approval budget across the read and possible PUT.
@@ -224,7 +227,8 @@ public sealed class PromotionApprovalService(
 
             ct.ThrowIfCancellationRequested();
             if (timeout.IsCancellationRequested) return Unavailable(candidate.CandidateType, "The role check timed out.");
-            if (candidateType == PromotionCandidateType.needs_wom_rank_update)
+            // The next in-game sync would only turn a rank for an outside player back into Member.
+            if (candidateType == PromotionCandidateType.needs_wom_rank_update && !IsOutside())
             {
                 // A recovery read can invalidate a database-only proposal,
                 // never grant permission for a provider write.
@@ -296,11 +300,14 @@ public sealed class PromotionApprovalService(
         // A higher WOM rank still differs from the new standing. Keep the admin's
         // ignore; sync reopens an unignored mismatch with the current ranks.
         var womStaysHigher = RankRules.IsWomRankAbove(womRoleBefore, candidate.NewRank);
-        await CloseOpenLifecycleEventsAsync(player.Id, ct, womStaysHigher
+        var outside = IsOutside();
+        await CloseOpenLifecycleEventsAsync(player.Id, ct, womStaysHigher || outside
             ? ["WOM_RANK_MISMATCH_REQUIRED"]
             : ["WOM_RANK_MISMATCH_REQUIRED", "WOM_RANK_MISMATCH_IGNORED"]);
 
-        var details = womUpdate?.Details ?? (womStaysHigher
+        var details = womUpdate?.Details ?? (outside
+            ? "Marked as outside the in-game clan. Database rank updated; Wise Old Man was left unchanged."
+            : womStaysHigher
             ? "Wise Old Man already shows a higher rank. Database rank updated; Wise Old Man was left unchanged."
             : storedMatch
             ? "Wise Old Man already matched the candidate when it was evaluated; database rank updated without a Wise Old Man request."
@@ -323,7 +330,7 @@ public sealed class PromotionApprovalService(
             PreviousWomRole = womRoleBefore,
             UpdatedRole = womUpdate?.UpdatedRole ?? womRoleBefore,
             Success = true,
-            Skipped = candidateType == PromotionCandidateType.wom_already_at_new_rank,
+            Skipped = womUpdate is null,
             CandidateType = candidateType,
             HttpStatus = womUpdate?.HttpStatus ?? 0,
             WiseOldManPlayerId = womUpdate?.WomPlayerId,

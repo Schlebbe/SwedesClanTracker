@@ -400,7 +400,8 @@ admin role alone no longer enable it.
 The worker can post actionable embeds for:
 - Promotion candidates (`Approve`, `Dismiss`, `Mark Rename Suspect`)
 - Temple/WiseOldMan review cards
-- Rename/merge review cards
+- Rename cards, based on Wise Old Man's own record where it has one ([how renames work](docs/REVIEW_ACTIONS.md#renames)), and merge review cards
+- A new `Always Included` list for the Wise Old Man plugin when a player outside the in-game clan changes name, with who has updated and who has not
 - Pet hiscore updates
 
 Important worker config:
@@ -410,6 +411,7 @@ Important worker config:
 - `DiscordBot:GuildId`
 - `DiscordBot:ChannelId`
 - `DiscordBot:PetHiscoresChannelId`
+- `DiscordBot:WomListRoleId` (optional): the role of the people who sync Wise Old Man. The list card names and tags each of them, so the role itself does not have to be mentionable. With `0`, one press by an admin finishes the card. The role belongs to one server, so change it if you switch server.
 - `TempleOsrs:GroupId`
 - `WiseOldMan:GroupId`
 

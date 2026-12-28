@@ -8,6 +8,8 @@ public sealed class DiscordPromotionBotWorkerTestHooks
 {
     public Discord.IGuild? RankGuild { get; init; }
 
+    public Func<(IReadOnlyDictionary<ulong, string>? People, bool Complete)>? ReadWomListPeople { get; init; }
+
     public Action<Discord.MessageComponent>? RenderPromotionControls { get; init; }
 
     public Func<ulong, Task<object?>>? ResolveMessageChannelAsync { get; init; }

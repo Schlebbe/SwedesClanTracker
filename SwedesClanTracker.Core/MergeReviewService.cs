@@ -8,6 +8,12 @@ public interface IMergeReviewService
     Task<MergeActionResult> ReassignAsync(int newPlayerId, string previousUsername, string handledBy, string source, CancellationToken ct, string? reviewVersion, string? previousVersion = null);
     Task<MergeActionResult> ManualReassignAsync(int newPlayerId, string previousUsername, string handledBy, string source, CancellationToken ct, string? reviewVersion = null);
     Task<MergeActionResult> AbortAsync(int newPlayerId, string handledBy, string source, CancellationToken ct, string? reviewVersion);
+    /// <summary>
+    /// Merges a rename whose identity was already checked on Temple. Never writes to
+    /// Wise Old Man: removing an old name there stays a separate decision.
+    /// </summary>
+    Task<MergeActionResult> CompleteVerifiedRenameAsync(int newPlayerId, int previousPlayerId, string handledBy, string source, CancellationToken ct) =>
+        throw new NotSupportedException("Verified renames are not supported by this service.");
 }
 
 public record MergeActionResult(bool Success, string Message, bool Stale = false)
@@ -29,8 +35,20 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
     public Task<MergeActionResult> AbortAsync(int newPlayerId, string handledBy, string source, CancellationToken ct, string? reviewVersion) =>
         ApplyAsync(newPlayerId, null, "abort", handledBy, source, ct, reviewVersion);
 
+    public async Task<MergeActionResult> CompleteVerifiedRenameAsync(int newPlayerId, int previousPlayerId, string handledBy, string source, CancellationToken ct)
+    {
+        var cases = await ReviewCases.ReadAsync(db, ct);
+        if (cases.Get(newPlayerId) is not { MergeRequiredId: not null } review || cases.Get(previousPlayerId) is not { } previous)
+            return MergeActionResult.Changed;
+        // The stats matcher may have suggested someone else for the same new name.
+        var action = review.SuggestedPrevious?.Id == previousPlayerId ? "confirm" : "reassign";
+        return await ApplyAsync(newPlayerId, previous.Player.Username, action, handledBy, source, ct,
+            review.Version, previous.Version, cleanUpWom: false);
+    }
+
     private async Task<MergeActionResult> ApplyAsync(int newPlayerId, string? previousUsername, string action,
-        string handledBy, string source, CancellationToken ct, string? reviewVersion, string? previousVersion = null)
+        string handledBy, string source, CancellationToken ct, string? reviewVersion, string? previousVersion = null,
+        bool cleanUpWom = true)
     {
         // Resolve IDs only to choose the locks. Never re-target a name after waiting.
         var initial = await ReviewCases.ReadAsync(db, ct);
@@ -80,11 +98,11 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
             var oldPlayer = await db.Players.SingleOrDefaultAsync(x => x.Id == target.Id, ct);
             if (oldPlayer is null || oldPlayer.Status != target.Status || oldPlayer.Username != target.Username)
                 return MergeActionResult.Changed;
-            result = await MergeIntoPreviousAsync(newPlayer, oldPlayer, previous, review, selected, action, handledBy, source, ct);
+            result = await MergeIntoPreviousAsync(newPlayer, oldPlayer, previous, review, selected, action, handledBy, source, cleanUpWom, ct);
         }
 
         if (tx is not null) await tx.CommitAsync(ct);
-        if (result.Success && action != "abort") await wiseOldManClient.InvalidateCacheAsync(ct);
+        if (result.Success && action != "abort" && cleanUpWom) await wiseOldManClient.InvalidateCacheAsync(ct);
         return result;
     }
 
@@ -131,6 +149,7 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
         string action,
         string handledBy,
         string source,
+        bool cleanUpWom,
         CancellationToken ct)
     {
         var previousUsername = oldPlayer.Username;
@@ -138,41 +157,12 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
         var collided = await db.Players.AnyAsync(x => x.Id != oldPlayer.Id && x.Id != newPlayer.Id && x.Username.ToLower() == finalUsername.ToLower(), ct);
         if (collided) return new(false, $"Cannot merge because '{finalUsername}' already exists.");
 
-        // Invalidating the cache alone still allows passive reads to fall back
-        // to an old role or absence. Neither authorizes a cleanup decision.
-        var unavailable = new MergeActionResult(false,
-            "Could not verify the old name in Wise Old Man. No rename was saved. Check the roster and retry.");
-        if (UsernameRules.NormalizeUsername(previousUsername).Length == 0) return unavailable;
-        string? oldWomRole;
-        try
+        var womCleanupSummary = "";
+        if (cleanUpWom)
         {
-            await wiseOldManClient.InvalidateCacheAsync(ct);
-            oldWomRole = await wiseOldManClient.GetMemberRoleFreshAsync(previousUsername, ct);
-        }
-        catch (Exception ex) when (ex is HttpRequestException or WiseOldManRateLimitException or
-            InvalidOperationException or NotSupportedException || ex is OperationCanceledException && !ct.IsCancellationRequested)
-        {
-            return unavailable;
-        }
-
-        string womCleanupSummary;
-        if (oldWomRole is null)
-        {
-            // A previous attempt may already have removed the name before a local rollback.
-            womCleanupSummary = " WOM cleanup skipped: the old name is already absent.";
-        }
-        else if (string.IsNullOrWhiteSpace(oldWomRole)) return unavailable;
-        else if (string.Equals(oldWomRole, "member", StringComparison.OrdinalIgnoreCase))
-        {
-            if (!await review.IsCurrentAsync(db, ct, selected)) return MergeActionResult.Changed;
-            var womCleanup = await wiseOldManClient.RemoveMemberAsync(previousUsername, ct);
-            if (!womCleanup.Success)
-                return new(false, "Wise Old Man removal could not be confirmed. No rename was saved. Check the roster before retrying.");
-            womCleanupSummary = $" WOM cleanup: {womCleanup.Details}";
-        }
-        else
-        {
-            womCleanupSummary = $" WOM cleanup skipped: old name currently has WOM role '{oldWomRole}'. Run /wom-remove {oldPlayer.Username} if this is the stale previous name.";
+            var (failure, summary) = await CleanUpOldWomNameAsync(previousUsername, review, selected, ct);
+            if (failure is not null) return failure;
+            womCleanupSummary = summary;
         }
 
         // LifecycleEvents has no player FK. A sync can append a new decision
@@ -258,7 +248,7 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
                 DismissedTransferredCandidateIds = dismissedTransferredCandidateIds,
                 HandledBy = handledBy,
                 Source = source,
-                WomCacheInvalidated = true
+                WomCacheInvalidated = cleanUpWom
             }),
             Status = "OPEN",
             CreatedAt = DateTimeOffset.UtcNow
@@ -266,6 +256,40 @@ public class MergeReviewService(TrackerDbContext db, IWiseOldManClient wiseOldMa
 
         await db.SaveChangesAsync(ct);
         return new(true, $"Rename confirmed: {previousUsername} -> {finalUsername}.{womCleanupSummary}");
+    }
+
+    private async Task<(MergeActionResult? Failure, string Summary)> CleanUpOldWomNameAsync(
+        string previousUsername, ReviewCase review, ReviewCase selected, CancellationToken ct)
+    {
+        // Invalidating the cache alone still allows passive reads to fall back
+        // to an old role or absence. Neither authorizes a cleanup decision.
+        var unavailable = new MergeActionResult(false,
+            "Could not verify the old name in Wise Old Man. No rename was saved. Check the roster and retry.");
+        if (UsernameRules.NormalizeUsername(previousUsername).Length == 0) return (unavailable, "");
+        string? oldWomRole;
+        try
+        {
+            await wiseOldManClient.InvalidateCacheAsync(ct);
+            oldWomRole = await wiseOldManClient.GetMemberRoleFreshAsync(previousUsername, ct);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or WiseOldManRateLimitException or
+            InvalidOperationException or NotSupportedException || ex is OperationCanceledException && !ct.IsCancellationRequested)
+        {
+            return (unavailable, "");
+        }
+
+        // A previous attempt may already have removed the name before a local rollback.
+        if (oldWomRole is null) return (null, " WOM cleanup skipped: the old name is already absent.");
+        if (string.IsNullOrWhiteSpace(oldWomRole)) return (unavailable, "");
+        if (string.Equals(oldWomRole, "member", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!await review.IsCurrentAsync(db, ct, selected)) return (MergeActionResult.Changed, "");
+            var womCleanup = await wiseOldManClient.RemoveMemberAsync(previousUsername, ct);
+            if (!womCleanup.Success)
+                return (new(false, "Wise Old Man removal could not be confirmed. No rename was saved. Check the roster before retrying."), "");
+            return (null, $" WOM cleanup: {womCleanup.Details}");
+        }
+        return (null, $" WOM cleanup skipped: old name currently has WOM role '{oldWomRole}'. Run /wom-remove {previousUsername} if this is the stale previous name.");
     }
 
     private async Task EnsureReleasedMissingReviewAsync(

@@ -171,6 +171,18 @@ public sealed class ReviewCases
             LifecycleMetadataMatcher.TryGetStringProperty(x.MetadataJson, "ConfirmedAt", out var confirmed) &&
             !string.IsNullOrWhiteSpace(confirmed));
 
+    // A free name can be taken by somebody else, who may even join the clan with it.
+    // WOM recorded where our player went, and one account can't have both names, so
+    // the old name coming back is not our player coming back.
+    public static bool OldNameIsSomebodyElse(
+        IEnumerable<LifecycleEvent> open, int playerId, string username, IEnumerable<string> womNames) =>
+        open.Any(x => x.EventType == TempleNameChangeReviewEventTypes.Required && x.Status == "OPEN" && x.PlayerId == playerId &&
+            LifecycleMetadataMatcher.HasStringProperty(x.MetadataJson, "Source", TempleNameChangeReviewEventTypes.RecordedByWom) &&
+            LifecycleMetadataMatcher.TryGetStringProperty(x.MetadataJson, "PreviousUsername", out var previous) &&
+            WomNameChanges.SameName(username, previous) &&
+            LifecycleMetadataMatcher.TryGetStringProperty(x.MetadataJson, "NewUsername", out var next) &&
+            !WomNameChanges.SameName(username, next) && WomNameChanges.FindName(womNames, next) is not null);
+
     private static readonly string[] WomReservationFields =
         ["PreviousUsername", "NewUsername", "SuggestedPrevious", "PreviousPlayer", "NewPlayer", "Username", "Player"];
 

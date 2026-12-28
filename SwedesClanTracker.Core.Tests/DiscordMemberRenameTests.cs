@@ -165,7 +165,8 @@ public sealed partial class DiscordMissingActionBehaviorTests
 
         var channel = (RenameChannel)DispatchProxy.Create(typeof(Discord.ITextChannel), typeof(RenameChannel));
         var responses = new List<string>();
-        var bot = CreateWorker(services, new RecordingHttpClientFactory(temple.Names), new DiscordPromotionBotWorkerTestHooks
+        var http = new RecordingHttpClientFactory(temple.Names);
+        var bot = CreateWorker(services, http, new DiscordPromotionBotWorkerTestHooks
         {
             ResolveMessageChannelAsync = _ => Task.FromResult<object?>(channel),
             RespondToComponentAsync = (_, text, _) => { responses.Add(text); return Task.CompletedTask; },
@@ -195,6 +196,18 @@ public sealed partial class DiscordMissingActionBehaviorTests
                 await read.SaveChangesAsync();
             }
             await InvokeHandlerAsync(bot, "ProcessButtonActionAsync", CreateComponent(id), button.CustomId.Split(':'));
+            if (action == "confirm" && scenario != "stale-click")
+            {
+                // The old name is still on Temple. Only the press after the update counts.
+                Assert.StartsWith("<@77> Temple still shows `Old name`", Assert.Single(responses));
+                Assert.Equal("OPEN", (await events.SingleAsync(e => e.Id == missing.Id)).Status);
+                Assert.Equal(stats, temple.Stats);
+                responses.Clear();
+                http.RosterJson = """["Anchor","New name"]""";
+                await InvokeHandlerAsync(bot, "ProcessButtonActionAsync", CreateComponent(id), button.CustomId.Split(':'));
+                stats++;
+                Assert.Equal("New name", (await read.Players.AsNoTracking().SingleAsync(p => p.Id == old.Id)).Username);
+            }
             if (scenario == "stale-click") Assert.Equal(ReviewCases.Stale, Assert.Single(responses));
             else Assert.Empty(responses);
             Assert.Equal(action == "confirm" && scenario != "stale-click" ? "DONE" : "OPEN",

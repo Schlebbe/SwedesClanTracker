@@ -11,6 +11,9 @@ public class DiscordBotOptions
     public ulong ChannelId { get; set; }
     public ulong PetHiscoresChannelId { get; set; }
     public ulong AdminRoleId { get; set; }
+    // The people who sync Wise Old Man. Each has to take a changed Always Included list.
+    // With 0, one press by an admin finishes the card.
+    public ulong WomListRoleId { get; set; }
     public Dictionary<string, string> RankRoleIds { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     // A disabled bot returns false without an error. Never bind or log inactive
@@ -50,9 +53,10 @@ public class DiscordBotOptions
             return false;
         }
         if (!TryReadId(section.GetSection(nameof(AdminRoleId)), out var admin) ||
-            !TryReadId(section.GetSection(nameof(PetHiscoresChannelId)), out var pets))
+            !TryReadId(section.GetSection(nameof(PetHiscoresChannelId)), out var pets) ||
+            !TryReadId(section.GetSection(nameof(WomListRoleId)), out var womList))
         {
-            error = $"Use decimal IDs or 0 for {section.Key}:AdminRoleId and {section.Key}:PetHiscoresChannelId.";
+            error = $"Use decimal IDs or 0 for {section.Key}:AdminRoleId, {section.Key}:PetHiscoresChannelId and {section.Key}:WomListRoleId.";
             return false;
         }
 
@@ -71,6 +75,7 @@ public class DiscordBotOptions
             ChannelId = channel,
             PetHiscoresChannelId = pets,
             AdminRoleId = admin,
+            WomListRoleId = womList,
             RankRoleIds = roles
         };
         return true;

@@ -14,6 +14,7 @@ public static class ServiceRegistration
         services.AddHttpClient<ITempleClient, TempleClient>((client, provider) =>
             new TempleClient(client, provider.GetRequiredService<ILogger<TempleClient>>(), config));
         services.AddHttpClient<IWiseOldManClient, WiseOldManClient>();
+        services.AddHttpClient<IWomNameChangeClient, WiseOldManClient>();
         services.AddScoped<ITrackerSyncService, TrackerSyncService>();
         services.AddScoped<IMergeReviewService, MergeReviewService>();
         services.AddScoped<IPromotionApprovalService, PromotionApprovalService>();
