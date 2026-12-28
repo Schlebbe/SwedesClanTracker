@@ -415,8 +415,11 @@ public partial class DiscordPromotionBotWorker(
                 continue;
             }
 
-            var candidateType = c.CandidateType;
             var womRole = c.WomRoleAtEvaluation;
+            // Match approval: a proposal stored before this rule can still say otherwise.
+            var candidateType = RankRules.IsWomRankAbove(womRole, c.NewRank)
+                ? PromotionCandidateType.wom_already_at_new_rank
+                : c.CandidateType;
             var discordGuess = await GuessDiscordMemberForPlayerAsync(db, c.PlayerId, c.PlayerName, ct);
             var exactDiscordMatch = PromotionDiscordActionRules.FindUniqueExactMatch(discordGuess);
             var renameCandidates = await GetRenameCandidateOptionsAsync(

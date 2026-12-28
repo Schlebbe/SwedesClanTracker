@@ -280,6 +280,17 @@ public class RankRulesTests
             RankRules.ClassifyPromotionCandidate("Brassican", "brassican"));
     }
 
+    [Theory]
+    [InlineData("General", "colonel", PromotionCandidateType.wom_already_at_new_rank)]
+    [InlineData("Brassican", "Beast", PromotionCandidateType.wom_already_at_new_rank)]
+    [InlineData("General", "Captain", PromotionCandidateType.needs_wom_rank_update)]
+    [InlineData("General", "Member", PromotionCandidateType.needs_wom_rank_update)]
+    [InlineData("General", "Owner", PromotionCandidateType.unknown_wom_role)]
+    [InlineData("Officer", "Colonel", PromotionCandidateType.needs_wom_rank_update)]
+    public void ClassifyPromotionCandidate_is_database_only_when_wom_is_at_or_above_the_target(
+        string target, string womRole, PromotionCandidateType expected) =>
+        Assert.Equal(expected, RankRules.ClassifyPromotionCandidate(target, womRole));
+
     [Fact]
     public void ClassifyPromotionCandidate_TreatsWilyAsUnknownWomRole()
     {

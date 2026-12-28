@@ -119,24 +119,86 @@ public sealed class PromotionApprovalServiceTests
         Assert.False(await db.LifecycleEvents.AnyAsync(x => x.EventType == "WOM_ROLE_UPDATE_APPLIED"));
     }
 
+    // needs_wom_rank_update with a higher role is how such cards were stored before.
     [Theory]
-    [InlineData("General")]
-    [InlineData("Recruit")]
-    [InlineData(null)]
-    public async Task Does_not_send_a_put_over_a_higher_or_protected_observed_role(string? observed)
+    [InlineData(PromotionCandidateType.needs_wom_rank_update, "colonel", "Captain", "web", 0)]
+    [InlineData(PromotionCandidateType.wom_already_at_new_rank, "colonel", "Captain", "discord", 0)]
+    [InlineData(PromotionCandidateType.wom_already_at_new_rank, "colonel", "Captain", "web-approve-all", 0)]
+    [InlineData(PromotionCandidateType.needs_wom_rank_update, "Brassican", "Colonel", "discord", 1)]
+    [InlineData(PromotionCandidateType.needs_wom_rank_update, "Member", "Colonel", "web-approve-all", 1)]
+    [InlineData(PromotionCandidateType.unknown_wom_role, null, "Colonel", "web", 1)]
+    public async Task A_higher_wom_rank_approves_the_database_only_and_keeps_the_mismatch_ignored(
+        PromotionCandidateType type, string? stored, string current, string source, int reads)
     {
         await using var db = CreateDbContext();
-        var classification = observed is null
-            ? PromotionCandidateType.unknown_wom_role
-            : PromotionCandidateType.needs_wom_rank_update;
-        var (player, candidate) = AddPromotion(db, classification, observed);
+        var (player, candidate) = AddPromotion(db, type, stored);
+        var ignored = new LifecycleEvent { PlayerId = player.Id, EventType = "WOM_RANK_MISMATCH_IGNORED" };
+        var required = new LifecycleEvent { PlayerId = player.Id, EventType = "WOM_RANK_MISMATCH_REQUIRED" };
+        db.AddRange(ignored, required);
+        await db.SaveChangesAsync();
+        var wom = new FakeWiseOldManClient { Role = current };
+
+        var result = await new PromotionApprovalService(db, wom).ApproveAsync(candidate, player, "tester", source, default);
+
+        Assert.True(result.Approved, result.Details);
+        Assert.Contains("left unchanged", result.Details);
+        Assert.Equal(PromotionCandidateType.wom_already_at_new_rank, result.CandidateType);
+        Assert.Equal(reads, wom.GetMemberRoleCalls);
+        Assert.Equal(0, wom.UpdateMemberRoleCalls);
+        db.ChangeTracker.Clear();
+        Assert.Equal("Commander", (await db.Players.SingleAsync()).CurrentRank);
+        Assert.Equal(PromotionStatus.APPROVED, (await db.PromotionCandidates.SingleAsync()).Status);
+        var events = await db.LifecycleEvents.ToListAsync();
+        Assert.Equal("OPEN", events.Single(x => x.Id == ignored.Id).Status);
+        Assert.Equal("DONE", events.Single(x => x.Id == required.Id).Status);
+        Assert.DoesNotContain(events, x => x.EventType == "PROMOTION_WOM_WRITE_ATTEMPT");
+        var applied = events.Single(x => x.EventType == "WOM_ROLE_UPDATE_APPLIED");
+        Assert.Contains("\"Skipped\":true", applied.MetadataJson);
+        Assert.True(LifecycleMetadataMatcher.HasStringProperty(applied.MetadataJson, "PreviousWomRole", reads == 0 ? stored! : current));
+    }
+
+    // The approval trusts the stored higher role, so an unresolved write must
+    // still force a fresh read, and that read must never turn into a PUT.
+    [Theory]
+    [InlineData("Colonel")]
+    [InlineData("Brassican")]
+    public async Task A_higher_stored_rank_cannot_bypass_an_unresolved_wom_write(string current)
+    {
+        await using var db = CreateDbContext();
+        var (player, candidate) = AddPromotion(db, PromotionCandidateType.needs_wom_rank_update, "Colonel");
+        db.Add(new LifecycleEvent
+        {
+            PlayerId = player.Id, EventType = "PROMOTION_WOM_WRITE_ATTEMPT",
+            MetadataJson = JsonUtil.Serialize(new
+            {
+                CandidateId = candidate.Id + 1, PlayerId = player.Id, Player = player.Username,
+                OldRank = "Brassican", RequestedRole = "Brassican"
+            })
+        });
+        await db.SaveChangesAsync();
+        var wom = new FakeWiseOldManClient { Role = current };
+
+        var result = await new PromotionApprovalService(db, wom).ApproveAsync(candidate, player, "tester", "web", default);
+
+        Assert.False(result.Approved);
+        Assert.Equal(1, wom.GetMemberRoleCalls);
+        Assert.Equal(0, wom.UpdateMemberRoleCalls);
+        Assert.Equal("Brassican", player.CurrentRank);
+        Assert.Equal("OPEN", (await db.LifecycleEvents.AsNoTracking().SingleAsync()).Status);
+    }
+
+    [Fact]
+    public async Task Does_not_send_a_put_over_a_protected_observed_role()
+    {
+        await using var db = CreateDbContext();
+        var (player, candidate) = AddPromotion(db, PromotionCandidateType.needs_wom_rank_update, "Recruit");
         var wom = new FakeWiseOldManClient { Role = "General" };
         var service = new PromotionApprovalService(db, wom);
 
         var result = await service.ApproveAsync(candidate, player, "tester", "web", CancellationToken.None);
 
         Assert.False(result.Approved);
-        Assert.Equal(observed is null ? 1 : 0, wom.GetMemberRoleCalls);
+        Assert.Equal(0, wom.GetMemberRoleCalls);
         Assert.Equal(0, wom.UpdateMemberRoleCalls);
         Assert.Equal("Brassican", player.CurrentRank);
         Assert.Equal(PromotionStatus.PENDING, candidate.Status);
@@ -280,15 +342,13 @@ public sealed class PromotionApprovalServiceTests
     }
 
     [Theory]
-    [InlineData("Captain", false)]
-    [InlineData("Captain", true)]
     [InlineData("Recruit", false)]
     [InlineData("Imp", true)]
     [InlineData("Imp", false)]
     [InlineData("unrecognized", false)]
     [InlineData(" ", false)]
     [InlineData(null, false)]
-    public async Task Fresh_higher_special_or_absent_role_blocks_the_put_even_for_an_ignored_mismatch(
+    public async Task Fresh_special_or_absent_role_blocks_the_put_even_for_an_ignored_mismatch(
         string? current, bool ignored)
     {
         await using var db = CreateDbContext();

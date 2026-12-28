@@ -162,21 +162,24 @@ public sealed class PromotionApprovalService(
     private async Task<PromotionApprovalResult> ApplyAsync(
         PromotionCandidate candidate, Player player, string handledBy, string source, CancellationToken ct)
     {
-        var candidateType = candidate.CandidateType;
         var womRoleBefore = candidate.WomRoleAtEvaluation;
+        // Older proposals recorded a higher WOM rank as needing a role update.
+        var candidateType = RankRules.IsWomRankAbove(womRoleBefore, candidate.NewRank)
+            ? PromotionCandidateType.wom_already_at_new_rank
+            : candidate.CandidateType;
 
-        if (candidateType != RankRules.ClassifyPromotionCandidate(candidate.NewRank, womRoleBefore) ||
-            RankRules.RankOrder(womRoleBefore ?? "") > RankRules.RankOrder(candidate.NewRank))
+        if (candidateType != RankRules.ClassifyPromotionCandidate(candidate.NewRank, womRoleBefore))
         {
             return new PromotionApprovalResult(false, false, candidateType,
-                "The observed Wise Old Man role is higher or inconsistent with this promotion. Review the role separately.");
+                "The observed Wise Old Man role is inconsistent with this promotion. Review the role separately.");
         }
 
-        // A stored exact match is a local-only decision. Every path that may
-        // change WOM (including retries) must first obtain a current role.
+        // A stored role at or above the target is a local-only decision. Every path
+        // that may change WOM (including retries) must first obtain a current role.
+        var databaseOnly = candidateType == PromotionCandidateType.wom_already_at_new_rank;
         var pending = await PromotionWomAttempt.FindAsync(db, candidate, player, ct);
         if (pending.Error is not null) return new(false, false, candidateType, pending.Error);
-        var storedMatch = candidateType == PromotionCandidateType.wom_already_at_new_rank && !pending.RequiresVerification;
+        var storedMatch = databaseOnly && !pending.RequiresVerification;
         LifecycleEvent? write = null;
         WomRoleUpdateResult? womUpdate = null;
         if (!storedMatch)
@@ -208,9 +211,11 @@ public sealed class PromotionApprovalService(
             if (pending.ObservedFloor is int floor && RankRules.RankOrder(womRoleBefore!) < floor)
                 return new(false, false, candidate.CandidateType,
                     "Wise Old Man shows a lower role than the admin verified. Check the roster before using a separate role action.");
-            if (RankRules.RankOrder(womRoleBefore ?? "") > RankRules.RankOrder(candidate.NewRank))
+            // Normally a higher rank just means there is nothing to write. After an
+            // unresolved tracker write it may be that write, so keep the hold.
+            if (pending.RequiresVerification && RankRules.IsWomRankAbove(womRoleBefore, candidate.NewRank))
                 return new(false, false, candidate.CandidateType,
-                    "Wise Old Man already shows a higher role than this promotion. Review the role separately.");
+                    "Wise Old Man shows a higher role after an unresolved role update. Verify that update before approving.");
 
             // Lifecycle inserts do not require the player's lock. A rename can
             // become actionable while the fresh roster request is in flight.
@@ -223,7 +228,7 @@ public sealed class PromotionApprovalService(
             {
                 // A recovery read can invalidate a database-only proposal,
                 // never grant permission for a provider write.
-                if (candidate.CandidateType == PromotionCandidateType.wom_already_at_new_rank)
+                if (databaseOnly)
                     return new(false, false, candidate.CandidateType,
                         "This promotion is database only. Verify the current Wise Old Man role and refresh the proposal.");
                 if (pending.BlocksWrite(womRoleBefore))
@@ -288,13 +293,16 @@ public sealed class PromotionApprovalService(
         }
 
         player.CurrentRank = candidate.NewRank;
-        await CloseOpenLifecycleEventsAsync(
-            player.Id,
-            ct,
-            "WOM_RANK_MISMATCH_REQUIRED",
-            "WOM_RANK_MISMATCH_IGNORED");
+        // A higher WOM rank still differs from the new standing. Keep the admin's
+        // ignore; sync reopens an unignored mismatch with the current ranks.
+        var womStaysHigher = RankRules.IsWomRankAbove(womRoleBefore, candidate.NewRank);
+        await CloseOpenLifecycleEventsAsync(player.Id, ct, womStaysHigher
+            ? ["WOM_RANK_MISMATCH_REQUIRED"]
+            : ["WOM_RANK_MISMATCH_REQUIRED", "WOM_RANK_MISMATCH_IGNORED"]);
 
-        var details = womUpdate?.Details ?? (storedMatch
+        var details = womUpdate?.Details ?? (womStaysHigher
+            ? "Wise Old Man already shows a higher rank. Database rank updated; Wise Old Man was left unchanged."
+            : storedMatch
             ? "Wise Old Man already matched the candidate when it was evaluated; database rank updated without a Wise Old Man request."
             : "A fresh Wise Old Man check matched the target. Database rank updated without a role write.");
 

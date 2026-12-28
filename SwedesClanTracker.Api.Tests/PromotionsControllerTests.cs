@@ -362,7 +362,7 @@ public sealed class PromotionsControllerTests
         wom.ReadUnavailable = true;
         Assert.Equal(503, Assert.IsAssignableFrom<ObjectResult>(await controller.Approve(higher.Id, default)).StatusCode);
         wom.ReadUnavailable = false;
-        wom.Role = "General";
+        wom.Role = "Imp";
         var bulk = Assert.IsType<OkObjectResult>(await controller.ApproveAll(default));
         Assert.Equal(0, JsonSerializer.SerializeToElement(bulk.Value).GetProperty("approved").GetInt32());
         Assert.Equal(409, Assert.IsAssignableFrom<ObjectResult>(await controller.Approve(higher.Id, default)).StatusCode);
@@ -372,8 +372,10 @@ public sealed class PromotionsControllerTests
         Assert.Equal(PromotionStatus.PENDING, higher.Status);
         Assert.Empty(await db.LifecycleEvents.ToArrayAsync());
 
-        wom.Role = "Captain";
-        Assert.IsType<OkObjectResult>(await controller.Approve(higher.Id, default));
+        // Drift to a rank above the target is approved in the database only.
+        wom.Role = "General";
+        bulk = Assert.IsType<OkObjectResult>(await controller.ApproveAll(default));
+        Assert.Equal(1, JsonSerializer.SerializeToElement(bulk.Value).GetProperty("approved").GetInt32());
         Assert.Equal("Captain", player.CurrentRank);
         Assert.Equal(PromotionStatus.APPROVED, higher.Status);
         Assert.Empty(wom.Updates);
