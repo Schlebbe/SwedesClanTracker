@@ -15,7 +15,15 @@ public interface ITempleClient
     Task<int?> GetPetsAsync(string username, CancellationToken ct);
 }
 
-public class TempleClient(HttpClient httpClient, ILogger<TempleClient> logger, IConfiguration? configuration = null) : ITempleClient
+// Best-effort identification reads must not spend the ordinary sync retry budget.
+public interface ITempleProbeClient
+{
+    Task<PlayerStatsDto?> GetPlayerStatsOnceAsync(string username, CancellationToken ct);
+    Task<int?> GetPetsOnceAsync(string username, CancellationToken ct);
+}
+
+public class TempleClient(HttpClient httpClient, ILogger<TempleClient> logger, IConfiguration? configuration = null)
+    : ITempleClient, ITempleProbeClient
 {
     private static readonly string[] ModeEhbKeys = ["Ehb", "Im_ehb", "Uim_ehb", "1def_ehb"];
     private static readonly string[] ModeEhpKeys = ["Ehp", "Im_ehp", "Uim_ehp", "1def_ehp"];
@@ -37,9 +45,16 @@ public class TempleClient(HttpClient httpClient, ILogger<TempleClient> logger, I
         return TempleRoster.ParseMembers(await response.Content.ReadAsStringAsync(ct));
     }
 
-    public async Task<PlayerStatsDto?> GetPlayerStatsAsync(string username, CancellationToken ct)
+    public Task<PlayerStatsDto?> GetPlayerStatsAsync(string username, CancellationToken ct) =>
+        ReadPlayerStatsAsync(username, retry: true, ct);
+
+    public Task<PlayerStatsDto?> GetPlayerStatsOnceAsync(string username, CancellationToken ct) =>
+        ReadPlayerStatsAsync(username, retry: false, ct);
+
+    private async Task<PlayerStatsDto?> ReadPlayerStatsAsync(string username, bool retry, CancellationToken ct)
     {
-        var raw = await GetStringWithRetryAsync($"https://templeosrs.com/api/player_stats.php?player={Uri.EscapeDataString(username)}&bosses=1", ct);
+        var url = $"https://templeosrs.com/api/player_stats.php?player={Uri.EscapeDataString(username)}&bosses=1";
+        var raw = retry ? await GetStringWithRetryAsync(url, ct) : await httpClient.GetStringAsync(url, ct);
         using var doc = JsonDocument.Parse(raw);
         // A failed lookup can still carry parseable placeholder stats. Zeroes alone are valid.
         if (doc.RootElement.TryGetProperty("error", out var error) &&
@@ -55,17 +70,24 @@ public class TempleClient(HttpClient httpClient, ILogger<TempleClient> logger, I
         return new PlayerStatsDto(lvl, ehb.Value, ehp.Value, collections);
     }
 
-    public async Task<int?> GetPetsAsync(string username, CancellationToken ct)
+    public Task<int?> GetPetsAsync(string username, CancellationToken ct) =>
+        ReadPetsAsync(username, retry: true, ct);
+
+    public Task<int?> GetPetsOnceAsync(string username, CancellationToken ct) =>
+        ReadPetsAsync(username, retry: false, ct);
+
+    private async Task<int?> ReadPetsAsync(string username, bool retry, CancellationToken ct)
     {
         var url = $"https://templeosrs.com/api/collection-log/player_collection_log.php?player={Uri.EscapeDataString(username)}&categories=all_pets";
-        using var response = await SendWithRetryAsync(url, ct);
+        using var response = retry ? await SendWithRetryAsync(url, ct) : await httpClient.GetAsync(url, ct);
         if ((int)response.StatusCode == 402) return null;
         if (IsTransientStatusCode(response.StatusCode))
         {
-            logger.LogWarning(
-                "Temple pet lookup failed for {Username} with transient HTTP {StatusCode}; preserving stored pet count.",
-                username,
-                (int)response.StatusCode);
+            if (retry)
+                logger.LogWarning(
+                    "Temple pet lookup failed for {Username} with transient HTTP {StatusCode}; preserving stored pet count.",
+                    username,
+                    (int)response.StatusCode);
             return null;
         }
 

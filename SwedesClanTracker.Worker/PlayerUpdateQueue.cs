@@ -4,6 +4,7 @@ namespace SwedesClanTracker.Worker;
 
 public interface IPlayerUpdateQueue
 {
+    bool HasPriorityRequests { get; }
     void EnqueueFront(int playerId, int? requestId = null);
     void EnqueueMissingPriority(int playerId, int? requestId = null);
     void EnqueueBack(int playerId);
@@ -25,6 +26,11 @@ public class PlayerUpdateQueue : IPlayerUpdateQueue
     private readonly object _lock = new();
     // Readiness belongs to the queue, not to individual inserts or priority upgrades.
     private TaskCompletionSource _notEmpty = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public bool HasPriorityRequests
+    {
+        get { lock (_lock) return _manualQueue.Count > 0 || _priorityRequests.Count > 0; }
+    }
 
     private enum QueueTier
     {
