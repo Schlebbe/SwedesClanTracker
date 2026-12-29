@@ -79,7 +79,7 @@ public static class PluginCheck
         if (gone.Count > 0)
             after.Append($"\n\nNot on the hiscores: {string.Join(", ", gone.Take(20))}{(gone.Count > 20 ? $" and {gone.Count - 20} more" : "")}. They may have changed name.");
         if (result.Unanswered > 0)
-            after.Append($"\n\n⚠️ The hiscores didn't answer for {result.Unanswered} {(result.Unanswered == 1 ? "player" : "players")}, so the list isn't complete. Try again later.");
+            after.Append($"\n\n⚠️ The hiscores didn't answer for {result.Unanswered} {(result.Unanswered == 1 ? "player" : "players")}, so the list isn't complete.{(result.IsReusable ? "" : " Try again later.")}");
         after.Append($"\n\nChecked <t:{result.At.ToUnixTimeSeconds()}:R>.");
 
         var text = new StringBuilder();

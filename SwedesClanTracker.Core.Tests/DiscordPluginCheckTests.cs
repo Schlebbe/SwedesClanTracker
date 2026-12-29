@@ -82,7 +82,7 @@ public sealed class DiscordPluginCheckTests
         var (result, text) = await CheckAsync(refused, members);
         Assert.Equal(["P1", "P2"], refused.Asked);
         Assert.Equal(29, result.Unanswered);
-        Assert.Contains("didn't answer for 29 players, so the list isn't complete", text);
+        Assert.Contains("didn't answer for 29 players, so the list isn't complete. Try again later.", text);
         Assert.Contains("P1 ", text);
 
         var down = new Hiscores { Down = true };
@@ -107,7 +107,8 @@ public sealed class DiscordPluginCheckTests
         hiscores.Fails = new() { ["P1"] = 99 };
         (result, text) = await CheckAsync(hiscores, members);
         Assert.Equal((59, 1, true), (result.Xp.Count, result.Unanswered, result.IsReusable));
-        Assert.Contains("didn't answer for 1 player,", text);
+        Assert.Contains("didn't answer for 1 player, so the list isn't complete.", text);
+        Assert.DoesNotContain("Try again", text);
     }
 
     [Fact]
@@ -179,6 +180,26 @@ public sealed class DiscordPluginCheckTests
             await scope.ServiceProvider.GetRequiredService<TrackerDbContext>().LifecycleEvents.Select(x => x.EventType).ToListAsync());
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task The_list_is_posted_when_WOM_has_no_answer_at_the_end(bool fails)
+    {
+        var release = new TaskCompletionSource();
+        var wom = new Wom { Activity = [Member("Zaxxs", 0, 12)] };
+        await using var services = Services(new Hiscores { ["Zaxxs"] = 3_000_000, Wait = release.Task }, wom);
+        using var worker = Worker(services, new InstantClock(Now));
+        var sent = await DiscordRankAuditPrivacyTests.DispatchOnWorkerAsync(worker, "plugin-check", async _ =>
+        {
+            wom.Fails = fails;
+            wom.Activity = [];
+            release.SetResult();
+            await Run(worker);
+        });
+        Assert.Contains("Zaxxs            3.0M   12d ago", Description(sent));
+        Assert.DoesNotContain(sent.Packets, x => x.TryGetProperty("content", out var text) && text.GetString() == "The check failed. Try again later.");
+    }
+
     [Fact]
     public async Task An_incomplete_or_failed_check_is_not_reused()
     {
@@ -221,7 +242,8 @@ public sealed class DiscordPluginCheckTests
     {
         const string header = "Player,Role,Experience,Last progressed,Last updated,Joined at (Client Sync)\n";
         var members = WiseOldManClient.ParseActivity("\uFEFF" + header +
-            "Lanco,owner,1745397103,08/10/2026 18:04:51,08/10/2026 18:04:52,05/26/2021\nNew One,imp,,,,\nOdd,imp,x,,,\n");
+            "Lanco,owner,1745397103,08/10/2026 18:04:51,08/10/2026 18:04:52,05/26/2021\nNew One,imp,,,,\nOdd,imp,x,,,\n" +
+            "No XP,imp,,,08/10/2026 18:04:52,\n");
         Assert.Equal([new("Lanco", "owner", 1745397103, new(2026, 8, 10, 18, 4, 52, TimeSpan.Zero)), new("New One", "imp", 0, null)], members);
         // Without the columns there is nothing to compare, and the roles still work.
         Assert.Empty(WiseOldManClient.ParseActivity("Player,Role\nLanco,owner\n"));
@@ -280,7 +302,9 @@ public sealed class DiscordPluginCheckTests
     private sealed class Wom : IWiseOldManClient
     {
         public IReadOnlyList<WomMemberActivity> Activity { get; set; } = [];
-        public Task<IReadOnlyList<WomMemberActivity>> GetMemberActivityAsync(CancellationToken ct) => Task.FromResult(Activity);
+        public bool Fails { get; set; }
+        public Task<IReadOnlyList<WomMemberActivity>> GetMemberActivityAsync(CancellationToken ct) =>
+            Fails ? Task.FromException<IReadOnlyList<WomMemberActivity>>(new HttpRequestException("synthetic")) : Task.FromResult(Activity);
         public Task<string?> GetMemberRoleAsync(string username, CancellationToken ct) => throw new NotSupportedException();
         public Task<IReadOnlyDictionary<string, string>> GetMemberRolesAsync(CancellationToken ct) => throw new NotSupportedException();
         public Task<bool> IsImpAccountAsync(string username, CancellationToken ct) => throw new NotSupportedException();

@@ -16,7 +16,7 @@ public partial class DiscordPromotionBotWorker
         IReadOnlyList<WomMemberActivity> members;
         try
         {
-            members = await ReadWomActivityAsync();
+            members = await ReadWomActivityAsync(CancellationToken.None);
         }
         catch (Exception ex)
         {
@@ -50,7 +50,7 @@ public partial class DiscordPromotionBotWorker
                 $"Checking {due.Count} of {members.Count} members against the hiscores. The rest had an update on Wise Old Man this week. " +
                 $"The list comes here in about {minutes} {(minutes == 1 ? "minute" : "minutes")}.", ephemeral: false);
             // Commands are handled on Discord's own connection, which must not wait for this.
-            _pluginCheckRun = Task.Run(() => RunPluginCheckAsync(command, due, progress));
+            _pluginCheckRun = Task.Run(() => RunPluginCheckAsync(command, members, due, progress));
         }
         catch
         {
@@ -59,7 +59,8 @@ public partial class DiscordPromotionBotWorker
         }
     }
 
-    private async Task RunPluginCheckAsync(SocketSlashCommand command, IReadOnlyCollection<WomMemberActivity> due, IDeletable progress)
+    private async Task RunPluginCheckAsync(SocketSlashCommand command, IReadOnlyList<WomMemberActivity> members,
+        IReadOnlyCollection<WomMemberActivity> due, IDeletable progress)
     {
         try
         {
@@ -68,7 +69,7 @@ public partial class DiscordPromotionBotWorker
             if (result.IsReusable) _pluginCheckResult = result;
             logger.LogInformation("Plugin check: {Answered} of {Due} members answered by the hiscores.", result.Xp.Count, due.Count);
             await RespondAndAutoDeleteAsync(command,
-                PluginCheck.Describe(result, await ReadWomActivityAsync(), _cleanupClock.GetUtcNow()), ephemeral: false);
+                PluginCheck.Describe(result, await ReadNewerActivityAsync(), _cleanupClock.GetUtcNow()), ephemeral: false);
         }
         catch (Exception ex)
         {
@@ -82,6 +83,22 @@ public partial class DiscordPromotionBotWorker
         // It also deletes itself like every other reply, for when the bot restarts in between.
         await TryAsync(() => progress.DeleteAsync());
 
+        // Someone may have had an update meanwhile. That is no reason to lose the list, or to
+        // wait until Discord no longer takes the answer.
+        async Task<IReadOnlyList<WomMemberActivity>> ReadNewerActivityAsync()
+        {
+            try
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                return await ReadWomActivityAsync(timeout.Token) is { Count: > 0 } newer ? newer : members;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "The plugin check uses the Wise Old Man data from its start.");
+                return members;
+            }
+        }
+
         async Task TryAsync(Func<Task> action)
         {
             try { await action(); }
@@ -89,9 +106,9 @@ public partial class DiscordPromotionBotWorker
         }
     }
 
-    private async Task<IReadOnlyList<WomMemberActivity>> ReadWomActivityAsync()
+    private async Task<IReadOnlyList<WomMemberActivity>> ReadWomActivityAsync(CancellationToken ct)
     {
         await using var scope = scopeFactory.CreateAsyncScope();
-        return await scope.ServiceProvider.GetRequiredService<IWiseOldManClient>().GetMemberActivityAsync(CancellationToken.None);
+        return await scope.ServiceProvider.GetRequiredService<IWiseOldManClient>().GetMemberActivityAsync(ct);
     }
 }

@@ -638,10 +638,10 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
             while (parser.ReadFields() is { } fields)
             {
                 if (fields.Length != header.Length) return [];
-                // WOM leaves both blank for a player that it has never updated.
                 long xp = 0;
                 DateTimeOffset? updated = null;
-                if (fields[xpColumn].Trim() is { Length: > 0 } xpText &&
+                var xpText = fields[xpColumn].Trim();
+                if (xpText.Length > 0 &&
                     !long.TryParse(xpText, NumberStyles.None, CultureInfo.InvariantCulture, out xp)) continue;
                 if (fields[updatedColumn].Trim() is { Length: > 0 } updatedText)
                 {
@@ -649,6 +649,8 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
                             DateTimeStyles.AssumeUniversal, out var parsed)) continue;
                     updated = parsed;
                 }
+                // Both are blank for a player WOM has never updated. After an update, no XP means unknown.
+                if (xpText.Length == 0 && updated is not null) continue;
                 members.Add(new(fields[0].Trim(), fields[1].Trim(), xp, updated));
             }
         }
