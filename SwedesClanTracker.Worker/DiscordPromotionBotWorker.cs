@@ -9963,10 +9963,11 @@ public partial class DiscordPromotionBotWorker(
                 .Select(message => new DiscordClearMessage(
                     message.Id,
                     message.Timestamp,
-                    message.Source == MessageSource.User && !message.Author.IsBot))
+                    message.Source == MessageSource.User && !message.Author.IsBot,
+                    PluginCheck.IsList(message)))
                 .ToArray();
             var messagesToDelete = DiscordClearRules
-                .SelectUserMessagesToDelete(clearCandidates)
+                .SelectMessagesToDelete(clearCandidates)
                 .Select(candidate => candidate.Id)
                 .ToHashSet();
 
@@ -9974,7 +9975,7 @@ public partial class DiscordPromotionBotWorker(
             {
                 await RespondAndAutoDeleteAsync(
                     command,
-                    "No user messages were found to clear. The quickguide and all bot messages were left untouched.");
+                    "No user messages or `/plugin-check` lists were found to clear. The quickguide and all other bot messages were left untouched.");
                 return;
             }
 
@@ -9985,8 +9986,8 @@ public partial class DiscordPromotionBotWorker(
 
             await RespondAndAutoDeleteAsync(
                 command,
-                $"Removed {deletedCount} user message(s) from the configured #rank-up channel. " +
-                "The oldest user message (the quickguide) and all bot messages were left untouched.");
+                $"Removed {deletedCount} message(s) from the configured #rank-up channel. " +
+                "The oldest user message (the quickguide) and all bot messages other than `/plugin-check` lists were left untouched.");
         }
         catch (Exception ex)
         {
@@ -11620,7 +11621,7 @@ public partial class DiscordPromotionBotWorker(
 Shows recent admin history privately. Rows can be 1-25. Set `everything` to include bot/system events.
 
 **/clear**
-Clears user-posted messages from the configured #rank-up channel while keeping the oldest user message (the quickguide) and all bot messages. It must be run in that configured channel.
+Clears user-posted messages from the configured #rank-up channel while keeping the oldest user message (the quickguide) and all bot messages except finished `/plugin-check` lists. It must be run in that configured channel.
 
 **/discord-guess <player>**  
 Shows the bot's best Discord member match for a tracked player, including a clickable mention.
@@ -11685,7 +11686,7 @@ Sets a clan rank on Wise Old Man for a Member or a player with a clan rank. Only
 Refreshes the local Wise Old Man roster cache immediately.
 
 **/plugin-check**
-Lists members whose XP never reaches Wise Old Man, for example because XP Updater is off. Takes a few minutes.
+Lists members whose XP never reaches Wise Old Man, for example because XP Updater is off. Takes a few minutes. The list stays until someone deletes it or runs `/clear`.
 
 ### Review / Ignore Handling
 **/requeue-review-card <player> [replace]**

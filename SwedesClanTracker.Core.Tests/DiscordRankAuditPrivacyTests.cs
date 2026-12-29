@@ -521,7 +521,7 @@ public sealed class DiscordRankAuditPrivacyTests
     internal static async Task<(IReadOnlyList<JsonElement> Packets, IReadOnlyList<string> Endpoints)> DispatchOnWorkerAsync(
         DiscordPromotionBotWorker worker, string name, Func<Func<IReadOnlyList<JsonElement>>, Task>? afterwards = null)
     {
-        var recorder = new Recorder(Scenario.Normal);
+        var recorder = new Recorder(Scenario.Normal) { NextId = 1000 };
         using var client = new DiscordSocketClient(new DiscordSocketConfig { RestClientProvider = _ => recorder });
         await client.LoginAsync(TokenType.Bot, "fixture-only");
         await (Task)typeof(DiscordPromotionBotWorker).GetMethod("HandleSlashCommandAsync", Instance)!
@@ -653,6 +653,8 @@ public sealed class DiscordRankAuditPrivacyTests
         public int? RoleAuditPlayerId { get; set; }
         public (bool Responded, int Packets)? FirstDatabaseUse { get; set; }
         public (bool AdminLocked, bool Allowed)? Decision { get; set; }
+        // Gives every message its own id, for tests that need to tell them apart.
+        public int? NextId { get; set; }
 
         public void SetHeader(string key, string value) { }
         public void SetCancelToken(CancellationToken cancelToken) { }
@@ -687,6 +689,11 @@ public sealed class DiscordRankAuditPrivacyTests
                 {"id":"333","channel_id":"456","author":{"id":"888","username":"FakeBot","discriminator":"0000","bot":true},
                  "content":"","type":0,"timestamp":"2026-01-01T00:00:00Z","embeds":[],"attachments":[],"mentions":[],"mention_roles":[]}
                 """;
+            if (NextId is { } id && !endpoint.Contains("/callback"))
+            {
+                response = response.Replace("\"333\"", $"\"{id}\"");
+                NextId = id + 1;
+            }
             if (endpoint.Contains("/callback"))
             {
                 if (scenario == Scenario.LostAcknowledgement)

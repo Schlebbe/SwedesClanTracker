@@ -1,5 +1,7 @@
 using System.Net;
 using System.Reflection;
+using System.Text.Json;
+using Discord;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -195,9 +197,14 @@ public sealed class DiscordPluginCheckTests
         await DiscordRankAuditPrivacyTests.DispatchOnWorkerAsync(worker, "plugin-check", _ => Run(worker));
         Assert.Equal(["Zaxxs", "Zaxxs"], hiscores.Asked);
 
+        // The progress messages and "already running" (each the first message of its command) delete
+        // themselves. The lists don't: two that followed a check, and one that was posted right away.
         await using var scope = services.CreateAsyncScope();
-        Assert.Contains("DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED",
-            await scope.ServiceProvider.GetRequiredService<TrackerDbContext>().LifecycleEvents.Select(x => x.EventType).ToListAsync());
+        var scheduled = (await scope.ServiceProvider.GetRequiredService<TrackerDbContext>().LifecycleEvents
+                .Where(x => x.EventType == "DISCORD_CHANNEL_RESPONSE_DELETE_SCHEDULED").ToListAsync())
+            .Select(x => JsonDocument.Parse(x.MetadataJson).RootElement.GetProperty("DiscordMessageId").GetUInt64());
+        Assert.Equal([1000UL], scheduled.Distinct());
+        Assert.Equal("DELETE channels/456/messages/1000", first.Endpoints[^1]);
     }
 
     [Theory]
@@ -218,6 +225,50 @@ public sealed class DiscordPluginCheckTests
         });
         Assert.Contains("Zaxxs            3.0M   12d ago", Description(sent));
         Assert.DoesNotContain(sent.Packets, x => x.TryGetProperty("content", out var text) && text.GetString() == "The check failed. Try again later.");
+    }
+
+    [Fact]
+    public async Task A_list_that_is_posted_right_away_stays_too()
+    {
+        var wom = new Wom { Activity = [Member("Zaxxs", 0, 12)] };
+        await using var services = Services(new Hiscores { ["Zaxxs"] = 3_000_000 }, wom);
+        using var worker = Worker(services, new InstantClock(Now));
+        await DiscordRankAuditPrivacyTests.DispatchOnWorkerAsync(worker, "plugin-check", _ => Run(worker));
+        var before = await CountAsync();
+        var again = await DiscordRankAuditPrivacyTests.DispatchOnWorkerAsync(worker, "plugin-check");
+        Assert.Contains("Zaxxs", Description(again));
+        Assert.Equal(before, await CountAsync());
+
+        async Task<int> CountAsync()
+        {
+            await using var scope = services.CreateAsyncScope();
+            return await scope.ServiceProvider.GetRequiredService<TrackerDbContext>().LifecycleEvents.CountAsync(x => x.EventType.Contains("DELETE_SCHEDULED"));
+        }
+    }
+
+    [Fact]
+    public void Clear_recognises_a_finished_list_and_nothing_else()
+    {
+        var list = PluginCheck.Describe(new(Now, new Dictionary<string, long?>(), 0), [], Now);
+        Assert.True(PluginCheck.IsList(Message(MessageSource.Bot, list)));
+        // Discord marks the reply to a command as coming from a webhook.
+        Assert.True(PluginCheck.IsList(Message(MessageSource.Webhook, list)));
+        Assert.False(PluginCheck.IsList(Message(MessageSource.User, list)));
+        Assert.False(PluginCheck.IsList(Message(MessageSource.Webhook)));
+        Assert.False(PluginCheck.IsList(Message(MessageSource.Bot, new EmbedBuilder().WithTitle("Always Included list").Build())));
+    }
+
+    private static IMessage Message(MessageSource source, params Embed[] embeds)
+    {
+        var message = DispatchProxy.Create<IMessage, FakeMessage>();
+        ((FakeMessage)(object)message).Values = new() { ["get_Source"] = source, ["get_Embeds"] = embeds };
+        return message;
+    }
+
+    public class FakeMessage : DispatchProxy
+    {
+        public Dictionary<string, object> Values { get; set; } = [];
+        protected override object? Invoke(MethodInfo? method, object?[]? args) => Values[method!.Name];
     }
 
     [Fact]

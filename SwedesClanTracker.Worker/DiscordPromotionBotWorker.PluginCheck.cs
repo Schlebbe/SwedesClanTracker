@@ -34,7 +34,7 @@ public partial class DiscordPromotionBotWorker
         var now = _cleanupClock.GetUtcNow();
         if (_pluginCheckResult is { } earlier && now - earlier.At < PluginCheck.KeepResult)
         {
-            await RespondAndAutoDeleteAsync(command, PluginCheck.Describe(earlier, members, now), ephemeral: false);
+            await PostPluginCheckListAsync(command, PluginCheck.Describe(earlier, members, now));
             return;
         }
         if (Interlocked.CompareExchange(ref _pluginCheckRunning, 1, 0) != 0)
@@ -68,8 +68,7 @@ public partial class DiscordPromotionBotWorker
             var result = await PluginCheck.RunAsync(scope.ServiceProvider.GetRequiredService<IHiscoresClient>(), due, _cleanupClock, CancellationToken.None);
             if (result.IsReusable) _pluginCheckResult = result;
             logger.LogInformation("Plugin check: {Answered} of {Due} members answered by the hiscores.", result.Xp.Count, due.Count);
-            await RespondAndAutoDeleteAsync(command,
-                PluginCheck.Describe(result, await ReadNewerActivityAsync(), _cleanupClock.GetUtcNow()), ephemeral: false);
+            await PostPluginCheckListAsync(command, PluginCheck.Describe(result, await ReadNewerActivityAsync(), _cleanupClock.GetUtcNow()));
         }
         catch (Exception ex)
         {
@@ -80,7 +79,7 @@ public partial class DiscordPromotionBotWorker
         {
             Interlocked.Exchange(ref _pluginCheckRunning, 0);
         }
-        // It also deletes itself like every other reply, for when the bot restarts in between.
+        // This one also deletes itself like every other reply, for when the bot restarts in between.
         await TryAsync(() => progress.DeleteAsync());
 
         // Someone may have had an update meanwhile. That is no reason to lose the list, or to
@@ -105,6 +104,11 @@ public partial class DiscordPromotionBotWorker
             catch (Exception ex) { logger.LogWarning(ex, "Could not update the plugin check's messages."); }
         }
     }
+
+    // Admins work through the list for days, so unlike every other reply it stays until
+    // one of them deletes it or runs /clear.
+    private static Task PostPluginCheckListAsync(SocketSlashCommand command, Embed list) =>
+        command.FollowupAsync(embed: list, ephemeral: false);
 
     private async Task<IReadOnlyList<WomMemberActivity>> ReadWomActivityAsync(CancellationToken ct)
     {

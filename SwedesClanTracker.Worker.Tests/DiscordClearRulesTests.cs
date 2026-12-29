@@ -26,7 +26,7 @@ public class DiscordClearRulesTests
             new DiscordClearMessage(20, DateTimeOffset.Parse("2026-10-16T12:00:30Z"), IsUserPosted: true),
         };
 
-        var toDelete = DiscordClearRules.SelectUserMessagesToDelete(messages);
+        var toDelete = DiscordClearRules.SelectMessagesToDelete(messages);
 
         Assert.Equal([30UL, 50UL], toDelete.Select(message => message.Id));
     }
@@ -40,6 +40,23 @@ public class DiscordClearRulesTests
             new DiscordClearMessage(20, DateTimeOffset.UtcNow, IsUserPosted: true),
         };
 
-        Assert.Empty(DiscordClearRules.SelectUserMessagesToDelete(messages));
+        Assert.Empty(DiscordClearRules.SelectMessagesToDelete(messages));
+    }
+
+    [Fact]
+    public void Clear_also_deletes_plugin_check_lists_but_never_the_quickguide()
+    {
+        var start = DateTimeOffset.Parse("2026-12-29T12:00:00Z");
+        var messages = new[]
+        {
+            // A list that is older than the quickguide doesn't take its place.
+            new DiscordClearMessage(10, start, IsUserPosted: false, IsPluginCheckList: true),
+            new DiscordClearMessage(20, start.AddMinutes(1), IsUserPosted: true),
+            new DiscordClearMessage(30, start.AddMinutes(2), IsUserPosted: false),
+            new DiscordClearMessage(40, start.AddMinutes(3), IsUserPosted: true),
+            new DiscordClearMessage(50, start.AddMinutes(4), IsUserPosted: false, IsPluginCheckList: true),
+        };
+
+        Assert.Equal([10UL, 40UL, 50UL], DiscordClearRules.SelectMessagesToDelete(messages).Select(message => message.Id).Order());
     }
 }

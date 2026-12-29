@@ -10,6 +10,7 @@ namespace SwedesClanTracker.Worker;
 // is off, that they play on mobile, or that RuneLite still sends the name they had before.
 public static class PluginCheck
 {
+    public const string Title = "Who isn't sending XP to Wise Old Man?";
     public const long MissingXp = 10_000;
     public static readonly TimeSpan Quiet = TimeSpan.FromDays(7);
     public static readonly TimeSpan KeepResult = TimeSpan.FromHours(3);
@@ -33,6 +34,10 @@ public static class PluginCheck
 
     public static List<WomMemberActivity> Due(IEnumerable<WomMemberActivity> members, DateTimeOffset now) =>
         members.Where(x => x.LastUpdated is not { } updated || updated <= now - Quiet).ToList();
+
+    /// <summary>A finished list. The message that says a check is running has no title.</summary>
+    public static bool IsList(IMessage message) =>
+        message.Source != MessageSource.User && message.Embeds.Any(x => x.Title == Title);
 
     public static int Minutes(int count) => Math.Max(1, (int)Math.Round(count * ExpectedRetries * Pace.TotalMinutes));
 
@@ -123,7 +128,7 @@ public static class PluginCheck
             text.Append("```");
             if (shown < behind.Count) text.Append($"\n…and {behind.Count - shown} more.");
         }
-        return new EmbedBuilder().WithTitle("Who isn't sending XP to Wise Old Man?").WithColor(new Color(59, 130, 246))
+        return new EmbedBuilder().WithTitle(Title).WithColor(new Color(59, 130, 246))
             .WithDescription(text.Append(after).ToString()).Build();
     }
 
