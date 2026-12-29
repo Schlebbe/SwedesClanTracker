@@ -117,6 +117,15 @@ the channel sees the reply until it is deleted after the usual delay. It is the 
 the cards, and says so if someone marked with `/outside` isn't on it yet or
 if a name on it isn't on WOM right now.
 
+`/plugin-check` lists members whose XP never reaches WOM. WOM can only follow a rename by itself
+when the player's RuneLite reports to it (XP Updater with Wise Old Man ticked), so it helps to know
+who doesn't. The check compares the official hiscores with the group export that the bot already
+reads, so it costs WOM nothing. It looks up only members without a WOM update for a week, one a
+second, and lists those with over 10,000 XP missing. It runs in the background for a few minutes and
+stops if the hiscores refuse or keep failing. A complete result is reused for three hours. It is a
+list of people to ask and not proof: playing on mobile, or not restarting RuneLite after a rename,
+looks the same.
+
 The mark is the open `WOM_RANK_MISMATCH_IGNORED` row with `Outside` set. While it holds,
 approving a promotion updates only the database and leaves WOM alone. It clears by itself
 when WOM shows a clan rank, because an in-game sync gives everybody in the clan theirs;

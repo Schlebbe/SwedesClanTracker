@@ -11,6 +11,7 @@ builder.Services.AddTrackerCore(builder.Configuration);
 builder.Services.AddHttpClient<ITempleProbeClient, TempleClient>()
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddDiscordInteractionCleanupClient();
+builder.Services.AddHttpClient<IHiscoresClient, HiscoresClient>(client => client.Timeout = TimeSpan.FromSeconds(10));
 builder.Services.AddSingleton<IPlayerUpdateQueue, PlayerUpdateQueue>();
 builder.Services.AddSingleton<AppStatusReporter>();
 builder.Services.AddSingleton<TempleRosterCache>();

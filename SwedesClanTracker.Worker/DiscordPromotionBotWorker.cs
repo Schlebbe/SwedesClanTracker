@@ -782,6 +782,9 @@ public partial class DiscordPromotionBotWorker(
             var outsideList = new SlashCommandBuilder()
                 .WithName(OutsideListCommand)
                 .WithDescription("Show the Always Included list for the WiseOldMan plugin, ready to copy.");
+            var pluginCheck = new SlashCommandBuilder()
+                .WithName(PluginCheckCommand)
+                .WithDescription("List members whose XP doesn't reach WiseOldMan. Takes a few minutes.");
             var remove = new SlashCommandBuilder()
                 .WithName("remove")
                 .WithDescription("Remove one or more players from both TempleOSRS and WiseOldMan.")
@@ -835,6 +838,7 @@ public partial class DiscordPromotionBotWorker(
             await socketGuild.CreateApplicationCommandAsync(add.Build());
             await socketGuild.CreateApplicationCommandAsync(outside.Build());
             await socketGuild.CreateApplicationCommandAsync(outsideList.Build());
+            await socketGuild.CreateApplicationCommandAsync(pluginCheck.Build());
             await socketGuild.CreateApplicationCommandAsync(remove.Build());
             await socketGuild.CreateApplicationCommandAsync(templeAdd.Build());
             await socketGuild.CreateApplicationCommandAsync(templeRemove.Build());
@@ -9799,6 +9803,12 @@ public partial class DiscordPromotionBotWorker(
                 return;
             }
 
+            if (string.Equals(command.Data.Name, PluginCheckCommand, StringComparison.OrdinalIgnoreCase))
+            {
+                await HandlePluginCheckSlashCommandAsync(command);
+                return;
+            }
+
             if (string.Equals(command.Data.Name, "unignore", StringComparison.OrdinalIgnoreCase))
             {
                 await HandleWomUnignoreSlashCommandAsync(command);
@@ -11674,6 +11684,9 @@ Sets a clan rank on Wise Old Man for a Member or a player with a clan rank. Only
 **/wom-cache-refresh**  
 Refreshes the local Wise Old Man roster cache immediately.
 
+**/plugin-check**
+Lists members whose XP never reaches Wise Old Man, for example because XP Updater is off. Takes a few minutes.
+
 ### Review / Ignore Handling
 **/requeue-review-card <player> [replace]**
 Check or refresh a card. Use the private replacement code only to retire a moved or inaccessible card.
@@ -11763,7 +11776,7 @@ Shows all currently ignored players in:
         }
     }
 
-    private async Task RespondAndAutoDeleteAsync(SocketSlashCommand command, string text, bool ephemeral = true)
+    private async Task<IUserMessage> RespondAndAutoDeleteAsync(SocketSlashCommand command, string text, bool ephemeral = true)
     {
         var effectiveEphemeral = ephemeral;
         var response = await command.FollowupAsync(text: text, ephemeral: effectiveEphemeral);
@@ -11782,9 +11795,11 @@ Shows all currently ignored players in:
                 await ScheduleInteractionResponseDeleteAsync(command);
             }
         }
+
+        return response;
     }
 
-    private async Task RespondAndAutoDeleteAsync(SocketSlashCommand command, Embed embed, bool ephemeral = true)
+    private async Task<IUserMessage> RespondAndAutoDeleteAsync(SocketSlashCommand command, Embed embed, bool ephemeral = true)
     {
         var effectiveEphemeral = ephemeral;
         var response = await command.FollowupAsync(embed: embed, ephemeral: effectiveEphemeral);
@@ -11803,6 +11818,8 @@ Shows all currently ignored players in:
                 await ScheduleInteractionResponseDeleteAsync(command);
             }
         }
+
+        return response;
     }
 
     private static IReadOnlyList<object> DescribeSlashCommandOptions(IReadOnlyCollection<SocketSlashCommandDataOption> options)
@@ -11943,6 +11960,7 @@ Shows all currently ignored players in:
             string.Equals(commandName, "add", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, OutsideCommand, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, OutsideListCommand, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(commandName, PluginCheckCommand, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "remove", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "temple-add", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(commandName, "temple-remove", StringComparison.OrdinalIgnoreCase) ||

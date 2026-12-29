@@ -1,8 +1,12 @@
+using System.Globalization;
 using System.Net;
 using Microsoft.Extensions.Configuration;
 using Microsoft.VisualBasic.FileIO;
 
 namespace SwedesClanTracker.Core;
+
+/// <summary>What WOM has stored for a group member, and when it was last updated.</summary>
+public sealed record WomMemberActivity(string Username, string Role, long Xp, DateTimeOffset? LastUpdated);
 
 public interface IWiseOldManClient
 {
@@ -20,6 +24,9 @@ public interface IWiseOldManClient
     Task<IReadOnlyDictionary<string, string>> GetMemberRolesFreshAsync(CancellationToken ct) =>
         throw new NotSupportedException("Fresh Wise Old Man roster observations are not supported by this client.");
     Task<IReadOnlyDictionary<string, string>> GetMemberRolesAsync(CancellationToken ct);
+    // From the same cached group export as the roles, so it costs no request of its own.
+    Task<IReadOnlyList<WomMemberActivity>> GetMemberActivityAsync(CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<WomMemberActivity>>([]);
     // Reconciliation may reuse a valid snapshot but not an expired snapshot on failure.
     // Implementations with stale fallback must override these defaults.
     Task<IReadOnlyDictionary<string, string>> GetMemberRolesForReconciliationAsync(CancellationToken ct) =>
@@ -110,7 +117,10 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
         int GroupId,
         DateTimeOffset ValidUntilUtc,
         IReadOnlyDictionary<string, string> Roles,
-        long Generation);
+        long Generation)
+    {
+        public IReadOnlyList<WomMemberActivity> Activity { get; init; } = [];
+    }
 
     private static readonly SemaphoreSlim CacheLock = new(1, 1);
     private static readonly IReadOnlyDictionary<string, string> EmptyRoles =
@@ -164,6 +174,12 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
     {
         var roles = await GetRolesAsync(ct);
         return new Dictionary<string, string>(roles, StringComparer.OrdinalIgnoreCase);
+    }
+
+    public async Task<IReadOnlyList<WomMemberActivity>> GetMemberActivityAsync(CancellationToken ct)
+    {
+        await GetRolesAsync(ct);
+        return Volatile.Read(ref _cache).Activity;
     }
 
     public async Task<bool> IsImpAccountAsync(string username, CancellationToken ct)
@@ -438,7 +454,7 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
                     groupId,
                     DateTimeOffset.UtcNow.Add(CacheTtl),
                     newCache,
-                    fetchGeneration);
+                    fetchGeneration) { Activity = ParseActivity(csv) };
                 var previous = Interlocked.CompareExchange(ref _cache, fetchedCache, cache);
                 if (mode != RosterRead.Passive && !ReferenceEquals(previous, cache))
                     throw new InvalidOperationException("Wise Old Man roster was invalidated during the fetch.");
@@ -605,6 +621,42 @@ public class WiseOldManClient(HttpClient httpClient, IConfiguration configuratio
         }
 
         return roles;
+    }
+
+    // Nothing but the plugin check needs these columns, so they never fail a roster read.
+    public static IReadOnlyList<WomMemberActivity> ParseActivity(string csv)
+    {
+        using var parser = new TextFieldParser(new StringReader(csv.TrimStart('\uFEFF')));
+        parser.SetDelimiters(",");
+        var members = new List<WomMemberActivity>();
+        try
+        {
+            var header = parser.ReadFields() ?? [];
+            var xpColumn = Array.FindIndex(header, x => x.Equals("Experience", StringComparison.OrdinalIgnoreCase));
+            var updatedColumn = Array.FindIndex(header, x => x.Equals("Last updated", StringComparison.OrdinalIgnoreCase));
+            if (xpColumn < 0 || updatedColumn < 0) return [];
+            while (parser.ReadFields() is { } fields)
+            {
+                if (fields.Length != header.Length) return [];
+                // WOM leaves both blank for a player that it has never updated.
+                long xp = 0;
+                DateTimeOffset? updated = null;
+                if (fields[xpColumn].Trim() is { Length: > 0 } xpText &&
+                    !long.TryParse(xpText, NumberStyles.None, CultureInfo.InvariantCulture, out xp)) continue;
+                if (fields[updatedColumn].Trim() is { Length: > 0 } updatedText)
+                {
+                    if (!DateTimeOffset.TryParseExact(updatedText, "MM/dd/yyyy HH:mm:ss", CultureInfo.InvariantCulture,
+                            DateTimeStyles.AssumeUniversal, out var parsed)) continue;
+                    updated = parsed;
+                }
+                members.Add(new(fields[0].Trim(), fields[1].Trim(), xp, updated));
+            }
+        }
+        catch (MalformedLineException)
+        {
+            return [];
+        }
+        return members;
     }
 
     private static bool HasUsableCache(RoleCacheSnapshot cache, int groupId) =>
