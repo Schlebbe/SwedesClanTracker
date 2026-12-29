@@ -260,6 +260,7 @@ public sealed class DiscordRankAuditPrivacyTests
         var text = trace.Packets[1].GetProperty("embeds")[0].GetProperty("description").GetString()!;
         Assert.Contains("**/outside <players>**", text);
         Assert.Contains("**/outside-list**", text);
+        Assert.Contains("**/plugin-check**", text);
         Assert.InRange(text.Length, 1, EmbedBuilder.MaxDescriptionLength);
     }
 
@@ -294,6 +295,17 @@ public sealed class DiscordRankAuditPrivacyTests
         // Everyone in the channel can read it, but nobody is notified.
         Assert.True(!trace.Packets[1].TryGetProperty("content", out var content) || string.IsNullOrEmpty(content.GetString()));
         Assert.DoesNotContain("@", trace.Packets[1].GetProperty("embeds").ToString());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Plugin_check_command_is_for_admins(bool member)
+    {
+        var trace = await DispatchAsync("plugin-check", member: member);
+        Assert.Equal((true, member), trace.Decision);
+        Assert.Equal(member ? "Wise Old Man didn't say how much XP the members have. Try again later." : null,
+            member ? trace.Packets[1].GetProperty("content").GetString() : null);
     }
 
     [Fact]
@@ -505,6 +517,20 @@ public sealed class DiscordRankAuditPrivacyTests
     internal static DiscordSocketClient CreateOfflineClient() =>
         new(new DiscordSocketConfig { RestClientProvider = _ => new Recorder(Scenario.Normal) });
 
+    // For a command that keeps working after it has answered.
+    internal static async Task<(IReadOnlyList<JsonElement> Packets, IReadOnlyList<string> Endpoints)> DispatchOnWorkerAsync(
+        DiscordPromotionBotWorker worker, string name, Func<Func<IReadOnlyList<JsonElement>>, Task>? afterwards = null)
+    {
+        var recorder = new Recorder(Scenario.Normal);
+        using var client = new DiscordSocketClient(new DiscordSocketConfig { RestClientProvider = _ => recorder });
+        await client.LoginAsync(TokenType.Bot, "fixture-only");
+        await (Task)typeof(DiscordPromotionBotWorker).GetMethod("HandleSlashCommandAsync", Instance)!
+            .Invoke(worker, [CreateCommand(client, name, true, "", "Fixture")])!;
+        if (afterwards is not null) await afterwards(() => recorder.Packets);
+        Assert.All(recorder.Endpoints.Where(x => !x.StartsWith("DELETE")), endpoint => Assert.Contains("/synthetic-interaction", endpoint));
+        return (recorder.Packets, recorder.Endpoints);
+    }
+
     internal static async Task<string> DispatchRequeueAsync(
         DiscordPromotionBotWorker worker, string player, string? code = null, bool admin = true)
     {
@@ -633,8 +659,12 @@ public sealed class DiscordRankAuditPrivacyTests
         public void Dispose() { }
 
         public Task<RestResponse> SendAsync(string method, string endpoint, CancellationToken token, bool headerOnly,
-            string reason, IEnumerable<KeyValuePair<string, IEnumerable<string>>> requestHeaders) =>
-            throw new InvalidOperationException("Unexpected empty request.");
+            string reason, IEnumerable<KeyValuePair<string, IEnumerable<string>>> requestHeaders)
+        {
+            if (method != "DELETE") throw new InvalidOperationException("Unexpected empty request.");
+            Endpoints.Add($"{method} {endpoint}");
+            return Task.FromResult(new RestResponse(HttpStatusCode.NoContent, [], new MemoryStream()));
+        }
 
         public Task<RestResponse> SendAsync(string method, string endpoint, IReadOnlyDictionary<string, object> parts,
             CancellationToken token, bool headerOnly, string reason, IEnumerable<KeyValuePair<string, IEnumerable<string>>> requestHeaders)
