@@ -126,6 +126,8 @@ stops if the hiscores refuse or keep failing. A complete result is reused for th
 list of people to ask and not proof: playing on mobile, or not restarting RuneLite after a rename,
 looks the same. **Update all** on WOM fills in the missing XP and makes everyone look active, so
 the list warns when many members were updated at once this week. Run the check before pressing it.
+Unlike other replies the list doesn't delete itself. It stays until an admin deletes it or runs
+`/clear`, which leaves every other bot message alone, also the one that says a check is running.
 
 The mark is the open `WOM_RANK_MISMATCH_IGNORED` row with `Outside` set. While it holds,
 approving a promotion updates only the database and leaves WOM alone. It clears by itself
