@@ -66,7 +66,7 @@ public sealed class DiscordPluginCheckTests
     {
         var clock = new InstantClock(Now);
         var hiscores = new Hiscores { ["A"] = 20_000, ["B"] = 20_000, ["C"] = 20_000 };
-        hiscores.FailOnce.Add("A");
+        hiscores.Fails["A"] = 1;
         var result = await PluginCheck.RunAsync(hiscores, [Member("A", 0, 8), Member("B", 0, 8), Member("C", 0, 8)], clock, default);
         Assert.Equal(["A", "B", "C", "A"], hiscores.Asked);
         Assert.Equal(TimeSpan.FromSeconds(3), clock.GetUtcNow() - Now);
@@ -87,7 +87,27 @@ public sealed class DiscordPluginCheckTests
 
         var down = new Hiscores { Down = true };
         (result, _) = await CheckAsync(down, members);
-        Assert.Equal((5, 30), (down.Asked.Count, result.Unanswered));
+        Assert.Equal((10, 30), (down.Asked.Count, result.Unanswered));
+        Assert.False(result.IsReusable);
+    }
+
+    [Fact]
+    public async Task Random_errors_do_not_leave_gaps_or_end_the_check()
+    {
+        // The first three tries for every sixth player fail, which is worse than the real hiscores.
+        var members = Enumerable.Range(1, 60).Select(x => Member($"P{x}", 0, 8)).ToArray();
+        var hiscores = new Hiscores();
+        foreach (var member in members) hiscores[member.Username] = 20_000;
+        hiscores.Fails = members.Where((_, x) => x % 6 == 0).ToDictionary(x => x.Username, _ => 3);
+        var (result, text) = await CheckAsync(hiscores, members);
+        Assert.Equal((60, 0, true), (result.Xp.Count, result.Unanswered, result.IsReusable));
+        Assert.StartsWith("**60 of 60**", text);
+
+        // One that never answers is mentioned, but the rest of the list is still good to reuse.
+        hiscores.Fails = new() { ["P1"] = 99 };
+        (result, text) = await CheckAsync(hiscores, members);
+        Assert.Equal((59, 1, true), (result.Xp.Count, result.Unanswered, result.IsReusable));
+        Assert.Contains("didn't answer for 1 player,", text);
     }
 
     [Fact]
@@ -183,7 +203,8 @@ public sealed class DiscordPluginCheckTests
     [Theory]
     [InlineData(HttpStatusCode.OK, "545457,2010,80944328\n1,2,3", HiscoreStatus.Found, 80944328)]
     [InlineData(HttpStatusCode.OK, "<html>Sorry, busy</html>", HiscoreStatus.Unavailable, 0)]
-    [InlineData(HttpStatusCode.OK, "-1,1,-1\n", HiscoreStatus.Unavailable, 0)]
+    [InlineData(HttpStatusCode.OK, "-1,1,-1\n", HiscoreStatus.Found, 0)]
+    [InlineData(HttpStatusCode.OK, "-1,847,23883929\n", HiscoreStatus.Found, 23883929)]
     [InlineData(HttpStatusCode.NotFound, "", HiscoreStatus.NotFound, 0)]
     [InlineData(HttpStatusCode.BadGateway, "", HiscoreStatus.Unavailable, 0)]
     [InlineData(HttpStatusCode.TooManyRequests, "", HiscoreStatus.Refused, 0)]
@@ -239,7 +260,7 @@ public sealed class DiscordPluginCheckTests
     private sealed class Hiscores : Dictionary<string, long>, IHiscoresClient
     {
         public List<string> Asked { get; } = [];
-        public HashSet<string> FailOnce { get; } = [];
+        public Dictionary<string, int> Fails { get; set; } = [];
         public HashSet<string> Refuse { get; } = [];
         public bool Down { get; set; }
         public Task Wait { get; set; } = Task.CompletedTask;
@@ -251,7 +272,7 @@ public sealed class DiscordPluginCheckTests
             await Wait;
             BeforeAnswer?.Invoke();
             if (Refuse.Contains(username)) return new(HiscoreStatus.Refused);
-            if (Down || FailOnce.Remove(username)) return new(HiscoreStatus.Unavailable);
+            if (Down || (Fails.TryGetValue(username, out var left) && left > 0 && (Fails[username] = left - 1) >= 0)) return new(HiscoreStatus.Unavailable);
             return TryGetValue(username, out var xp) ? new(HiscoreStatus.Found, xp) : new(HiscoreStatus.NotFound);
         }
     }

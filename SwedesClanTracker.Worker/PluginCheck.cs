@@ -16,22 +16,29 @@ public static class PluginCheck
     // The answer has to be posted before Discord's 15 minutes for a command run out.
     public static readonly TimeSpan MaxDuration = TimeSpan.FromMinutes(12);
     private static readonly TimeSpan Pace = TimeSpan.FromSeconds(1);
-    private const int MaxFailuresInARow = 5;
+    // Even on a good day the hiscores answer about one request in six with a random error.
+    private const double ExpectedRetries = 1.2;
+    private const int MaxAttempts = 4;
+    private const int MaxFailuresInARow = 10;
 
     /// <summary>XP by WOM name, or null for a name that isn't on the hiscores.</summary>
-    public sealed record Result(DateTimeOffset At, IReadOnlyDictionary<string, long?> Xp, int Unanswered);
+    public sealed record Result(DateTimeOffset At, IReadOnlyDictionary<string, long?> Xp, int Unanswered)
+    {
+        // A few names without an answer are not worth another round for everybody.
+        public bool IsReusable => Unanswered * 20 <= Xp.Count;
+    }
 
     public static List<WomMemberActivity> Due(IEnumerable<WomMemberActivity> members, DateTimeOffset now) =>
         members.Where(x => x.LastUpdated is not { } updated || updated <= now - Quiet).ToList();
 
-    public static int Minutes(int count) => Math.Max(1, (int)Math.Round(count * Pace.TotalMinutes));
+    public static int Minutes(int count) => Math.Max(1, (int)Math.Round(count * ExpectedRetries * Pace.TotalMinutes));
 
     // One request a second, and none after the hiscores refuse us or keep failing.
     public static async Task<Result> RunAsync(IHiscoresClient hiscores, IReadOnlyCollection<WomMemberActivity> due, TimeProvider clock, CancellationToken ct)
     {
         var started = clock.GetTimestamp();
         var found = new Dictionary<string, long?>(StringComparer.OrdinalIgnoreCase);
-        var queue = new Queue<(string Name, bool Retry)>(due.Select(x => (x.Username, false)));
+        var queue = new Queue<(string Name, int Attempt)>(due.Select(x => (x.Username, 1)));
         var failures = 0;
         while (queue.TryDequeue(out var next) && clock.GetElapsedTime(started) < MaxDuration)
         {
@@ -40,8 +47,9 @@ public static class PluginCheck
             if (answer.Status == HiscoreStatus.Refused) break;
             if (answer.Status == HiscoreStatus.Unavailable)
             {
-                if (++failures >= MaxFailuresInARow) break;
-                if (!next.Retry) queue.Enqueue((next.Name, true));
+                // Names that need more tries gather at the end, where they would look like an outage.
+                if (next.Attempt == 1 && ++failures >= MaxFailuresInARow) break;
+                if (next.Attempt < MaxAttempts) queue.Enqueue((next.Name, next.Attempt + 1));
             }
             else
             {

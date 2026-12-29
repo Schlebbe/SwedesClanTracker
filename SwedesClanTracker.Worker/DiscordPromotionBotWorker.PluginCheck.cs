@@ -65,7 +65,7 @@ public partial class DiscordPromotionBotWorker
         {
             await using var scope = scopeFactory.CreateAsyncScope();
             var result = await PluginCheck.RunAsync(scope.ServiceProvider.GetRequiredService<IHiscoresClient>(), due, _cleanupClock, CancellationToken.None);
-            if (result.Unanswered == 0) _pluginCheckResult = result;
+            if (result.IsReusable) _pluginCheckResult = result;
             logger.LogInformation("Plugin check: {Answered} of {Due} members answered by the hiscores.", result.Xp.Count, due.Count);
             await RespondAndAutoDeleteAsync(command,
                 PluginCheck.Describe(result, await ReadWomActivityAsync(), _cleanupClock.GetUtcNow()), ephemeral: false);

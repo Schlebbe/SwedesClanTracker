@@ -27,10 +27,11 @@ public sealed class HiscoresClient(HttpClient httpClient) : IHiscoresClient
             if (response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.Forbidden) return new(HiscoreStatus.Refused);
             if (!response.IsSuccessStatusCode) return new(HiscoreStatus.Unavailable);
 
-            // "rank,level,xp" for the total level comes first. Anything else is an error page.
+            // "rank,level,xp" for the total level comes first, with -1 for too little to be
+            // ranked. Anything else is an error page.
             var overall = (await response.Content.ReadAsStringAsync(ct)).Split('\n')[0].Split(',');
-            return overall.Length == 3 && long.TryParse(overall[2].Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var xp)
-                ? new(HiscoreStatus.Found, xp) : new(HiscoreStatus.Unavailable);
+            return overall.Length == 3 && long.TryParse(overall[2].Trim(), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var xp)
+                ? new(HiscoreStatus.Found, Math.Max(0, xp)) : new(HiscoreStatus.Unavailable);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or OperationCanceledException)
         {
