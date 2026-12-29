@@ -124,7 +124,8 @@ reads, so it costs WOM nothing. It looks up only members without a WOM update fo
 second, and lists those with over 10,000 XP missing. It runs in the background for a few minutes and
 stops if the hiscores refuse or keep failing. A complete result is reused for three hours. It is a
 list of people to ask and not proof: playing on mobile, or not restarting RuneLite after a rename,
-looks the same.
+looks the same. **Update all** on WOM fills in the missing XP and makes everyone look active, so
+the list warns when many members were updated at once this week. Run the check before pressing it.
 
 The mark is the open `WOM_RANK_MISMATCH_IGNORED` row with `Outside` set. While it holds,
 approving a promotion updates only the database and leaves WOM alone. It clears by itself

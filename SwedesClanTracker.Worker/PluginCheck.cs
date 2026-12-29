@@ -19,6 +19,9 @@ public static class PluginCheck
     // Even on a good day the hiscores answer about one request in six with a random error.
     private const double ExpectedRetries = 1.2;
     private const int MaxAttempts = 4;
+    // On their own, no more than a handful of members get an update within the same few minutes.
+    private const int GroupUpdateSize = 25;
+    private static readonly TimeSpan GroupUpdateLength = TimeSpan.FromMinutes(5);
     private const int MaxFailuresInARow = 10;
 
     /// <summary>XP by WOM name, or null for a name that isn't on the hiscores.</summary>
@@ -62,6 +65,23 @@ public static class PluginCheck
         return new(clock.GetUtcNow(), found, due.Count - found.Count);
     }
 
+    /// <summary>
+    /// The biggest burst of updates this week, if it looks like "Update all" on WOM. That fills in
+    /// the missing XP and makes everyone look active, so nobody it touched can be judged for a week.
+    /// </summary>
+    public static (int Count, DateTimeOffset At)? GroupUpdate(IEnumerable<WomMemberActivity> members, DateTimeOffset now)
+    {
+        var times = members.Select(x => x.LastUpdated).OfType<DateTimeOffset>().Where(x => x > now - Quiet).Order().ToList();
+        (int Count, DateTimeOffset At)? biggest = null;
+        for (int first = 0, last = 0; last < times.Count; last++)
+        {
+            while (times[last] - times[first] > GroupUpdateLength) first++;
+            var count = last - first + 1;
+            if (count >= GroupUpdateSize && count > (biggest?.Count ?? 0)) biggest = (count, times[last]);
+        }
+        return biggest;
+    }
+
     // WOM's side is read again for an earlier result, so someone who has fixed it drops off.
     public static Embed Describe(Result result, IReadOnlyCollection<WomMemberActivity> members, DateTimeOffset now)
     {
@@ -83,6 +103,9 @@ public static class PluginCheck
         after.Append($"\n\nChecked <t:{result.At.ToUnixTimeSeconds()}:R>.");
 
         var text = new StringBuilder();
+        if (GroupUpdate(members, now) is { } update)
+            text.Append($"⚠️ {update.Count} members were updated at the same time <t:{update.At.ToUnixTimeSeconds()}:R>, probably with **Update all** on Wise Old Man. " +
+                $"They can't be checked until <t:{(update.At + Quiet).ToUnixTimeSeconds()}:D>, so people can be missing here.\n\n");
         if (behind.Count == 0) text.Append("Nobody that I could check is missing over 10,000 XP on Wise Old Man after a week without an update.");
         else
         {

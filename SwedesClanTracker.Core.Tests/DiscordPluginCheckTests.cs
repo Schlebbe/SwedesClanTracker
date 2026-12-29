@@ -62,6 +62,26 @@ public sealed class DiscordPluginCheckTests
     }
 
     [Fact]
+    public async Task Warns_when_a_group_update_hides_people()
+    {
+        // Two days ago somebody pressed "Update all", which took a few minutes.
+        var updated = Enumerable.Range(0, 60).Select(x => Member($"P{x}", 5, 2 + x * 4 / 86400d)).ToArray();
+        var (_, text) = await CheckAsync(new Hiscores { ["Zaxxs"] = 3_000_000 }, [.. updated, Member("Zaxxs", 0, 12)]);
+        var at = Now.AddDays(-2).ToUnixTimeSeconds();
+        Assert.StartsWith($"⚠️ 60 members were updated at the same time <t:{at}:R>, probably with **Update all** on Wise Old Man. " +
+            $"They can't be checked until <t:{at + 7 * 86400}:D>, so people can be missing here.\n\n**1 of 61** members", text);
+
+        // It is also what explains an empty list.
+        (_, text) = await CheckAsync(new Hiscores(), updated);
+        Assert.Contains("so people can be missing here.\n\nNobody that I could check", text);
+
+        // Neither one from before this week nor a busy evening is worth a warning.
+        Assert.Null(PluginCheck.GroupUpdate(updated, Now.AddDays(6)));
+        Assert.Null(PluginCheck.GroupUpdate(Enumerable.Range(0, 200).Select(x => Member($"P{x}", 5, x / 1440d)), Now));
+        Assert.Null(PluginCheck.GroupUpdate(updated.Take(24), Now));
+    }
+
+    [Fact]
     public async Task Asks_once_a_second_and_retries_a_temporary_failure()
     {
         var clock = new InstantClock(Now);
